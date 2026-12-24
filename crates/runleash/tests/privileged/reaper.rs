@@ -29,7 +29,7 @@ fn privileged_mount_tool_available() {
 mod linux {
     use std::ffi::OsStr;
     use std::fs;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -117,6 +117,15 @@ mod linux {
                 .args(["-n", "umount", "-l"])
                 .arg(&self.target)
                 .status();
+        }
+    }
+
+    /// Restores owner permissions on drop so `Scratch` can remove the directory.
+    struct RestoreMode(PathBuf);
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
         }
     }
 
@@ -283,5 +292,57 @@ mod linux {
             .expect("remove without mounts");
         assert!(!art.exists());
         assert_eq!(fs::read(src.join("keep.txt")).expect("sentinel"), b"keep");
+    }
+
+    #[test]
+    #[ignore = "needs mounts or sudo"]
+    fn unreadable_bind_mounted_root_is_refused_without_chmod() {
+        let scratch = Scratch::new();
+        let (art, src) = artifact_and_source(&scratch);
+        // Declare `_restore` before `_mount` so drop unmounts before chmodding `src` back.
+        let _restore = RestoreMode(src.clone());
+        let _mount = Mounted::bind(&src, &art);
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o000)).expect("chmod 0000 source");
+        let art_mode = fs::symlink_metadata(&art)
+            .expect("lstat art")
+            .permissions()
+            .mode();
+        assert_eq!(art_mode & 0o7777, 0);
+
+        let fs_ = UnixSafeFs;
+        let parent = open(&fs_, &scratch.path);
+        assert_mount_boundary(fs_.remove_tree(&parent, OsStr::new("art"), id_of(&art)));
+
+        let src_mode = fs::symlink_metadata(&src)
+            .expect("lstat src")
+            .permissions()
+            .mode();
+        assert_eq!(
+            src_mode & 0o7777,
+            0,
+            "bind-mounted source must stay mode 0000"
+        );
+
+        drop(_mount);
+        drop(_restore);
+        assert_eq!(fs::read(src.join("keep.txt")).expect("sentinel"), b"keep");
+    }
+
+    #[test]
+    #[ignore = "needs mounts or sudo"]
+    fn tmpfs_mounted_root_is_refused() {
+        let scratch = Scratch::new();
+        let (art, _src) = artifact_and_source(&scratch);
+        let _mount = Mounted::tmpfs(&art);
+        fs::write(art.join("on-tmpfs.txt"), b"t").expect("write on tmpfs");
+        assert_ne!(id_of(&art).device, id_of(&scratch.path).device);
+
+        let fs_ = UnixSafeFs;
+        let parent = open(&fs_, &scratch.path);
+        assert_mount_boundary(fs_.remove_tree(&parent, OsStr::new("art"), id_of(&art)));
+        assert_eq!(
+            fs::read(art.join("on-tmpfs.txt")).expect("tmpfs file"),
+            b"t"
+        );
     }
 }

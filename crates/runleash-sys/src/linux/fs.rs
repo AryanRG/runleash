@@ -210,14 +210,18 @@ pub(crate) fn repair_and_open_dir(
     };
     let st = rfs::fstat(&path_fd).map_err(io::Error::from)?;
     check_repair_target(&st, exp)?;
-    if let Some(root_mount) = exp.mount_id {
-        let info = mount_id(path_fd.as_fd())?;
-        if info.id != root_mount || info.is_mount_root {
-            return Err(refuse(
-                PruneReason::MountBoundary,
-                format!("{:?} is on another mount", name.to_string_lossy()),
-            ));
-        }
+    let Some(root_mount) = exp.mount_id else {
+        return Err(refuse(
+            PruneReason::MountBoundary,
+            format!("missing expected mount ID for {:?}", name.to_string_lossy()),
+        ));
+    };
+    let info = mount_id(path_fd.as_fd())?;
+    if info.id != root_mount || info.is_mount_root {
+        return Err(refuse(
+            PruneReason::MountBoundary,
+            format!("{:?} is on another mount", name.to_string_lossy()),
+        ));
     }
     let mode = repaired_mode(stat_mode(&st));
     chmod_path_fd(path_fd.as_fd(), mode)?;
@@ -234,7 +238,7 @@ fn chmod_path_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
     let proc_link = format!("/proc/self/fd/{}", fd.as_raw_fd());
     match rfs::chmod(proc_link.as_str(), mode_from_u32(mode)) {
         Ok(()) => Ok(()),
-        Err(Errno::NOENT) => fchmodat2_empty_path(fd, mode),
+        Err(Errno::NOENT | Errno::ACCESS | Errno::NOTDIR) => fchmodat2_empty_path(fd, mode),
         Err(e) => Err(io::Error::from(e)),
     }
 }
@@ -248,10 +252,10 @@ fn fchmodat2_empty_path(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
     let rc = unsafe {
         libc::syscall(
             libc::SYS_fchmodat2,
-            fd.as_raw_fd(),
+            libc::c_long::from(fd.as_raw_fd()),
             empty.as_ptr(),
-            mode,
-            libc::AT_EMPTY_PATH,
+            libc::c_long::from(mode),
+            libc::c_long::from(libc::AT_EMPTY_PATH),
         )
     };
     if rc == 0 {

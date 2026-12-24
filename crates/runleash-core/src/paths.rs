@@ -82,8 +82,16 @@ pub fn components_inside(
 
 /// Returns true if `dir`'s own `FileId` (first entry in `dir.ids`) appears in
 /// `candidate.ids` (which contains `candidate` and all of its existing ancestors).
+///
+/// `dir.path` must be normalized and absolute and `dir.ids` must hold the full
+/// ancestor chain through `/` (one entry per path component), confirming that
+/// `dir` itself exists. Otherwise this returns `false` so a nonexistent `dir`'s
+/// nearest-existing ancestor `FileId` cannot match sibling paths.
 #[must_use]
 pub fn file_id_inside(candidate: &ResolvedPath, dir: &ResolvedPath) -> bool {
+    if !is_normalized_absolute(&dir.path) || dir.ids.len() != dir.path.components().count() {
+        return false;
+    }
     let Some(dir_id) = dir.ids.first() else {
         return false;
     };
@@ -174,28 +182,51 @@ mod tests {
 
     #[test]
     fn protection_matches_on_file_id_even_if_path_differs() {
-        let protected = make_resolved("/Volumes/Work/shared", &[(1, 99), (1, 2)]);
-        let candidate = make_resolved("/mnt/work/shared/venv", &[(1, 100), (1, 99), (1, 2)]);
+        let protected = make_resolved("/Volumes/Work/shared", &[(1, 99), (1, 20), (1, 2), (1, 1)]);
+        let candidate = make_resolved(
+            "/mnt/work/shared/venv",
+            &[(1, 100), (1, 99), (1, 30), (1, 3), (1, 1)],
+        );
         assert!(is_inside_for_protection(&candidate, &protected, CS));
         assert!(!is_inside_for_deletion(&candidate, &protected, CS));
     }
 
     #[test]
     fn deletion_requires_both_components_and_file_id() {
-        let root = make_resolved("/code/repo", &[(1, 10), (1, 2)]);
-        let child = make_resolved("/code/repo/target", &[(1, 20), (1, 10), (1, 2)]);
-        let swapped = make_resolved("/code/repo/target", &[(1, 20), (1, 999), (1, 2)]);
+        let root = make_resolved("/code/repo", &[(1, 10), (1, 2), (1, 1)]);
+        let child = make_resolved("/code/repo/target", &[(1, 20), (1, 10), (1, 2), (1, 1)]);
+        let swapped = make_resolved("/code/repo/target", &[(1, 20), (1, 999), (1, 2), (1, 1)]);
         assert!(is_inside_for_deletion(&child, &root, CS));
         assert!(!is_inside_for_deletion(&swapped, &root, CS));
     }
 
     #[test]
     fn case_insensitive_match_works_when_enabled() {
-        let root = make_resolved("/Users/Dev/Code", &[(1, 10), (1, 2)]);
-        let child = make_resolved("/users/dev/code/Project", &[(1, 20), (1, 10), (1, 2)]);
+        let root = make_resolved("/Users/Dev/Code", &[(1, 10), (1, 3), (1, 2), (1, 1)]);
+        let child = make_resolved(
+            "/users/dev/code/Project",
+            &[(1, 20), (1, 10), (1, 3), (1, 2), (1, 1)],
+        );
         assert!(components_inside(&child, &root, CI));
         assert!(!components_inside(&child, &root, CS));
         assert!(is_inside_for_deletion(&child, &root, CI));
+    }
+
+    #[test]
+    fn nonexistent_dir_does_not_match_sibling_by_file_id() {
+        let missing = make_resolved("/code/missing", &[(1, 2), (1, 1)]);
+        let sibling = make_resolved("/code/other", &[(1, 3), (1, 2), (1, 1)]);
+        let under_missing = make_resolved("/code/missing/sub", &[(1, 2), (1, 1)]);
+        let unnormalized = make_resolved(
+            "/code/../code/app",
+            &[(1, 3), (1, 2), (1, 1), (1, 1), (1, 1)],
+        );
+        assert!(!file_id_inside(&sibling, &missing));
+        assert!(!is_inside_for_protection(&sibling, &missing, CS));
+        assert!(!is_inside_for_deletion(&sibling, &missing, CS));
+        assert!(is_inside_for_protection(&under_missing, &missing, CS));
+        assert!(!is_inside_for_deletion(&under_missing, &missing, CS));
+        assert!(!file_id_inside(&sibling, &unnormalized));
     }
 
     #[test]

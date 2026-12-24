@@ -20,6 +20,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use runleash_core::paths::{
+    PathMatchOptions, file_id_inside, is_inside_for_deletion, is_inside_for_protection,
+};
 use runleash_core::reason::PruneReason;
 use runleash_core::traits::{FileId, FileKind, HandleKind, HandleProbe, ReadError, SafeFs};
 use runleash_sys::unix::safe_fs::{UnixDir, UnixSafeFs, refusal_reason};
@@ -124,7 +127,16 @@ fn open_dir_beneath_refuses_symlink_escape_and_traversal() {
             "{bad} must not be followed"
         );
     }
-    for bad in ["..", "real/..", "../outside", "/tmp", "", "real/../real"] {
+    for bad in [
+        "..",
+        "real/..",
+        "missing/..",
+        "link/..",
+        "../outside",
+        "/tmp",
+        "",
+        "real/../real",
+    ] {
         let err = fs_
             .open_dir_beneath(&root, Path::new(bad))
             .expect_err("forbidden component");
@@ -454,6 +466,32 @@ fn remove_tree_refuses_a_root_that_is_a_symlink() {
 }
 
 #[test]
+fn remove_tree_handles_deep_tree_with_files_at_many_levels() {
+    let s = Scratch::new();
+    let fs_ = UnixSafeFs;
+    write(&s.join("outside/sentinel"), b"keep");
+
+    let art = s.join("root/art");
+    let mut dir = art.clone();
+    for i in 0..90 {
+        dir.push(format!("d{i}"));
+        if i % 10 == 0 {
+            write(&dir.join(format!("f{i}")), b"x");
+        }
+    }
+    write(&dir.join("leaf"), b"leaf");
+
+    let root = open(&fs_, &s.join("root"));
+    let planned = entry_id(&fs_, &root, "art");
+    fs_.remove_tree(&root, OsStr::new("art"), planned)
+        .expect("remove deep tree");
+
+    assert!(fs::symlink_metadata(&art).is_err());
+    assert!(names(&fs_, &root).is_empty());
+    assert_eq!(fs::read(s.join("outside/sentinel")).unwrap(), b"keep");
+}
+
+#[test]
 fn racing_thread_swapping_directories_never_escapes() {
     const ROUNDS: usize = 1000;
     let s = Scratch::new();
@@ -529,6 +567,30 @@ fn resolve_follows_symlinks_and_reports_the_id_chain() {
     assert_eq!(missing.ids.first(), Some(&real_id));
 
     assert!(fs_.resolve(Path::new("relative/path")).is_err());
+}
+
+#[test]
+fn resolve_nonexistent_sibling_does_not_protect_existing_sibling() {
+    let s = Scratch::new();
+    let fs_ = UnixSafeFs;
+    fs::create_dir_all(s.join("root/real/existing/child")).unwrap();
+
+    let parent = fs_.resolve(&s.join("root/real")).unwrap();
+    let existing = fs_.resolve(&s.join("root/real/existing")).unwrap();
+    let missing_sibling = fs_.resolve(&s.join("root/real/missing")).unwrap();
+    let under_missing = fs_.resolve(&s.join("root/real/missing/sub")).unwrap();
+
+    let opts = PathMatchOptions::platform_default();
+    assert!(!file_id_inside(&existing, &missing_sibling));
+    assert!(!is_inside_for_protection(&existing, &missing_sibling, opts));
+    assert!(!is_inside_for_deletion(&existing, &missing_sibling, opts));
+    assert!(is_inside_for_protection(
+        &under_missing,
+        &missing_sibling,
+        opts
+    ));
+    assert!(is_inside_for_protection(&existing, &parent, opts));
+    assert!(is_inside_for_deletion(&existing, &parent, opts));
 }
 
 #[test]

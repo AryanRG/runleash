@@ -200,7 +200,7 @@ pub(crate) struct RepairExpect {
     pub device: u64,
     /// The current effective user, who must own the directory.
     pub uid: u32,
-    /// Linux only: mount ID of the root. `None` for the root itself.
+    /// Linux only: mount ID of the parent/root filesystem (always populated on Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub mount_id: Option<u64>,
 }
@@ -266,7 +266,7 @@ impl SafeFs for UnixSafeFs {
     }
 
     fn open_dir_beneath(&self, root: &Self::Dir, relative: &Path) -> io::Result<Self::Dir> {
-        let mut current: Option<OwnedFd> = None;
+        let mut names: Vec<&OsStr> = Vec::new();
         for comp in relative.components() {
             let Component::Normal(name) = comp else {
                 return Err(io::Error::new(
@@ -278,6 +278,16 @@ impl SafeFs for UnixSafeFs {
                 ));
             };
             check_name(name)?;
+            names.push(name);
+        }
+        if names.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty relative path",
+            ));
+        }
+        let mut current: Option<OwnedFd> = None;
+        for name in names {
             let parent = match &current {
                 Some(fd) => fd.as_fd(),
                 None => root.fd.as_fd(),
@@ -358,7 +368,7 @@ impl SafeFs for UnixSafeFs {
         let fd = match rfs::openat(&dir.fd, name, READ_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Err(ReadError::NotFound),
-            Err(Errno::LOOP | Errno::NXIO | Errno::NOTDIR | Errno::ISDIR) => {
+            Err(Errno::LOOP | Errno::NXIO | Errno::OPNOTSUPP | Errno::NOTDIR | Errno::ISDIR) => {
                 return Err(ReadError::NotRegular);
             }
             Err(e) => return Err(ReadError::Other(errno_ctx(e, "open", name))),
@@ -495,6 +505,17 @@ struct Remover {
     root_mount: Option<u64>,
 }
 
+#[cfg(target_os = "linux")]
+fn parent_mount_id(parent: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    Ok(Some(platform::mount_id(parent)?.id))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+fn parent_mount_id(_parent: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    Ok(None)
+}
+
 impl Remover {
     fn new(expected: FileId) -> Self {
         Self {
@@ -505,6 +526,17 @@ impl Remover {
     }
 
     fn run(mut self, parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+        let parent_st = rfs::fstat(parent).map_err(io::Error::from)?;
+        if stat_dev(&parent_st) != self.expected.device {
+            return Err(refuse(
+                PruneReason::MountBoundary,
+                format!(
+                    "{:?} is on a different device than its parent",
+                    name.to_string_lossy()
+                ),
+            ));
+        }
+        self.root_mount = parent_mount_id(parent)?;
         // Step 1: the name must still be the expected directory.
         let st = match rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
@@ -528,7 +560,7 @@ impl Remover {
                 ),
             ));
         }
-        let root_fd = self.open_verified(parent, name, self.expected, true)?;
+        let root_fd = self.open_verified(parent, name, self.expected)?;
         let mut stack = vec![Frame::new(name.to_os_string(), self.expected, root_fd)];
         self.drain(parent, &mut stack)
     }
@@ -536,11 +568,10 @@ impl Remover {
     /// Opens a directory without following symlinks, repairing a missing owner
     /// permission once, and verifies identity, device and mount.
     fn open_verified(
-        &mut self,
+        &self,
         parent: BorrowedFd<'_>,
         name: &OsStr,
         id: FileId,
-        is_root: bool,
     ) -> io::Result<OwnedFd> {
         let fd = match rfs::openat(parent, name, DIR_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
@@ -549,7 +580,7 @@ impl Remover {
                     id,
                     device: self.expected.device,
                     uid: self.uid,
-                    mount_id: if is_root { None } else { self.root_mount },
+                    mount_id: self.root_mount,
                 };
                 platform::repair_and_open_dir(parent, name, &exp)?
             }
@@ -580,25 +611,13 @@ impl Remover {
                 format!("{:?} is on another device", name.to_string_lossy()),
             ));
         }
-        self.check_mount(&fd, name, is_root)?;
+        self.check_mount(&fd, name)?;
         Ok(fd)
     }
 
     #[cfg(target_os = "linux")]
-    fn check_mount(&mut self, fd: &OwnedFd, name: &OsStr, is_root: bool) -> io::Result<()> {
+    fn check_mount(&self, fd: &OwnedFd, name: &OsStr) -> io::Result<()> {
         let info = platform::mount_id(fd.as_fd())?;
-        if is_root {
-            // A root that is itself a mount point is not on its parent's filesystem
-            // (section 3.5, `MOUNT_BOUNDARY`), and its contents may belong elsewhere.
-            if info.is_mount_root {
-                return Err(refuse(
-                    PruneReason::MountBoundary,
-                    format!("{:?} is a mount point", name.to_string_lossy()),
-                ));
-            }
-            self.root_mount = Some(info.id);
-            return Ok(());
-        }
         if Some(info.id) != self.root_mount || info.is_mount_root {
             return Err(refuse(
                 PruneReason::MountBoundary,
@@ -610,7 +629,7 @@ impl Remover {
 
     #[cfg(not(target_os = "linux"))]
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    fn check_mount(&mut self, _fd: &OwnedFd, _name: &OsStr, _is_root: bool) -> io::Result<()> {
+    fn check_mount(&self, _fd: &OwnedFd, _name: &OsStr) -> io::Result<()> {
         // macOS: the device check above is enough (section 4.2, `mounts_beneath`).
         Ok(())
     }
@@ -628,7 +647,7 @@ impl Remover {
             id: frame.id,
             device: self.expected.device,
             uid: self.uid,
-            mount_id: None,
+            mount_id: self.root_mount,
         };
         check_repair_target(&st, &exp)?;
         let mode = repaired_mode(stat_mode(&st));
@@ -655,14 +674,32 @@ impl Remover {
     }
 
     /// Makes sure `stack[idx]` has an open descriptor, reopening closed ancestors
-    /// from the nearest open one and checking each identity again.
-    fn ensure_open(&mut self, stack: &mut [Frame], idx: usize) -> io::Result<()> {
+    /// from the nearest open one (or `outer_parent` if the root was closed) and
+    /// checking each identity again.
+    fn ensure_open(
+        &self,
+        outer_parent: BorrowedFd<'_>,
+        stack: &mut [Frame],
+        idx: usize,
+    ) -> io::Result<()> {
+        if idx >= stack.len() {
+            return Err(io::Error::other("traversal stack out of range"));
+        }
         if stack.get(idx).is_some_and(|f| f.fd.is_some()) {
             return Ok(());
         }
         let mut start = idx;
         while start > 0 && stack.get(start).is_some_and(|f| f.fd.is_none()) {
             start -= 1;
+        }
+        if start == 0 {
+            let Some(root) = stack.first_mut() else {
+                return Err(io::Error::other("traversal stack out of range"));
+            };
+            if root.fd.is_none() {
+                let fd = self.open_verified(outer_parent, &root.name, root.id)?;
+                root.fd = Some(fd);
+            }
         }
         for k in (start + 1)..=idx {
             let (before, after) = stack.split_at_mut(k);
@@ -672,8 +709,9 @@ impl Remover {
             let Some(pfd) = parent.fd.as_ref() else {
                 return Err(io::Error::other("ancestor descriptor unexpectedly closed"));
             };
-            let fd = self.open_verified(pfd.as_fd(), &child.name, child.id, false)?;
+            let fd = self.open_verified(pfd.as_fd(), &child.name, child.id)?;
             child.fd = Some(fd);
+            Self::trim(&mut stack[..=k]);
         }
         Ok(())
     }
@@ -693,9 +731,9 @@ impl Remover {
         }
     }
 
-    fn drain(&mut self, outer_parent: BorrowedFd<'_>, stack: &mut Vec<Frame>) -> io::Result<()> {
+    fn drain(&self, outer_parent: BorrowedFd<'_>, stack: &mut Vec<Frame>) -> io::Result<()> {
         while let Some(top_idx) = stack.len().checked_sub(1) {
-            self.ensure_open(stack, top_idx)?;
+            self.ensure_open(outer_parent, stack, top_idx)?;
             let mut descend: Option<(OsString, FileId)> = None;
             {
                 let Some(top) = stack.last_mut() else { break };
@@ -728,7 +766,7 @@ impl Remover {
                     let Some(fd) = top.fd.as_ref() else {
                         return Err(io::Error::other("directory descriptor unexpectedly closed"));
                     };
-                    self.open_verified(fd.as_fd(), &name, id, false)?
+                    self.open_verified(fd.as_fd(), &name, id)?
                 };
                 stack.push(Frame::new(name, id, child));
                 Self::trim(stack);
@@ -738,7 +776,7 @@ impl Remover {
             let Some(mut done) = stack.pop() else { break };
             done.fd = None;
             if let Some(parent_idx) = stack.len().checked_sub(1) {
-                self.ensure_open(stack, parent_idx)?;
+                self.ensure_open(outer_parent, stack, parent_idx)?;
             }
             let removed = {
                 let parent_frame = stack.last_mut();
@@ -752,7 +790,7 @@ impl Remover {
                     done.pending = None;
                     stack.push(done);
                     let idx = stack.len() - 1;
-                    self.ensure_open(stack, idx)?;
+                    self.ensure_open(outer_parent, stack, idx)?;
                 }
                 Err(Errno::STALE) => {
                     return Err(refuse(
@@ -776,9 +814,9 @@ impl Remover {
             };
             match rfs::unlinkat(fd, name, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => return Ok(()),
-                Err(Errno::ACCESS | Errno::PERM) if !dir.repaired => {
+                Err(e @ (Errno::ACCESS | Errno::PERM)) if !dir.repaired => {
                     if !self.repair_open_dir(dir)? {
-                        return Err(errno_ctx(Errno::ACCESS, "unlink", name));
+                        return Err(errno_ctx(e, "unlink", name));
                     }
                 }
                 Err(e) => return Err(errno_ctx(e, "unlink", name)),
@@ -808,14 +846,14 @@ impl Remover {
                 return Err(Errno::STALE);
             }
             match rfs::unlinkat(pfd, &done.name, AtFlags::REMOVEDIR) {
-                Err(Errno::ACCESS | Errno::PERM) => {
+                Err(e @ (Errno::ACCESS | Errno::PERM)) => {
                     // The parent below the root may need its write permission repaired.
                     let Some(frame) = parent.as_deref_mut() else {
-                        return Err(Errno::ACCESS);
+                        return Err(e);
                     };
                     match self.repair_open_dir(frame) {
                         Ok(true) => {}
-                        _ => return Err(Errno::ACCESS),
+                        _ => return Err(e),
                     }
                 }
                 other => return other,
@@ -872,5 +910,100 @@ mod tests {
         let err = refuse(PruneReason::MountBoundary, "x");
         assert_eq!(refusal_reason(&err), Some(PruneReason::MountBoundary));
         assert_eq!(refusal_reason(&io::Error::other("plain")), None);
+    }
+
+    struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new(label: &str) -> io::Result<Self> {
+            let raw = std::env::temp_dir()
+                .join(format!("runleash-safefs-{label}-{}", std::process::id()));
+            std::fs::create_dir(&raw)?;
+            let mut dir = Self { path: raw };
+            dir.path = std::fs::canonicalize(&dir.path)?;
+            Ok(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn root_enotempty_retry_reopens_root_and_succeeds() {
+        let dir = TempTestDir::new("root-retry").unwrap();
+        let art = dir.path.join("art");
+        std::fs::create_dir(&art).unwrap();
+        std::fs::write(art.join("late.txt"), b"x").unwrap();
+
+        let parent = UnixSafeFs.open_root(&dir.path).unwrap();
+        let expected = stat_id(
+            &rfs::statat(&parent.fd, OsStr::new("art"), AtFlags::SYMLINK_NOFOLLOW).unwrap(),
+        );
+        let mut remover = Remover::new(expected);
+        remover.root_mount = parent_mount_id(parent.fd.as_fd()).unwrap();
+        let root_fd = remover
+            .open_verified(parent.fd.as_fd(), OsStr::new("art"), expected)
+            .unwrap();
+        let mut frame = Frame::new(OsString::from("art"), expected, root_fd);
+        // Force an immediate rmdir attempt that hits ENOTEMPTY and must reopen stack[0].
+        frame.pending = Some(Vec::new());
+        let mut stack = vec![frame];
+        remover.drain(parent.fd.as_fd(), &mut stack).unwrap();
+        assert!(!art.exists());
+    }
+
+    #[test]
+    fn ensure_open_bounds_open_descriptors_on_deep_tree() {
+        let dir = TempTestDir::new("deep-tree").unwrap();
+        let art = dir.path.join("art");
+        let mut cur = art.clone();
+        let mut paths = vec![(OsString::from("art"), cur.clone())];
+        for i in 0..90 {
+            let name = format!("d{i}");
+            cur = cur.join(&name);
+            paths.push((OsString::from(name), cur.clone()));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("leaf.txt"), b"x").unwrap();
+
+        let parent = UnixSafeFs.open_root(&dir.path).unwrap();
+        let expected = stat_id(&rfs::lstat(&art).unwrap());
+        let mut remover = Remover::new(expected);
+        remover.root_mount = parent_mount_id(parent.fd.as_fd()).unwrap();
+        let mut root_fd = Some(
+            remover
+                .open_verified(parent.fd.as_fd(), OsStr::new("art"), expected)
+                .unwrap(),
+        );
+        let mut stack = Vec::with_capacity(paths.len());
+        for (idx, (name, path)) in paths.into_iter().enumerate() {
+            let id = stat_id(&rfs::lstat(&path).unwrap());
+            let fd = if idx == 0 { root_fd.take() } else { None };
+            stack.push(Frame {
+                name,
+                id,
+                fd,
+                pending: None,
+                repaired: false,
+                retried: false,
+            });
+        }
+
+        remover
+            .ensure_open(parent.fd.as_fd(), &mut stack, 90)
+            .unwrap();
+        let open_count = stack.iter().filter(|f| f.fd.is_some()).count();
+        assert!(open_count <= MAX_OPEN_DIRS, "open_count={open_count}");
+        assert!(stack[0].fd.is_some());
+        assert!(stack[89].fd.is_some());
+        assert!(stack[90].fd.is_some());
+
+        remover.drain(parent.fd.as_fd(), &mut stack).unwrap();
+        assert!(!art.exists());
     }
 }
