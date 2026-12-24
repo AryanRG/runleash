@@ -1,0 +1,22 @@
+[package]
+name = "runleash-prune"
+description = "Safe artifact and Git worktree scanner and reaper for runleash"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-hooks = []
+
+[dependencies]
+runleash-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+runleash-testkit = { workspace = true }

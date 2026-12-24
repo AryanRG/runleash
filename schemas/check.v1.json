@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AryanRG/runleash/schemas/check.v1.json",
+  "title": "runleash.check/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "verdict", "for", "reasons", "readings", "degraded"],
+  "properties": {
+    "schema": { "const": "runleash.check/v1" },
+    "verdict": {
+      "type": "string",
+      "enum": ["GO", "HOLD"]
+    },
+    "for": {
+      "type": "string",
+      "enum": ["agent", "run"]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "MEMORY_PRESSURE",
+              "DISK_FLOOR",
+              "AGENT_LIMIT",
+              "NO_FREE_SLOT",
+              "SENSOR_UNAVAILABLE"
+            ]
+          },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "readings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pressure",
+        "psi_some_avg10",
+        "psi_full_avg10",
+        "memory_scope",
+        "memory_total_bytes",
+        "memory_available_bytes",
+        "swap_used_bytes",
+        "swap_limit_bytes",
+        "disk_free_bytes",
+        "slots",
+        "agents"
+      ],
+      "properties": {
+        "pressure": {
+          "type": ["string", "null"],
+          "enum": ["normal", "warning", "critical", null]
+        },
+        "psi_some_avg10": { "type": ["number", "null"] },
+        "psi_full_avg10": { "type": ["number", "null"] },
+        "memory_scope": {
+          "type": "string",
+          "enum": ["host", "cgroup"]
+        },
+        "memory_total_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "memory_available_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "swap_used_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "swap_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "disk_free_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "slots": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["active", "total", "waiting"],
+          "properties": {
+            "active": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 },
+            "waiting": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "agents": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["active", "max"],
+          "properties": {
+            "active": { "type": "integer", "minimum": 0 },
+            "max": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "degraded": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

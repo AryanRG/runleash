@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AryanRG/runleash/schemas/status.v1.json",
+  "title": "runleash.status/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "system", "active", "waiting", "recent", "orphaned", "degraded"],
+  "properties": {
+    "schema": { "const": "runleash.status/v1" },
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pressure",
+        "psi_some_avg10",
+        "psi_full_avg10",
+        "memory_scope",
+        "memory_total_bytes",
+        "memory_available_bytes",
+        "swap_used_bytes",
+        "swap_limit_bytes",
+        "disk_free_bytes",
+        "slots",
+        "agents"
+      ],
+      "properties": {
+        "pressure": {
+          "type": ["string", "null"],
+          "enum": ["normal", "warning", "critical", null]
+        },
+        "psi_some_avg10": { "type": ["number", "null"] },
+        "psi_full_avg10": { "type": ["number", "null"] },
+        "memory_scope": {
+          "type": "string",
+          "enum": ["host", "cgroup"]
+        },
+        "memory_total_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "memory_available_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "swap_used_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "swap_limit_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "disk_free_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "slots": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["active", "total", "waiting"],
+          "properties": {
+            "active": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 },
+            "waiting": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "agents": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["active", "max"],
+          "properties": {
+            "active": { "type": "integer", "minimum": 0 },
+            "max": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "active": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "slot",
+          "run_id",
+          "label",
+          "cwd",
+          "elapsed_ms",
+          "timeout_ms",
+          "memory_now_bytes",
+          "memory_cap_bytes"
+        ],
+        "properties": {
+          "slot": { "type": "integer", "minimum": 0 },
+          "run_id": { "type": "string" },
+          "label": { "type": "string" },
+          "cwd": { "type": "string" },
+          "cwd_b64": { "type": ["string", "null"] },
+          "elapsed_ms": { "type": "integer", "minimum": 0 },
+          "timeout_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "memory_now_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "memory_cap_bytes": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "waiting": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["position", "ticket", "run_id", "label", "cwd", "waited_ms"],
+        "properties": {
+          "position": { "type": "integer", "minimum": 1 },
+          "ticket": { "type": "integer", "minimum": 0 },
+          "run_id": { "type": "string" },
+          "label": { "type": "string" },
+          "cwd": { "type": "string" },
+          "cwd_b64": { "type": ["string", "null"] },
+          "waited_ms": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "recent": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "label",
+          "outcome",
+          "reason",
+          "receipt_missing",
+          "elapsed_ms",
+          "peak_memory_bytes",
+          "finished_at"
+        ],
+        "properties": {
+          "run_id": { "type": "string" },
+          "label": { "type": "string" },
+          "outcome": { "type": ["string", "null"] },
+          "reason": { "type": ["string", "null"] },
+          "receipt_missing": { "type": "boolean" },
+          "elapsed_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "peak_memory_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "finished_at": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "orphaned": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run_id", "label", "phase", "survivors"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "label": { "type": "string" },
+          "phase": { "type": "string" },
+          "survivors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["pid", "name"],
+              "properties": {
+                "pid": { "type": "integer" },
+                "name": { "type": "string" },
+                "status": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "degraded": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

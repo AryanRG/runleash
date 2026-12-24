@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/runleash-core",
+    "crates/runleash-sys",
+    "crates/runleash-governor",
+    "crates/runleash-prune",
+    "crates/runleash-hook",
+    "crates/runleash-testkit",
+    "crates/runleash",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AryanRG/runleash"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+disallowed_methods = "deny"
+
+[workspace.dependencies]
+runleash-core = { path = "crates/runleash-core" }
+runleash-sys = { path = "crates/runleash-sys" }
+runleash-governor = { path = "crates/runleash-governor" }
+runleash-prune = { path = "crates/runleash-prune" }
+runleash-hook = { path = "crates/runleash-hook" }
+runleash-testkit = { path = "crates/runleash-testkit" }
+
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+rustix = { version = "0.38", features = ["fs", "process", "system", "stdio", "pipe", "event"] }
+libc = "0.2"
+signal-hook = "0.3"
+getrandom = "0.3"
+
+# Dev-only dependencies
+proptest = "1"
+assert_cmd = "2"
+tempfile = "3"
+insta = { version = "1", features = ["json"] }
+jsonschema = { version = "0.28", default-features = false }
+
+[profile.release]
+panic = "unwind"

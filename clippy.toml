@@ -1,0 +1,6 @@
+# Workspace Clippy configuration.
+# Note: crates/runleash-prune/clippy.toml defines disallowed-methods forbidding
+# direct std::fs and Path filesystem calls in runleash-prune (section 4.7).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
