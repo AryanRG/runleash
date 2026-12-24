@@ -89,12 +89,23 @@ mod tests {
                 lingering: Vec::new(),
                 survivors: Vec::new(),
                 tmp_removed: true,
+                tmp_path: None,
+                tmp_path_b64: None,
             }),
             warnings: Vec::new(),
         };
 
         let value = serde_json::to_value(&receipt).unwrap();
         validate_against(include_str!("../../../../schemas/run.v1.json"), &value);
+
+        let mut kept_tmp_receipt = receipt;
+        if let Some(reap) = kept_tmp_receipt.reap.as_mut() {
+            reap.tmp_removed = false;
+            reap.tmp_path = Some("/tmp/rl-01JFW3N0".to_owned());
+            reap.tmp_path_b64 = Some("L3RtcC9ybC0wMUpGVzNOMC8=".to_owned());
+        }
+        let kept_value = serde_json::to_value(&kept_tmp_receipt).unwrap();
+        validate_against(include_str!("../../../../schemas/run.v1.json"), &kept_value);
     }
 
     #[test]

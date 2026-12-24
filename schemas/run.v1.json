@@ -170,7 +170,9 @@
           "type": "array",
           "items": { "$ref": "#/$defs/reapProcess" }
         },
-        "tmp_removed": { "type": "boolean" }
+        "tmp_removed": { "type": "boolean" },
+        "tmp_path": { "type": ["string", "null"] },
+        "tmp_path_b64": { "type": ["string", "null"] }
       }
     },
     "warnings": {

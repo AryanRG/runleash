@@ -27,6 +27,7 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 disallowed_methods = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 runleash-core = { path = "crates/runleash-core" }

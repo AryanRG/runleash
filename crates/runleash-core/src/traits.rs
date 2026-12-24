@@ -522,6 +522,11 @@ impl JournalRecordKind {
 }
 
 /// Append-only journal entry for `prune --apply` and crash recovery (sections 3.5.7, 3.5.8).
+///
+/// Records are keyed by `(apply_id, item_id)`. For multi-directory items, each
+/// `JournalRecordKind::Renaming` record must be cumulative, listing all directories moved
+/// so far together with the directory about to be moved, and `JournalRecordKind::Deleting`
+/// lists every directory in the item.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct JournalRecord {
     pub apply_id: String,
@@ -536,6 +541,18 @@ pub struct JournalRecord {
 
 /// Durable, append-only prune journal. Returns only after the record is synced.
 pub trait Journal {
+    /// Appends `record` durably and returns only after syncing the journal file.
+    ///
+    /// Callers writing a multi-directory item must include all directories moved so far
+    /// plus the directory about to be moved in every `Renaming` record so the latest
+    /// non-final record for `(apply_id, item_id)` is always self-contained for recovery.
     fn append(&mut self, record: &JournalRecord) -> io::Result<()>;
+
+    /// Returns the latest non-final record for each `(apply_id, item_id)` pair that has
+    /// no closing final record (`!record.kind.is_final()`).
+    ///
+    /// Because each `Renaming` record is cumulative (and `Deleting` lists every directory
+    /// in the item), the returned records contain every directory needed for full
+    /// multi-directory crash recovery.
     fn unfinished(&self) -> io::Result<Vec<JournalRecord>>;
 }

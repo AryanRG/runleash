@@ -28,8 +28,7 @@ const MAX_HOOK_OUTPUT_BYTES: usize = 8 * 1024;
 
 const HOOK_STATE_RUNNING: u8 = 0;
 const HOOK_STATE_WRITING: u8 = 1;
-const HOOK_STATE_DONE: u8 = 2;
-const HOOK_STATE_TIMED_OUT: u8 = 3;
+const HOOK_STATE_TIMED_OUT: u8 = 2;
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
@@ -60,10 +59,12 @@ fn exit_code_to_process(code: i32) -> ExitCode {
 ///
 /// Rules:
 /// - Skips `argv[0]`.
-/// - Skips global options and their values (`--config`, `--color`) up to the first `--`.
-/// - Skips any unknown option without consuming a value.
-/// - Inspects the first non-option token as the subcommand name.
-/// - Takes the hook path iff the subcommand is `hook` and the immediately following token
+/// - Stops and returns `false` on `--`.
+/// - Skips global options and their values (`--config`, `--color`), and skips unknown
+///   options and unknown non-subcommand tokens/values.
+/// - Returns `false` immediately upon encountering a known non-hook subcommand
+///   (`run`, `check`, `prune`, `status`, `config`, `guardian`, `help`).
+/// - Takes the hook path iff `hook` is reached and the immediately following token
 ///   is NOT `print-config`, `--help`, or `-h`.
 pub(crate) fn is_hook_pre_tool_use_invocation<S: AsRef<OsStr>>(args: &[S]) -> bool {
     let mut iter = args.iter().skip(1);
@@ -84,18 +85,27 @@ pub(crate) fn is_hook_pre_tool_use_invocation<S: AsRef<OsStr>>(args: &[S]) -> bo
             continue;
         }
 
-        // First non-option token is the subcommand name.
-        if bytes != b"hook" {
-            return false;
-        }
-
-        return match iter.next() {
-            None => true,
-            Some(next) => {
-                let next_bytes = next.as_ref().as_encoded_bytes();
-                next_bytes != b"print-config" && next_bytes != b"--help" && next_bytes != b"-h"
+        match bytes {
+            b"hook" => {
+                return match iter.next() {
+                    None => true,
+                    Some(next) => {
+                        let next_bytes = next.as_ref().as_encoded_bytes();
+                        next_bytes != b"print-config"
+                            && next_bytes != b"--help"
+                            && next_bytes != b"-h"
+                    }
+                };
             }
-        };
+            b"run" | b"check" | b"prune" | b"status" | b"config" | b"guardian" | b"help" => {
+                return false;
+            }
+            _ => {
+                // Skip unknown tokens or values of unknown/misspelled global options
+                // (for example `--agent claude` or `--confg /x.toml` before `hook`).
+                continue;
+            }
+        }
     }
 
     false
@@ -121,7 +131,7 @@ fn run_hook_fail_open(raw_args: &[OsString]) -> ! {
                     thread::sleep(WATCHDOG_WRITE_GRACE);
                     runleash_sys::unix::exit::exit_immediate(exit_code::OK);
                 }
-                Err(_) => {}
+                Err(_) => runleash_sys::unix::exit::exit_immediate(exit_code::OK),
             }
         });
 
@@ -130,6 +140,10 @@ fn run_hook_fail_open(raw_args: &[OsString]) -> ! {
     }
 
     let _ = runleash_sys::unix::signals::ignore_sigpipe();
+
+    // Suppress Rust's default panic/backtrace stderr output on the fail-open hook path
+    // so panics never leak multiple lines onto stderr (invariant H2).
+    panic::set_hook(Box::new(|_| {}));
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         commands::hook::run_pre_tool_use_raw(raw_args)
@@ -147,23 +161,18 @@ fn run_hook_fail_open(raw_args: &[OsString]) -> ! {
                 .is_ok()
             {
                 let _ = runleash_sys::unix::exit::write_stdout_single(&bytes);
-                state.store(HOOK_STATE_DONE, Ordering::SeqCst);
             }
         }
-        Ok(Ok(_)) => {
-            state.store(HOOK_STATE_DONE, Ordering::SeqCst);
-        }
+        Ok(Ok(_)) => {}
         Ok(Err(msg)) => {
-            state.store(HOOK_STATE_DONE, Ordering::SeqCst);
             let _ = writeln!(std::io::stderr(), "runleash: hook error: {msg}");
         }
         Err(_) => {
-            state.store(HOOK_STATE_DONE, Ordering::SeqCst);
             let _ = writeln!(std::io::stderr(), "runleash: hook internal panic");
         }
     }
 
-    std::process::exit(exit_code::OK);
+    runleash_sys::unix::exit::exit_immediate(exit_code::OK);
 }
 
 #[cfg(test)]
@@ -182,6 +191,20 @@ mod tests {
         assert!(is_hook_pre_tool_use_invocation(&[
             "runleash",
             "--bad",
+            "hook",
+            "pre-tool-use"
+        ]));
+        assert!(is_hook_pre_tool_use_invocation(&[
+            "runleash",
+            "--agent",
+            "claude",
+            "hook",
+            "pre-tool-use"
+        ]));
+        assert!(is_hook_pre_tool_use_invocation(&[
+            "runleash",
+            "--confg",
+            "/x.toml",
             "hook",
             "pre-tool-use"
         ]));
@@ -234,6 +257,21 @@ mod tests {
         ]));
         assert!(!is_hook_pre_tool_use_invocation(&[
             "runleash", "prune", "hook"
+        ]));
+        assert!(!is_hook_pre_tool_use_invocation(&[
+            "runleash", "check", "hook"
+        ]));
+        assert!(!is_hook_pre_tool_use_invocation(&[
+            "runleash", "status", "hook"
+        ]));
+        assert!(!is_hook_pre_tool_use_invocation(&[
+            "runleash", "config", "hook"
+        ]));
+        assert!(!is_hook_pre_tool_use_invocation(&[
+            "runleash", "guardian", "hook"
+        ]));
+        assert!(!is_hook_pre_tool_use_invocation(&[
+            "runleash", "help", "hook"
         ]));
         assert!(!is_hook_pre_tool_use_invocation(&[
             "runleash", "--config", "hook", "check"

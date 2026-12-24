@@ -37,8 +37,8 @@ pub fn run_pre_tool_use_raw(raw_args: &[OsString]) -> Result<Option<Vec<u8>>, St
         }
     }
 
-    let parsed =
-        Cli::try_parse_from(raw_args).map_err(|err| format!("invalid arguments: {err}"))?;
+    let parsed = Cli::try_parse_from(raw_args)
+        .map_err(|err| format!("invalid arguments ({:?})", err.kind()))?;
     let agent = match parsed.command {
         Command::Hook(HookArgs {
             command: HookSubcommand::PreToolUse { agent },

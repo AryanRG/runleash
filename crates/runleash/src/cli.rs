@@ -135,7 +135,13 @@ pub struct RunArgs {
     pub label: Option<String>,
 
     /// Run a single command string via a shell (`-c`), defaulting to `bash` or `sh`.
-    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = true
+    )]
     pub shell: Option<String>,
 
     /// Workload environment override in `KEY=VALUE` form (repeatable).
@@ -308,4 +314,34 @@ pub enum ConfigSubcommand {
 pub struct GuardianArgs {
     #[arg(long, value_name = "PATH")]
     pub run_dir: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_shell_flag_requires_equals_and_does_not_swallow_command() {
+        let parsed = Cli::try_parse_from(["runleash", "run", "--shell", "npm test"]).unwrap();
+        let Command::Run(run) = parsed.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(run.shell.as_deref(), Some(""));
+        assert_eq!(run.command, vec![OsString::from("npm test")]);
+
+        let parsed = Cli::try_parse_from(["runleash", "run", "--shell", "--", "npm test"]).unwrap();
+        let Command::Run(run) = parsed.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(run.shell.as_deref(), Some(""));
+        assert_eq!(run.command, vec![OsString::from("npm test")]);
+
+        let parsed =
+            Cli::try_parse_from(["runleash", "run", "--shell=/bin/zsh", "npm test"]).unwrap();
+        let Command::Run(run) = parsed.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(run.shell.as_deref(), Some("/bin/zsh"));
+        assert_eq!(run.command, vec![OsString::from("npm test")]);
+    }
 }

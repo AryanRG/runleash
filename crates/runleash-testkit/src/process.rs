@@ -136,7 +136,7 @@ impl ProcessControl for FakeProcessControl {
         if id.start.is_none() {
             return Err(ProbeError::Denied);
         }
-        if !self.live_ids.is_empty() && !self.live_ids.contains(&id) {
+        if !self.live_ids.contains(&id) {
             return Err(ProbeError::Gone);
         }
         let mut guard = self
@@ -174,5 +174,60 @@ impl SlotProbe for FakeSlotProbe {
             total: configured_slots,
             waiting: self.waiting,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_process_control_rejects_unknown_pids_when_live_ids_empty() {
+        let ctl = FakeProcessControl::new();
+        let pid = ProcId {
+            pid: 4242,
+            start: Some(100),
+        };
+        assert!(matches!(
+            ctl.signal_process(pid, Signal::Terminate),
+            Err(ProbeError::Gone)
+        ));
+        assert!(ctl.sent_signals().is_empty());
+
+        let no_start = ProcId {
+            pid: 4242,
+            start: None,
+        };
+        assert!(matches!(
+            ctl.signal_process(no_start, Signal::Terminate),
+            Err(ProbeError::Denied)
+        ));
+    }
+
+    #[test]
+    fn fake_process_control_signals_only_registered_live_identity() {
+        let mut ctl = FakeProcessControl::new();
+        let live = ProcId {
+            pid: 4242,
+            start: Some(100),
+        };
+        let reused = ProcId {
+            pid: 4242,
+            start: Some(200),
+        };
+        ctl.live_ids.insert(live);
+
+        ctl.signal_process(live, Signal::Terminate).unwrap();
+        assert!(matches!(
+            ctl.signal_process(reused, Signal::Kill),
+            Err(ProbeError::Gone)
+        ));
+        assert_eq!(
+            ctl.sent_signals(),
+            vec![RecordedSignal::Process {
+                id: live,
+                signal: Signal::Terminate,
+            }]
+        );
     }
 }

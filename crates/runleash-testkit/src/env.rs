@@ -23,11 +23,13 @@ pub struct TestEnv {
 
 impl TestEnv {
     /// Creates an isolated environment with `RUNLEASH_CONFIG=""` (no global config).
+    ///
+    /// Leaves `state_dir` uncreated so first-run state-directory creation (mode `0700`)
+    /// can be tested.
     pub fn new() -> io::Result<Self> {
         let root = TempDir::new()?;
         let state_dir = root.path().join("state");
         let fake_home = root.path().join("home");
-        fs::create_dir_all(&state_dir)?;
         fs::create_dir_all(&fake_home)?;
         Ok(Self {
             root,
@@ -52,7 +54,7 @@ impl TestEnv {
         self.root.path()
     }
 
-    /// Isolated `RUNLEASH_STATE_DIR` path.
+    /// Isolated `RUNLEASH_STATE_DIR` path (not pre-created on disk).
     #[must_use]
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
@@ -106,7 +108,8 @@ mod tests {
     #[test]
     fn test_env_isolates_state_and_config() {
         let env = TestEnv::new().unwrap();
-        assert!(env.state_dir().is_dir());
+        assert!(!env.state_dir().exists());
+        assert!(env.state_dir().starts_with(env.root_dir()));
         assert!(env.fake_home_dir().is_dir());
         assert_eq!(env.config_env_value(), OsString::new());
 

@@ -36,5 +36,7 @@ disallowed-methods = [
     { path = "std::path::Path::symlink_metadata", reason = "use SafeFs::lstat_at in runleash-prune" },
     { path = "std::path::Path::canonicalize", reason = "use SafeFs::resolve in runleash-prune" },
     { path = "std::path::Path::read_link", reason = "use SafeFs::read_link_at in runleash-prune" },
+    { path = "std::fs::DirBuilder::create", reason = "do not operate by path in runleash-prune" },
+    { path = "std::os::unix::fs::symlink", reason = "do not operate by path in runleash-prune" },
     { path = "std::path::Path::read_dir", reason = "use SafeFs::read_dir in runleash-prune" },
 ]

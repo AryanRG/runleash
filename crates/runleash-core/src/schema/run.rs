@@ -73,6 +73,10 @@ pub struct ReapReceipt {
     pub lingering: Vec<ReapProcessEntry>,
     pub survivors: Vec<ReapProcessEntry>,
     pub tmp_removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_path_b64: Option<String>,
 }
 
 /// Top-level `runleash.run/v1` receipt document.
