@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use sources::{ConfigSource, SourcedValue};
+pub use merge::{ConfigWarning, EnvOverrides, FlagOverrides, ResolvedConfig, resolve_config};
+pub use sources::{ALL_CONFIG_KEYS, ConfigSource, ConfigSources, SourcedValue};
 
 /// Supported configuration file schema version.
 pub const CONFIG_VERSION: u32 = 1;
@@ -27,6 +28,22 @@ pub enum OnLogCap {
     Kill,
 }
 
+impl OnLogCap {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Truncate => "truncate",
+            Self::Kill => "kill",
+        }
+    }
+}
+
+impl fmt::Display for OnLogCap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Thread cap mode for `run.threads`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +52,16 @@ pub enum ThreadsSetting {
     Auto,
     Off,
     Fixed(usize),
+}
+
+impl fmt::Display for ThreadsSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Off => f.write_str("off"),
+            Self::Fixed(n) => write!(f, "{n}"),
+        }
+    }
 }
 
 /// Output routing mode for `run.output`.
@@ -47,6 +74,23 @@ pub enum OutputMode {
     Both,
 }
 
+impl OutputMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Log => "log",
+            Self::Both => "both",
+        }
+    }
+}
+
+impl fmt::Display for OutputMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Private temporary directory root configuration for `run.tmp_root`.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +98,15 @@ pub enum TmpRoot {
     #[default]
     Auto,
     Path(PathBuf),
+}
+
+impl fmt::Display for TmpRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Path(path) => write!(f, "{}", path.to_string_lossy()),
+        }
+    }
 }
 
 /// Maximum concurrent agents setting for `check.max_agents`.
@@ -65,6 +118,15 @@ pub enum MaxAgents {
     Fixed(usize),
 }
 
+impl fmt::Display for MaxAgents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
 /// Maximum swap threshold setting for `check.max_swap`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +134,15 @@ pub enum MaxSwap {
     #[default]
     Auto,
     Bytes(u64),
+}
+
+impl fmt::Display for MaxSwap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Bytes(b) => f.write_str(&crate::units::format_size(*b)),
+        }
+    }
 }
 
 /// Operating mode for `runleash hook pre-tool-use`.
@@ -82,6 +153,23 @@ pub enum HookMode {
     Steer,
     Observe,
     Off,
+}
+
+impl HookMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Observe => "observe",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for HookMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// `[slots]` configuration table.
@@ -259,9 +347,21 @@ impl Config {
 pub enum ConfigError {
     Unsupported,
     Parse(String),
-    InvalidValue { key: String, message: String },
-    DisallowedProjectKey { key: String },
-    CeilingExceeded { key: String, message: String },
+    UnknownKey {
+        key: String,
+        suggestion: Option<String>,
+    },
+    InvalidValue {
+        key: String,
+        message: String,
+    },
+    DisallowedProjectKey {
+        key: String,
+    },
+    CeilingExceeded {
+        key: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -269,6 +369,10 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Unsupported => f.write_str("config operation not yet implemented"),
             Self::Parse(msg) => write!(f, "config parse error: {msg}"),
+            Self::UnknownKey { key, suggestion } => match suggestion {
+                Some(s) => write!(f, "unknown config key `{key}` (did you mean `{s}`?)"),
+                None => write!(f, "unknown config key `{key}`"),
+            },
             Self::InvalidValue { key, message } => {
                 write!(f, "invalid config value for `{key}`: {message}")
             }
