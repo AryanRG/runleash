@@ -1,0 +1,18 @@
+[package]
+name = "runleash-sys"
+description = "OS-specific macOS and Linux primitives for runleash"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom = { workspace = true }
+libc = { workspace = true }
+runleash-core = { workspace = true }
+rustix = { workspace = true }
+signal-hook = { workspace = true }

@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AryanRG/runleash/schemas/run.v1.json",
+  "title": "runleash.run/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "run_id",
+    "runleash_version",
+    "label",
+    "command",
+    "cwd",
+    "outcome",
+    "reason",
+    "exit_code",
+    "workload",
+    "queued_at",
+    "started_at",
+    "finished_at",
+    "queue_ms",
+    "elapsed_ms",
+    "slot",
+    "limits",
+    "memory",
+    "disk",
+    "log",
+    "reap",
+    "warnings"
+  ],
+  "properties": {
+    "schema": { "const": "runleash.run/v1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "runleash_version": { "type": "string", "minLength": 1 },
+    "label": { "type": "string" },
+    "command": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "cwd": { "type": "string" },
+    "cwd_b64": { "type": ["string", "null"] },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "success",
+        "failed",
+        "signaled",
+        "limit",
+        "cancelled",
+        "not_started",
+        "internal_error",
+        "supervisor_lost"
+      ]
+    },
+    "reason": {
+      "type": ["string", "null"],
+      "enum": [
+        "MEMORY_CAP",
+        "TIMEOUT",
+        "DISK_FLOOR",
+        "LOG_CAP",
+        "MEMORY_PROBE",
+        "QUEUE_TIMEOUT",
+        "CAPACITY_HOLD",
+        "CANCELLED",
+        "REAP_INCOMPLETE",
+        "SPAWN_FAILED",
+        "INTERNAL",
+        "SUPERVISOR_LOST",
+        null
+      ]
+    },
+    "exit_code": { "type": ["integer", "null"] },
+    "workload": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["exit_code", "signal"],
+      "properties": {
+        "exit_code": { "type": ["integer", "null"] },
+        "signal": { "type": ["integer", "null"] }
+      }
+    },
+    "queued_at": { "type": "string" },
+    "started_at": { "type": ["string", "null"] },
+    "finished_at": { "type": "string" },
+    "queue_ms": { "type": "integer", "minimum": 0 },
+    "elapsed_ms": { "type": "integer", "minimum": 0 },
+    "slot": { "type": ["integer", "null"], "minimum": 0 },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["memory_bytes", "timeout_ms", "disk_floor_bytes", "log_cap_bytes"],
+      "properties": {
+        "memory_bytes": { "type": "integer", "minimum": 0 },
+        "timeout_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "disk_floor_bytes": { "type": "integer", "minimum": 0 },
+        "log_cap_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "memory": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "peak_enforced_bytes",
+        "peak_sum_bytes",
+        "peak_process_bytes",
+        "samples",
+        "probe",
+        "degraded",
+        "top_at_peak"
+      ],
+      "properties": {
+        "peak_enforced_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "peak_sum_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "peak_process_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "samples": { "type": "integer", "minimum": 0 },
+        "probe": { "type": "string" },
+        "degraded": { "type": "boolean" },
+        "top_at_peak": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pid", "name", "bytes"],
+            "properties": {
+              "pid": { "type": "integer" },
+              "name": { "type": "string" },
+              "bytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "disk": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["min_free_bytes"],
+      "properties": {
+        "min_free_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "log": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["path", "bytes", "truncated"],
+      "properties": {
+        "path": { "type": "string" },
+        "path_b64": { "type": ["string", "null"] },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "reap": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["signals", "lingering", "survivors", "tmp_removed"],
+      "properties": {
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["SIGINT", "SIGTERM", "SIGCONT", "SIGSTOP", "SIGKILL"]
+          }
+        },
+        "lingering": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/reapProcess" }
+        },
+        "survivors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/reapProcess" }
+        },
+        "tmp_removed": { "type": "boolean" },
+        "tmp_path": { "type": ["string", "null"] },
+        "tmp_path_b64": { "type": ["string", "null"] }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "REAP_INCOMPLETE",
+          "CLEANUP_FAILED",
+          "TMP_IN_MEMORY",
+          "GUARDIAN_STALLED",
+          "GUARDIAN_LOST",
+          "SESSION_UNCONFIRMED",
+          "RECEIPT_COPY_FAILED"
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "reapProcess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pid", "name"],
+      "properties": {
+        "pid": { "type": "integer" },
+        "name": { "type": "string" },
+        "status": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

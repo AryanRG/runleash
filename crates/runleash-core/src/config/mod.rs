@@ -1,0 +1,314 @@
+//! Configuration model, parsing, precedence merging, policy ceilings, and source tracking
+//! (section 3.7 of `docs/design.md`).
+
+pub mod ceilings;
+pub mod merge;
+pub mod parse;
+pub mod sources;
+
+use core::fmt;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+pub use sources::{ConfigSource, SourcedValue};
+
+/// Supported configuration file schema version.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Action taken when the log file reaches `run.log_cap`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnLogCap {
+    #[default]
+    Truncate,
+    Kill,
+}
+
+/// Thread cap mode for `run.threads`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadsSetting {
+    #[default]
+    Auto,
+    Off,
+    Fixed(usize),
+}
+
+/// Output routing mode for `run.output`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    Stream,
+    Log,
+    #[default]
+    Both,
+}
+
+/// Private temporary directory root configuration for `run.tmp_root`.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TmpRoot {
+    #[default]
+    Auto,
+    Path(PathBuf),
+}
+
+/// Maximum concurrent agents setting for `check.max_agents`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaxAgents {
+    #[default]
+    Auto,
+    Fixed(usize),
+}
+
+/// Maximum swap threshold setting for `check.max_swap`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaxSwap {
+    #[default]
+    Auto,
+    Bytes(u64),
+}
+
+/// Operating mode for `runleash hook pre-tool-use`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookMode {
+    #[default]
+    Steer,
+    Observe,
+    Off,
+}
+
+/// `[slots]` configuration table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SlotsConfig {
+    pub count: usize,
+}
+
+/// `[run.grace]` configuration table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct GraceConfig {
+    pub interrupt: Duration,
+    pub terminate: Duration,
+    pub kill: Duration,
+}
+
+impl Default for GraceConfig {
+    fn default() -> Self {
+        Self {
+            interrupt: Duration::from_secs(2),
+            terminate: Duration::from_secs(3),
+            kill: Duration::from_secs(5),
+        }
+    }
+}
+
+/// `[run]` configuration table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RunConfig {
+    pub memory_bytes: u64,
+    /// `None` (or `Duration::ZERO` in input) means unlimited timeout.
+    pub timeout: Option<Duration>,
+    /// `Duration::ZERO` means try once without waiting.
+    pub queue_timeout: Duration,
+    pub disk_floor_bytes: u64,
+    pub log_cap_bytes: u64,
+    pub on_log_cap: OnLogCap,
+    pub threads: ThreadsSetting,
+    pub output: OutputMode,
+    pub sample_interval: Duration,
+    pub tmp_root: TmpRoot,
+    pub grace: GraceConfig,
+    pub env: BTreeMap<String, String>,
+}
+
+/// `[policy]` hard ceiling table (global config only).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    pub max_memory_bytes: u64,
+    pub max_timeout: Duration,
+    pub min_disk_floor_bytes: u64,
+    pub allow_project_env: bool,
+}
+
+/// `[check]` configuration table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CheckConfig {
+    pub max_agents: MaxAgents,
+    pub max_swap: MaxSwap,
+    pub agent_names: Vec<String>,
+}
+
+/// `[prune]` configuration table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PruneConfig {
+    pub older_than: Duration,
+    pub min_size_bytes: u64,
+    pub keep: Vec<PathBuf>,
+    pub consumer_roots: Vec<PathBuf>,
+}
+
+/// `[hook]` configuration table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct HookConfig {
+    pub mode: HookMode,
+    pub extra_heavy: Vec<String>,
+    pub never_heavy: Vec<String>,
+}
+
+/// `[receipts]` retention configuration table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ReceiptsConfig {
+    pub keep_runs: usize,
+    pub keep_days: u32,
+    pub max_total_logs_bytes: u64,
+    pub record_args: bool,
+}
+
+/// Complete effective configuration for `runleash` (section 3.7.2).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Config {
+    pub version: u32,
+    pub slots: SlotsConfig,
+    pub run: RunConfig,
+    pub policy: PolicyConfig,
+    pub check: CheckConfig,
+    pub prune: PruneConfig,
+    pub hook: HookConfig,
+    pub receipts: ReceiptsConfig,
+}
+
+impl Config {
+    /// Derives machine-default configuration from the smallest memory scope total
+    /// in bytes (sections 3.4 and 3.7.2).
+    #[must_use]
+    pub fn defaults_for_ram_bytes(ram_bytes: u64) -> Self {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let ram_gib_rounded = ram_bytes.saturating_add(GIB / 2) / GIB;
+        let slots_u64 = (ram_gib_rounded.saturating_add(4) / 8).clamp(1, 4);
+        let slots = usize::try_from(slots_u64).unwrap_or(1);
+
+        let default_memory = (ram_bytes / 2) / slots_u64;
+        let default_max_memory = (ram_bytes / 4).saturating_mul(3);
+
+        Self {
+            version: CONFIG_VERSION,
+            slots: SlotsConfig { count: slots },
+            run: RunConfig {
+                memory_bytes: default_memory,
+                timeout: Some(Duration::from_secs(30 * 60)),
+                queue_timeout: Duration::from_secs(30 * 60),
+                disk_floor_bytes: 10 * GIB,
+                log_cap_bytes: 64 * MIB,
+                on_log_cap: OnLogCap::Truncate,
+                threads: ThreadsSetting::Auto,
+                output: OutputMode::Both,
+                sample_interval: Duration::from_millis(500),
+                tmp_root: TmpRoot::Auto,
+                grace: GraceConfig::default(),
+                env: BTreeMap::new(),
+            },
+            policy: PolicyConfig {
+                max_memory_bytes: default_max_memory,
+                max_timeout: Duration::from_secs(2 * 60 * 60),
+                min_disk_floor_bytes: 5 * GIB,
+                allow_project_env: false,
+            },
+            check: CheckConfig {
+                max_agents: MaxAgents::Auto,
+                max_swap: MaxSwap::Auto,
+                agent_names: vec![
+                    "claude".to_owned(),
+                    "codex".to_owned(),
+                    "cursor-agent".to_owned(),
+                    "gemini".to_owned(),
+                    "opencode".to_owned(),
+                    "aider".to_owned(),
+                ],
+            },
+            prune: PruneConfig {
+                older_than: Duration::from_secs(7 * 24 * 60 * 60),
+                min_size_bytes: MIB,
+                keep: Vec::new(),
+                consumer_roots: Vec::new(),
+            },
+            hook: HookConfig {
+                mode: HookMode::Steer,
+                extra_heavy: Vec::new(),
+                never_heavy: Vec::new(),
+            },
+            receipts: ReceiptsConfig {
+                keep_runs: 200,
+                keep_days: 14,
+                max_total_logs_bytes: GIB,
+                record_args: true,
+            },
+        }
+    }
+}
+
+/// Configuration loading or validation error.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ConfigError {
+    Unsupported,
+    Parse(String),
+    InvalidValue { key: String, message: String },
+    DisallowedProjectKey { key: String },
+    CeilingExceeded { key: String, message: String },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("config operation not yet implemented"),
+            Self::Parse(msg) => write!(f, "config parse error: {msg}"),
+            Self::InvalidValue { key, message } => {
+                write!(f, "invalid config value for `{key}`: {message}")
+            }
+            Self::DisallowedProjectKey { key } => {
+                write!(f, "key `{key}` is not allowed in project runleash.toml")
+            }
+            Self::CeilingExceeded { key, message } => {
+                write!(f, "policy ceiling exceeded for `{key}`: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_spec_ram_table() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let c8 = Config::defaults_for_ram_bytes(8 * GIB);
+        assert_eq!(c8.slots.count, 1);
+        assert_eq!(c8.run.memory_bytes, 4 * GIB);
+
+        let c16 = Config::defaults_for_ram_bytes(16 * GIB);
+        assert_eq!(c16.slots.count, 2);
+        assert_eq!(c16.run.memory_bytes, 4 * GIB);
+
+        // 15.5 GiB must round to 16 GiB and yield 2 slots (section 3.7.2).
+        let c15_5 = Config::defaults_for_ram_bytes(15 * GIB + GIB / 2);
+        assert_eq!(c15_5.slots.count, 2);
+
+        let c32 = Config::defaults_for_ram_bytes(32 * GIB);
+        assert_eq!(c32.slots.count, 4);
+        assert_eq!(c32.run.memory_bytes, 4 * GIB);
+
+        let c64 = Config::defaults_for_ram_bytes(64 * GIB);
+        assert_eq!(c64.slots.count, 4);
+        assert_eq!(c64.run.memory_bytes, 8 * GIB);
+    }
+}

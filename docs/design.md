@@ -2017,12 +2017,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  test-linux:
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@<full commit SHA>
@@ -2035,7 +2031,24 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@<full commit SHA>
         with:
-          name: receipts-${{ matrix.os }}
+          name: receipts-ubuntu-latest
+          path: target/test-artifacts
+
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@<full commit SHA>
+      # unit, integration and doc tests of the library crates
+      - run: cargo test --workspace --exclude runleash --locked
+      # unit tests of the binary crate
+      - run: cargo test -p runleash --locked --bins
+      # end-to-end and contract tests, the only ones that use test-hooks
+      - run: cargo test -p runleash --locked --features test-hooks --test e2e --test contract -- --test-threads=2
+      - if: failure()
+        uses: actions/upload-artifact@<full commit SHA>
+        with:
+          name: receipts-macos-latest
           path: target/test-artifacts
 
   privileged-linux:
@@ -2076,16 +2089,18 @@ jobs:
 
   required:
     if: always()
-    needs: [lint, test, privileged-linux, git-baseline, macos-clippy, msrv]
+    needs: [lint, test-linux, test-macos, privileged-linux, git-baseline, macos-clippy, msrv]
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = "false"
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'length == 7 and all(.[]; .result == "success")' <<<"$NEEDS"
 ```
 
 Notes:
 
 - `test-hooks` is never combined with `--workspace`. Only three crates define it (section 6.2), and `-p runleash` turns it on in all of them. The library crates are tested without it.
-- The `test` job names its test targets, so it does not build or list the privileged one.
+- The `test-linux` and `test-macos` jobs name their test targets, so they do not build or list the privileged one.
 - `run-privileged-tests.sh` contains one test command, `cargo test -p runleash --locked --features test-hooks --test privileged -- --ignored --test-threads=1`, and a cleanup step that unmounts what a failed test left behind. It fails if no test ran. The tests use `sudo -n mount -t tmpfs -o size=1m` and `sudo -n mount --bind`. Loop devices are not used, because they are unreliable on hosted runners. Tests on a 1 MiB filesystem pass `--disk-floor 0`.
 - `git-baseline` runs the reaper tests with the oldest Git version among the supported systems. It uses a normal user, because `prune --apply` refuses to run as root.
 - `rust-toolchain.toml` pins the development toolchain. The `+1.85` override checks the MSRV.

@@ -1,0 +1,42 @@
+# Clippy configuration for runleash-prune (section 4.7).
+# All filesystem access in scanned trees must go through SafeFs with descriptors.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+disallowed-methods = [
+    { path = "std::fs::read", reason = "use SafeFs::read_regular_file_capped in runleash-prune" },
+    { path = "std::fs::read_to_string", reason = "use SafeFs::read_regular_file_capped in runleash-prune" },
+    { path = "std::fs::read_dir", reason = "use SafeFs::read_dir in runleash-prune" },
+    { path = "std::fs::read_link", reason = "use SafeFs::read_link_at in runleash-prune" },
+    { path = "std::fs::metadata", reason = "use SafeFs::lstat_at in runleash-prune" },
+    { path = "std::fs::symlink_metadata", reason = "use SafeFs::lstat_at in runleash-prune" },
+    { path = "std::fs::exists", reason = "use SafeFs in runleash-prune" },
+    { path = "std::fs::canonicalize", reason = "use SafeFs::resolve in runleash-prune" },
+    { path = "std::fs::write", reason = "use SafeFs or Journal in runleash-prune" },
+    { path = "std::fs::copy", reason = "do not operate by path in runleash-prune" },
+    { path = "std::fs::rename", reason = "use SafeFs::rename_exclusive in runleash-prune" },
+    { path = "std::fs::remove_file", reason = "use SafeFs::remove_tree in runleash-prune" },
+    { path = "std::fs::remove_dir", reason = "use SafeFs::remove_tree in runleash-prune" },
+    { path = "std::fs::remove_dir_all", reason = "use SafeFs::remove_tree in runleash-prune" },
+    { path = "std::fs::create_dir", reason = "do not operate by path in runleash-prune" },
+    { path = "std::fs::create_dir_all", reason = "do not operate by path in runleash-prune" },
+    { path = "std::fs::hard_link", reason = "do not operate by path in runleash-prune" },
+    { path = "std::fs::set_permissions", reason = "use SafeFs in runleash-prune" },
+    { path = "std::fs::File::open", reason = "use SafeFs::read_regular_file_capped in runleash-prune" },
+    { path = "std::fs::File::create", reason = "use SafeFs or Journal in runleash-prune" },
+    { path = "std::fs::File::create_new", reason = "use SafeFs or Journal in runleash-prune" },
+    { path = "std::fs::OpenOptions::open", reason = "use SafeFs in runleash-prune" },
+    { path = "std::path::Path::exists", reason = "use SafeFs in runleash-prune" },
+    { path = "std::path::Path::try_exists", reason = "use SafeFs in runleash-prune" },
+    { path = "std::path::Path::is_file", reason = "use SafeFs::lstat_at in runleash-prune" },
+    { path = "std::path::Path::is_dir", reason = "use SafeFs::lstat_at in runleash-prune" },
+    { path = "std::path::Path::is_symlink", reason = "use SafeFs::lstat_at in runleash-prune" },
+    { path = "std::path::Path::metadata", reason = "use SafeFs::lstat_at in runleash-prune" },
+    { path = "std::path::Path::symlink_metadata", reason = "use SafeFs::lstat_at in runleash-prune" },
+    { path = "std::path::Path::canonicalize", reason = "use SafeFs::resolve in runleash-prune" },
+    { path = "std::path::Path::read_link", reason = "use SafeFs::read_link_at in runleash-prune" },
+    { path = "std::fs::DirBuilder::create", reason = "do not operate by path in runleash-prune" },
+    { path = "std::os::unix::fs::symlink", reason = "do not operate by path in runleash-prune" },
+    { path = "std::path::Path::read_dir", reason = "use SafeFs::read_dir in runleash-prune" },
+]

@@ -1,0 +1,55 @@
+[package]
+name = "runleash"
+description = "Limit heavy commands from parallel coding agents and safely reap leftover build artifacts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-hooks = ["runleash-governor/test-hooks", "runleash-prune/test-hooks"]
+
+[[bin]]
+name = "runleash"
+path = "src/main.rs"
+
+[[bin]]
+name = "leash-fixture"
+path = "src/bin/leash-fixture/main.rs"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "contract"
+path = "tests/contract/main.rs"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "privileged"
+path = "tests/privileged/main.rs"
+required-features = ["test-hooks"]
+
+[dependencies]
+clap = { workspace = true }
+runleash-core = { workspace = true }
+runleash-governor = { workspace = true }
+runleash-hook = { workspace = true }
+runleash-prune = { workspace = true }
+runleash-sys = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+assert_cmd = { workspace = true }
+insta = { workspace = true }
+jsonschema = { workspace = true }
+proptest = { workspace = true }
+runleash-testkit = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AryanRG/runleash/schemas/prune.v1.json",
+  "title": "runleash.prune/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "mode", "roots", "items", "totals", "limitations", "warnings"],
+  "properties": {
+    "schema": { "const": "runleash.prune/v1" },
+    "mode": {
+      "type": "string",
+      "enum": ["dry_run", "apply"]
+    },
+    "roots": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "path",
+          "kind",
+          "decision",
+          "reasons",
+          "allocated_bytes",
+          "last_activity",
+          "directories",
+          "repository",
+          "rebuild"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "path": { "type": "string" },
+          "path_b64": { "type": ["string", "null"] },
+          "kind": {
+            "type": "string",
+            "enum": ["venv", "node-modules", "cargo-target", "cache", "worktree"]
+          },
+          "decision": {
+            "type": "string",
+            "enum": ["REMOVE", "KEEP"]
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["code", "message"],
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "UNSAFE_PATH",
+                    "MOUNT_BOUNDARY",
+                    "NOT_OWNER",
+                    "SIGNATURE",
+                    "KEPT",
+                    "RECENT",
+                    "NESTED_REPO",
+                    "TRACKED_FILES",
+                    "IN_USE",
+                    "PROJECT_IN_USE",
+                    "EXTERNAL_DEPENDENCY",
+                    "CHECK_FAILED",
+                    "MAIN_WORKTREE",
+                    "WORKTREE_LOCKED",
+                    "OPERATION_IN_PROGRESS",
+                    "DIRTY",
+                    "HIDDEN_CHANGES",
+                    "IGNORED_FILES",
+                    "SUBMODULES",
+                    "UNPUSHED_COMMITS",
+                    "UNBORN_HEAD",
+                    "CHANGED_SINCE_PLAN"
+                  ]
+                },
+                "message": { "type": "string" }
+              }
+            }
+          },
+          "allocated_bytes": { "type": "integer", "minimum": 0 },
+          "last_activity": { "type": ["string", "null"] },
+          "directories": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "device", "inode", "mtime_ns"],
+              "properties": {
+                "path": { "type": "string" },
+                "path_b64": { "type": ["string", "null"] },
+                "device": { "type": "integer", "minimum": 0 },
+                "inode": { "type": "integer", "minimum": 0 },
+                "mtime_ns": { "type": "integer" }
+              }
+            }
+          },
+          "repository": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["root", "branch", "head"],
+            "properties": {
+              "root": { "type": "string" },
+              "root_b64": { "type": ["string", "null"] },
+              "branch": { "type": ["string", "null"] },
+              "head": { "type": ["string", "null"] },
+              "rescue_refs": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          },
+          "rebuild": {
+            "type": ["object", "null"]
+          },
+          "result": {
+            "type": ["string", "null"],
+            "enum": ["removed", "refused", "restored", "failed", null]
+          }
+        }
+      }
+    },
+    "totals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate_count",
+        "remove_count",
+        "keep_count",
+        "remove_allocated_bytes",
+        "keep_allocated_bytes"
+      ],
+      "properties": {
+        "candidate_count": { "type": "integer", "minimum": 0 },
+        "remove_count": { "type": "integer", "minimum": 0 },
+        "keep_count": { "type": "integer", "minimum": 0 },
+        "remove_allocated_bytes": { "type": "integer", "minimum": 0 },
+        "keep_allocated_bytes": { "type": "integer", "minimum": 0 },
+        "measured_freed_bytes": { "type": ["integer", "null"] }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
