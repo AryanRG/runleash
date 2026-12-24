@@ -157,16 +157,76 @@ const HOOK_KEYS: &[&str] = &["mode", "extra_heavy", "never_heavy"];
 
 const RECEIPTS_KEYS: &[&str] = &["keep_runs", "keep_days", "max_total_logs", "record_args"];
 
+/// Minimum allowed `run.sample_interval` duration.
+pub const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Maximum allowed `run.sample_interval` duration.
+pub const MAX_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum allowed duration for each `[run.grace]` step (`interrupt`, `terminate`, `kill`).
+pub const MAX_GRACE_STEP: Duration = Duration::from_secs(60);
+
+/// Validates that `run.sample_interval` is within `50ms..=5s`.
+pub fn validate_sample_interval(dur: Duration) -> Result<(), ConfigError> {
+    if dur < MIN_SAMPLE_INTERVAL || dur > MAX_SAMPLE_INTERVAL {
+        return Err(ConfigError::InvalidValue {
+            key: "run.sample_interval".to_owned(),
+            message: "sample interval must be between 50ms and 5s".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that a `[run.grace]` step duration is at most `60s`.
+pub fn validate_grace_step(key: &str, dur: Duration) -> Result<(), ConfigError> {
+    if dur > MAX_GRACE_STEP {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_owned(),
+            message: "grace duration must be at most 60s".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn format_toml_parse_error(input: &str, err: &toml::de::Error) -> String {
+    let msg = err.message();
+    if let Some(span) = err.span() {
+        let (line, col) = byte_offset_to_line_col(input, span.start);
+        format!("line {line}, column {col}: {msg}")
+    } else {
+        msg.to_owned()
+    }
+}
+
+fn byte_offset_to_line_col(input: &str, byte_offset: usize) -> (usize, usize) {
+    let mut end = byte_offset.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &input[..end];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = match prefix.rfind('\n') {
+        Some(pos) => prefix[pos + 1..].chars().count() + 1,
+        None => prefix.chars().count() + 1,
+    };
+    (line, col)
+}
+
 /// Parses a global `runleash.toml` document.
 pub fn parse_global_toml(input: &str) -> Result<RawGlobalConfig, ConfigError> {
-    let table: toml::Table =
-        toml::from_str(input).map_err(|err| ConfigError::Parse(err.to_string()))?;
+    let table: toml::Table = toml::from_str(input)
+        .map_err(|err| ConfigError::Parse(format_toml_parse_error(input, &err)))?;
 
     let mut out = RawGlobalConfig::default();
 
+    // Check `version` before unknown keys so future schema versions report a version error first.
+    if let Some(version_val) = table.get("version") {
+        out.version = Some(parse_version(version_val)?);
+    }
+
     for (key, value) in &table {
         match key.as_str() {
-            "version" => out.version = Some(parse_version(value)?),
+            "version" => {}
             "slots" => out.slots = Some(parse_slots_table(expect_table("slots", value)?)?),
             "run" => out.run = Some(parse_run_table(expect_table("run", value)?)?),
             "policy" => out.policy = Some(parse_policy_table(expect_table("policy", value)?)?),
@@ -187,14 +247,19 @@ pub fn parse_global_toml(input: &str) -> Result<RawGlobalConfig, ConfigError> {
 
 /// Parses a project `runleash.toml` document, rejecting disallowed keys (section 3.7.1).
 pub fn parse_project_toml(input: &str) -> Result<RawProjectConfig, ConfigError> {
-    let table: toml::Table =
-        toml::from_str(input).map_err(|err| ConfigError::Parse(err.to_string()))?;
+    let table: toml::Table = toml::from_str(input)
+        .map_err(|err| ConfigError::Parse(format_toml_parse_error(input, &err)))?;
 
     let mut out = RawProjectConfig::default();
 
+    // Check `version` before unknown or disallowed keys.
+    if let Some(version_val) = table.get("version") {
+        out.version = Some(parse_version(version_val)?);
+    }
+
     for (key, value) in &table {
         match key.as_str() {
-            "version" => out.version = Some(parse_version(value)?),
+            "version" => {}
             "run" => out.run = Some(parse_run_table(expect_table("run", value)?)?),
             "prune" => {
                 out.prune = Some(parse_project_prune_table(expect_table("prune", value)?)?);
@@ -263,7 +328,7 @@ pub fn parse_env_override_pair(raw: &str) -> Result<(String, String), ConfigErro
     let Some((k, v)) = raw.split_once('=') else {
         return Err(ConfigError::InvalidValue {
             key: "run.env".to_owned(),
-            message: format!("expected `KEY=VALUE`, got `{raw}`"),
+            message: "expected `KEY=VALUE`".to_owned(),
         });
     };
     validate_env_key(k)?;
@@ -280,7 +345,7 @@ fn validate_env_key(k: &str) -> Result<(), ConfigError> {
     if k.is_empty() || k.contains('=') || k.contains('\0') {
         return Err(ConfigError::InvalidValue {
             key: "run.env".to_owned(),
-            message: format!("invalid environment variable name `{k}`"),
+            message: "invalid environment variable name (must be non-empty and must not contain `=` or NUL)".to_owned(),
         });
     }
     Ok(())
@@ -377,12 +442,7 @@ fn parse_run_table(table: &toml::Table) -> Result<RawRunConfig, ConfigError> {
             }
             "sample_interval" => {
                 let dur = parse_duration_value("run.sample_interval", value)?;
-                if dur.is_zero() {
-                    return Err(ConfigError::InvalidValue {
-                        key: "run.sample_interval".to_owned(),
-                        message: "sample interval must be greater than 0".to_owned(),
-                    });
-                }
+                validate_sample_interval(dur)?;
                 out.sample_interval = Some(dur);
             }
             "tmp_root" => {
@@ -416,13 +476,19 @@ fn parse_grace_table(table: &toml::Table) -> Result<RawGraceConfig, ConfigError>
     for (key, value) in table {
         match key.as_str() {
             "interrupt" => {
-                out.interrupt = Some(parse_duration_value("run.grace.interrupt", value)?);
+                let dur = parse_duration_value("run.grace.interrupt", value)?;
+                validate_grace_step("run.grace.interrupt", dur)?;
+                out.interrupt = Some(dur);
             }
             "terminate" => {
-                out.terminate = Some(parse_duration_value("run.grace.terminate", value)?);
+                let dur = parse_duration_value("run.grace.terminate", value)?;
+                validate_grace_step("run.grace.terminate", dur)?;
+                out.terminate = Some(dur);
             }
             "kill" => {
-                out.kill = Some(parse_duration_value("run.grace.kill", value)?);
+                let dur = parse_duration_value("run.grace.kill", value)?;
+                validate_grace_step("run.grace.kill", dur)?;
+                out.kill = Some(dur);
             }
             _ => return Err(unknown_key("run.grace", key, GRACE_KEYS)),
         }
@@ -1136,5 +1202,142 @@ mode = "observe"
         assert_eq!(check.max_swap, Some(MaxSwap::Bytes(4 * 1024 * 1024 * 1024)));
 
         assert_eq!(raw.hook.as_ref().unwrap().mode, Some(HookMode::Observe));
+    }
+
+    #[test]
+    fn sample_interval_and_grace_bounds_enforced_in_global_and_project() {
+        // Out-of-range sample_interval values must fail with InvalidValue in both global and project.
+        for bad in ["0", "49ms", "5001ms", "6s", "24h"] {
+            let doc = format!("[run]\nsample_interval = \"{bad}\"\n");
+            for res in [
+                parse_global_toml(&doc).map(|_| ()),
+                parse_project_toml(&doc).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(res, Err(ConfigError::InvalidValue { ref key, .. }) if key == "run.sample_interval"),
+                    "expected InvalidValue(run.sample_interval) for `{bad}`, got {res:?}"
+                );
+            }
+        }
+
+        // Exact edge bounds (50ms and 5s) must be accepted.
+        for (raw_dur, expected) in [
+            ("50ms", Duration::from_millis(50)),
+            ("5s", Duration::from_secs(5)),
+        ] {
+            let doc = format!("[run]\nsample_interval = \"{raw_dur}\"\n");
+            let g = parse_global_toml(&doc).unwrap();
+            assert_eq!(g.run.as_ref().unwrap().sample_interval, Some(expected));
+            let p = parse_project_toml(&doc).unwrap();
+            assert_eq!(p.run.as_ref().unwrap().sample_interval, Some(expected));
+        }
+
+        // Out-of-range [run.grace] steps (> 60s) must fail with InvalidValue in both global and project.
+        for (field, bad) in [
+            ("interrupt", "61s"),
+            ("interrupt", "60001ms"),
+            ("terminate", "2m"),
+            ("kill", "1h"),
+        ] {
+            let doc = format!("[run.grace]\n{field} = \"{bad}\"\n");
+            let expected_key = format!("run.grace.{field}");
+            for res in [
+                parse_global_toml(&doc).map(|_| ()),
+                parse_project_toml(&doc).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(res, Err(ConfigError::InvalidValue { ref key, .. }) if key == &expected_key),
+                    "expected InvalidValue({expected_key}) for `{bad}`, got {res:?}"
+                );
+            }
+        }
+
+        // Exact edge bounds (0 and 60s) must be accepted in both global and project.
+        let edge_doc = "[run.grace]\ninterrupt = \"0\"\nterminate = \"60s\"\nkill = \"60s\"\n";
+        for grace in [
+            parse_global_toml(edge_doc)
+                .unwrap()
+                .run
+                .unwrap()
+                .grace
+                .unwrap(),
+            parse_project_toml(edge_doc)
+                .unwrap()
+                .run
+                .unwrap()
+                .grace
+                .unwrap(),
+        ] {
+            assert_eq!(grace.interrupt, Some(Duration::ZERO));
+            assert_eq!(grace.terminate, Some(Duration::from_secs(60)));
+            assert_eq!(grace.kill, Some(Duration::from_secs(60)));
+        }
+    }
+
+    #[test]
+    fn version_is_checked_before_unknown_or_disallowed_keys() {
+        // `alpha_future_key` sorts before `version` in toml::Table (BTreeMap).
+        let global_doc = "alpha_future_key = true\nversion = 2\n";
+        let err = parse_global_toml(global_doc).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "version"),
+            "expected version error before unknown key, got {err:?}"
+        );
+
+        let project_doc = "alpha_future_key = true\nversion = 2\n[slots]\ncount = 4\n";
+        let err = parse_project_toml(project_doc).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "version"),
+            "expected version error before unknown/disallowed project key, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_toml_keys_are_rejected() {
+        let dup_run = "[run]\nmemory = \"2GiB\"\nmemory = \"4GiB\"\n";
+        assert!(matches!(
+            parse_global_toml(dup_run),
+            Err(ConfigError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_project_toml(dup_run),
+            Err(ConfigError::Parse(_))
+        ));
+
+        let dup_top = "version = 1\nversion = 1\n";
+        assert!(matches!(
+            parse_global_toml(dup_top),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_errors_do_not_leak_raw_toml_lines_or_env_values() {
+        let secret = "ghp_super_secret_token_987654321";
+        let broken_toml = format!("[run.env]\nAPI_TOKEN = \"{secret}\n");
+        let err = parse_global_toml(&broken_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("line 2"),
+            "expected line number in parse error: {msg}"
+        );
+        assert!(
+            !msg.contains(secret),
+            "TOML parse error leaked secret line content: {msg}"
+        );
+
+        let project_err = parse_project_toml(&broken_toml).unwrap_err();
+        let project_msg = project_err.to_string();
+        assert!(
+            !project_msg.contains(secret),
+            "project TOML parse error leaked secret line content: {project_msg}"
+        );
+
+        let env_err = parse_env_override_pair(secret).unwrap_err();
+        let env_msg = env_err.to_string();
+        assert!(
+            !env_msg.contains(secret),
+            "malformed --env error leaked raw value: {env_msg}"
+        );
     }
 }

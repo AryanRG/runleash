@@ -167,10 +167,16 @@ keep = ["fixtures/venv"]
     assert_eq!(values["run.memory"]["source"]["var"], "RUNLEASH_MEMORY");
     assert_eq!(values["run.threads"]["value"], 4);
     assert_eq!(values["run.threads"]["source"]["kind"], "env");
-    // Project run.env was ignored; global run.env was kept.
-    assert_eq!(values["run.env"]["value"]["GLOBAL_ONLY"], "yes");
+    // Project run.env was ignored; global run.env was kept and redacted.
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(values["run.env"]["value"]["GLOBAL_ONLY"], "<redacted>");
+    assert_eq!(
+        values["run.env"]["sources"]["GLOBAL_ONLY"]["kind"],
+        "global_file"
+    );
     assert!(values["run.env"]["value"].get("LD_PRELOAD").is_none());
-    // Project prune.keep extended global prune.keep.
+    assert!(!stdout_str.contains("\"yes\""));
+    // Project prune.keep extended global prune.keep with per-entry sources.
     let keeps = values["prune.keep"]["value"]
         .as_array()
         .expect("keep array");
@@ -182,6 +188,9 @@ keep = ["fixtures/venv"]
             .expect("path str")
             .ends_with("fixtures/venv")
     );
+    assert_eq!(values["prune.keep"]["source"]["kind"], "merged");
+    assert_eq!(values["prune.keep"]["sources"][0]["kind"], "global_file");
+    assert_eq!(values["prune.keep"]["sources"][1]["kind"], "project_file");
 
     // --no-project-config skips project runleash.toml.
     let mut no_proj = Command::new(env!("CARGO_BIN_EXE_runleash"));
@@ -447,10 +456,18 @@ fn config_path_and_home_lookup_fallback_chain_e2e() {
     assert_eq!(d2["degraded"], serde_json::json!(["home_from_env"]));
     assert_eq!(d2["home"]["source"], "env_home");
 
-    // 3. Hanging getent -> times out (~300ms) and falls back to $HOME.
+    // 3. Hanging getent -> times out (~300ms), falls back to $HOME, and leaves no leaked child.
     let script_dir = TempDir::new().expect("create script dir");
     let hang_script = script_dir.path().join("hang-getent");
-    fs::write(&hang_script, "#!/bin/sh\nexec /bin/sleep 10\n").expect("write hang script");
+    let pid_file = script_dir.path().join("hang.pid");
+    fs::write(
+        &hang_script,
+        format!(
+            "#!/bin/sh\necho \"$$\" > '{}'\nexec /bin/sleep 10\n",
+            pid_file.display()
+        ),
+    )
+    .expect("write hang script");
     fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let start = Instant::now();
@@ -471,11 +488,30 @@ fn config_path_and_home_lookup_fallback_chain_e2e() {
     let elapsed = start.elapsed();
     assert_eq!(o3.status.code(), Some(0));
     assert!(
+        elapsed >= Duration::from_millis(250),
+        "hanging getent should hit the 300ms timeout, took {elapsed:?}"
+    );
+    assert!(
         elapsed < Duration::from_secs(3),
         "hanging getent should time out in ~300ms, took {elapsed:?}"
     );
     let d3: Value = serde_json::from_slice(&o3.stdout).expect("parse path JSON");
     assert_eq!(d3["degraded"], serde_json::json!(["home_from_env"]));
+
+    let pid_text = fs::read_to_string(&pid_file).expect("hang-getent script should write pid");
+    let pid_str = pid_text.trim();
+    assert!(
+        pid_str.parse::<u32>().is_ok(),
+        "expected numeric pid in pid file, got `{pid_str}`"
+    );
+    let alive_check = Command::new("/bin/sh")
+        .args(["-c", "kill -0 \"$1\" 2>/dev/null", "_", pid_str])
+        .status()
+        .expect("run kill -0 check");
+    assert!(
+        !alive_check.success(),
+        "hanging getent child pid {pid_str} leaked after timeout"
+    );
 
     // 4. Only RUNLEASH_STATE_DIR set and home lookup fails -> exit 0, warning, no global config.
     let mut c4 = Command::new(env!("CARGO_BIN_EXE_runleash"));
@@ -509,6 +545,25 @@ fn config_path_and_home_lookup_fallback_chain_e2e() {
     let stderr5 = String::from_utf8_lossy(&o5.stderr);
     assert!(stderr5.contains("RUNLEASH_STATE_DIR"), "stderr: {stderr5}");
     assert!(stderr5.contains("RUNLEASH_CONFIG"), "stderr: {stderr5}");
+
+    // 6. RUNLEASH_STATE_DIR already set + $HOME fallback -> warning omits RUNLEASH_STATE_DIR advice.
+    let mut c6 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c6);
+    let o6 = c6
+        .current_dir(workdir.path())
+        .env_remove("RUNLEASH_CONFIG")
+        .env("HOME", fake_home.path())
+        .env("RUNLEASH_TEST_HOME_MODE", "env_only")
+        .args(["config", "path"])
+        .output()
+        .expect("run config path with state dir set and env_only fallback");
+    assert_eq!(o6.status.code(), Some(0));
+    let stderr6 = String::from_utf8_lossy(&o6.stderr);
+    assert!(stderr6.contains("runleash: warning:"), "stderr: {stderr6}");
+    assert!(
+        !stderr6.contains("RUNLEASH_STATE_DIR"),
+        "warning should not suggest RUNLEASH_STATE_DIR when already set:\n{stderr6}"
+    );
 }
 
 #[test]
@@ -543,4 +598,250 @@ fn config_tilde_expansion_uses_passwd_home_not_env_home() {
         doc["values"]["prune.keep"]["value"],
         serde_json::json!([expected])
     );
+}
+
+#[test]
+fn config_show_reports_mixed_per_entry_sources_and_redacts_env_values_e2e() {
+    let global_secret = "ghp_global_secret_e2e_111";
+    let project_secret = "ghp_project_secret_e2e_222";
+    let global_toml = format!(
+        r#"
+version = 1
+
+[policy]
+allow_project_env = true
+
+[run.env]
+GLOBAL_SECRET = "{global_secret}"
+
+[prune]
+keep = ["/tmp/e2e-global-keep"]
+"#
+    );
+    let env = TestEnv::with_config(&global_toml).expect("create test env");
+    let workdir = TempDir::new().expect("create workdir");
+    let project_cfg = workdir.path().join("runleash.toml");
+    fs::write(
+        &project_cfg,
+        format!(
+            r#"
+version = 1
+
+[run.env]
+PROJECT_SECRET = "{project_secret}"
+
+[prune]
+keep = ["fixtures/venv"]
+"#
+        ),
+    )
+    .expect("write project config");
+
+    // Human output
+    let mut human_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut human_cmd);
+    let human_out = human_cmd
+        .current_dir(workdir.path())
+        .args(["config", "show"])
+        .output()
+        .expect("run config show");
+    assert_eq!(human_out.status.code(), Some(0));
+    let human = String::from_utf8(human_out.stdout).expect("utf8 stdout");
+    assert!(
+        !human.contains(global_secret) && !human.contains(project_secret),
+        "human config show leaked secrets:\n{human}"
+    );
+    let global_env_line = human
+        .lines()
+        .find(|l| l.starts_with("run.env.GLOBAL_SECRET"))
+        .expect("GLOBAL_SECRET line");
+    assert!(global_env_line.contains("<redacted>"));
+    assert!(global_env_line.contains("# global:"));
+    let project_env_line = human
+        .lines()
+        .find(|l| l.starts_with("run.env.PROJECT_SECRET"))
+        .expect("PROJECT_SECRET line");
+    assert!(project_env_line.contains("<redacted>"));
+    assert!(project_env_line.contains("# project:"));
+
+    let keep0_line = human
+        .lines()
+        .find(|l| l.starts_with("prune.keep[0]"))
+        .expect("prune.keep[0] line");
+    assert!(keep0_line.contains("/tmp/e2e-global-keep"));
+    assert!(keep0_line.contains("# global:"));
+    let keep1_line = human
+        .lines()
+        .find(|l| l.starts_with("prune.keep[1]"))
+        .expect("prune.keep[1] line");
+    assert!(keep1_line.contains("fixtures/venv"));
+    assert!(keep1_line.contains("# project:"));
+
+    // JSON output
+    let mut json_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut json_cmd);
+    let json_out = json_cmd
+        .current_dir(workdir.path())
+        .args(["config", "show", "--json"])
+        .output()
+        .expect("run config show --json");
+    assert_eq!(json_out.status.code(), Some(0));
+    let json_text = String::from_utf8(json_out.stdout).expect("utf8 stdout");
+    assert!(
+        !json_text.contains(global_secret) && !json_text.contains(project_secret),
+        "JSON config show leaked secrets:\n{json_text}"
+    );
+    let doc: Value = serde_json::from_str(&json_text).expect("parse JSON");
+    assert_eq!(doc["values"]["run.env"]["source"]["kind"], "merged");
+    assert_eq!(
+        doc["values"]["run.env"]["value"]["GLOBAL_SECRET"],
+        "<redacted>"
+    );
+    assert_eq!(
+        doc["values"]["run.env"]["value"]["PROJECT_SECRET"],
+        "<redacted>"
+    );
+    assert_eq!(
+        doc["values"]["run.env"]["sources"]["GLOBAL_SECRET"]["kind"],
+        "global_file"
+    );
+    assert_eq!(
+        doc["values"]["run.env"]["sources"]["PROJECT_SECRET"]["kind"],
+        "project_file"
+    );
+    assert_eq!(doc["values"]["prune.keep"]["source"]["kind"], "merged");
+    assert_eq!(
+        doc["values"]["prune.keep"]["sources"][0]["kind"],
+        "global_file"
+    );
+    assert_eq!(
+        doc["values"]["prune.keep"]["sources"][1]["kind"],
+        "project_file"
+    );
+}
+
+#[test]
+fn config_non_utf8_directory_relative_state_dir_and_show_error_warnings_e2e() {
+    let env = TestEnv::new().expect("create isolated test env");
+    let workdir = TempDir::new().expect("create workdir");
+
+    // 1. Non-UTF-8 config file -> exit 2 (Usage) instead of 125 (Internal).
+    let bad_utf8_path = workdir.path().join("bad-utf8.toml");
+    fs::write(&bad_utf8_path, [0xffu8, 0xfe, 0xfd, b'\n']).expect("write non-utf8 file");
+
+    let mut c1 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c1);
+    let o1 = c1
+        .current_dir(workdir.path())
+        .args(["--config"])
+        .arg(&bad_utf8_path)
+        .args(["config", "validate"])
+        .output()
+        .expect("run validate on non-utf8 config");
+    assert_eq!(
+        o1.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&o1.stderr).contains("UTF-8"),
+        "stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+
+    // 2. Explicit --config pointing to a directory -> exit 2 (Usage) instead of 125 (Internal).
+    let cfg_dir = workdir.path().join("config-is-a-dir");
+    fs::create_dir(&cfg_dir).expect("create dir");
+
+    let mut c2 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c2);
+    let o2 = c2
+        .current_dir(workdir.path())
+        .args(["--config"])
+        .arg(&cfg_dir)
+        .args(["config", "show"])
+        .output()
+        .expect("run show on directory config");
+    assert_eq!(
+        o2.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&o2.stderr).contains("directory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+
+    // 3. Relative RUNLEASH_STATE_DIR -> exit 2 (Usage).
+    let mut c3 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c3);
+    let o3 = c3
+        .current_dir(workdir.path())
+        .env("RUNLEASH_STATE_DIR", "relative/state-dir")
+        .args(["config", "path"])
+        .output()
+        .expect("run path with relative RUNLEASH_STATE_DIR");
+    assert_eq!(
+        o3.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&o3.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&o3.stderr).contains("RUNLEASH_STATE_DIR"),
+        "stderr: {}",
+        String::from_utf8_lossy(&o3.stderr)
+    );
+
+    // 4. `config show` emits collected warnings on error (matching `config validate`).
+    let fake_home = TempDir::new().expect("create fake home");
+    let bad_proj_dir = TempDir::new().expect("create bad project dir");
+    fs::write(
+        bad_proj_dir.path().join("runleash.toml"),
+        "[run]\nsample_interval = \"10s\"\n",
+    )
+    .expect("write out-of-range project config");
+
+    let mut c4 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c4);
+    let o4 = c4
+        .current_dir(bad_proj_dir.path())
+        .env_remove("RUNLEASH_STATE_DIR")
+        .env_remove("RUNLEASH_CONFIG")
+        .env("HOME", fake_home.path())
+        .env("RUNLEASH_TEST_HOME_MODE", "env_only")
+        .args(["config", "show"])
+        .output()
+        .expect("run show with degraded home warning and invalid project config");
+    assert_eq!(o4.status.code(), Some(2));
+    let stderr4 = String::from_utf8_lossy(&o4.stderr);
+    assert!(
+        stderr4.contains("runleash: warning:"),
+        "expected collected warnings on `config show` error, got:\n{stderr4}"
+    );
+    assert!(
+        stderr4.contains("run.sample_interval"),
+        "expected sample_interval error, got:\n{stderr4}"
+    );
+
+    // 5. Stdout write error propagates as exit 125 instead of exiting 0 (Linux `/dev/full`).
+    if let Ok(dev_full) = fs::OpenOptions::new().write(true).open("/dev/full") {
+        let mut c5 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+        env.apply_to_command(&mut c5);
+        let o5 = c5
+            .current_dir(workdir.path())
+            .stdout(std::process::Stdio::from(dev_full))
+            .args(["config", "show"])
+            .output()
+            .expect("run show with /dev/full stdout");
+        assert_eq!(
+            o5.status.code(),
+            Some(125),
+            "expected exit 125 on stdout write failure, stderr: {}",
+            String::from_utf8_lossy(&o5.stderr)
+        );
+    }
 }

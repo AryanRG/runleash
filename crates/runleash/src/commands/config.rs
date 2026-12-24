@@ -16,8 +16,8 @@ use runleash_core::config::{
 use runleash_core::reason::exit_code;
 use runleash_core::traits::SystemProbe;
 use runleash_sys::unix::home::{
-    HOME_FROM_ENV_DEGRADED, PathResolveError, ResolvedHome, ResolvedPaths, lookup_home,
-    resolve_paths,
+    HOME_FROM_ENV_DEGRADED, PathResolveError, ResolvedHome, ResolvedPaths, StateDirSource,
+    lookup_home, resolve_paths,
 };
 
 use crate::cli::{Cli, ConfigArgs, ConfigSubcommand};
@@ -72,18 +72,14 @@ fn execute_path(cli: &Cli, json: bool) -> i32 {
 
     if json {
         match format_config_path_json(&paths) {
-            Ok(text) => {
-                let _ = writeln!(io::stdout(), "{text}");
-                exit_code::OK
-            }
+            Ok(text) => write_stdout_line(&text),
             Err(err) => {
                 emit_error(&format!("failed to render JSON: {err}"));
                 exit_code::INTERNAL
             }
         }
     } else {
-        let _ = write!(io::stdout(), "{}", format_config_path_human(&paths));
-        exit_code::OK
+        write_stdout(&format_config_path_human(&paths))
     }
 }
 
@@ -103,6 +99,7 @@ fn execute_show(cli: &Cli, json: bool) -> i32 {
     let loaded = match load_effective_config(cli) {
         Ok(loaded) => loaded,
         Err(failure) => {
+            emit_warnings(cli.quiet, &failure.warnings);
             emit_error(failure.err.message());
             return failure.err.exit_code();
         }
@@ -112,22 +109,14 @@ fn execute_show(cli: &Cli, json: bool) -> i32 {
 
     if json {
         match format_config_show_json(&loaded.resolved, &loaded.paths, &loaded.warnings) {
-            Ok(text) => {
-                let _ = writeln!(io::stdout(), "{text}");
-                exit_code::OK
-            }
+            Ok(text) => write_stdout_line(&text),
             Err(err) => {
                 emit_error(&format!("failed to render JSON: {err}"));
                 exit_code::INTERNAL
             }
         }
     } else {
-        let _ = write!(
-            io::stdout(),
-            "{}",
-            format_config_show_human(&loaded.resolved)
-        );
-        exit_code::OK
+        write_stdout(&format_config_show_human(&loaded.resolved))
     }
 }
 
@@ -143,22 +132,14 @@ fn execute_validate(cli: &Cli, json: bool) -> i32 {
                     &loaded.paths.degraded,
                     Some(&loaded.paths),
                 ) {
-                    Ok(text) => {
-                        let _ = writeln!(io::stdout(), "{text}");
-                        exit_code::OK
-                    }
+                    Ok(text) => write_stdout_line(&text),
                     Err(err) => {
                         emit_error(&format!("failed to render JSON: {err}"));
                         exit_code::INTERNAL
                     }
                 }
             } else {
-                let _ = write!(
-                    io::stdout(),
-                    "{}",
-                    format_config_validate_human(&loaded.paths)
-                );
-                exit_code::OK
+                write_stdout(&format_config_validate_human(&loaded.paths))
             }
         }
         Err(failure) => {
@@ -171,14 +152,23 @@ fn execute_validate(cli: &Cli, json: bool) -> i32 {
                     .map(|p| p.degraded.as_slice())
                     .unwrap_or(&[]);
                 let errors = vec![failure.err.message().to_owned()];
-                if let Ok(text) = format_config_validate_json(
+                match format_config_validate_json(
                     false,
                     &errors,
                     &failure.warnings,
                     degraded,
                     failure.paths.as_ref(),
                 ) {
-                    let _ = writeln!(io::stdout(), "{text}");
+                    Ok(text) => {
+                        if let Err(err) = write_stdout_raw(&text, true) {
+                            emit_error(&format!("failed to write output: {err}"));
+                            return exit_code::INTERNAL;
+                        }
+                    }
+                    Err(err) => {
+                        emit_error(&format!("failed to render JSON: {err}"));
+                        return exit_code::INTERNAL;
+                    }
                 }
             }
             failure.err.exit_code()
@@ -198,7 +188,9 @@ fn build_path_info(cli: &Cli) -> Result<ConfigPathInfo, LoadError> {
         lookup_home_for_command,
     )
     .map_err(|err| match err {
-        PathResolveError::ConflictingConfigFlags => LoadError::Usage(err.to_string()),
+        PathResolveError::ConflictingConfigFlags | PathResolveError::RelativeStateDir(_) => {
+            LoadError::Usage(err.to_string())
+        }
         PathResolveError::HomeUnavailable(msg) => LoadError::Internal(msg),
     })?;
 
@@ -320,10 +312,17 @@ fn load_effective_config(cli: &Cli) -> Result<LoadedConfig, Box<LoadFailure>> {
                 if !paths.degraded.contains(&HOME_FROM_ENV_DEGRADED) {
                     paths.degraded.push(HOME_FROM_ENV_DEGRADED);
                 }
-                let warn = format!(
-                    "using $HOME ({}) because the password database has no entry for this user; set RUNLEASH_STATE_DIR to share one queue across agents",
-                    resolved_home.path.to_string_lossy()
-                );
+                let warn = if paths.state_dir_source == StateDirSource::Env {
+                    format!(
+                        "using $HOME ({}) because the password database has no entry for this user",
+                        resolved_home.path.to_string_lossy()
+                    )
+                } else {
+                    format!(
+                        "using $HOME ({}) because the password database has no entry for this user; set RUNLEASH_STATE_DIR to share one queue across agents",
+                        resolved_home.path.to_string_lossy()
+                    )
+                };
                 paths.warnings.push(warn.clone());
                 all_warnings.push(warn);
             }
@@ -399,6 +398,16 @@ fn read_config_file(path: &Path, must_exist: bool) -> Result<Option<String>, Loa
             } else {
                 Ok(None)
             }
+        }
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(LoadError::Usage(format!(
+            "config file `{}` is not valid UTF-8",
+            path.to_string_lossy()
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::IsADirectory || path.is_dir() => {
+            Err(LoadError::Usage(format!(
+                "config path `{}` is a directory, expected a file",
+                path.to_string_lossy()
+            )))
         }
         Err(err) => Err(LoadError::Internal(format!(
             "failed to read config file `{}`: {err}",
@@ -571,6 +580,35 @@ fn lookup_home_for_command() -> io::Result<ResolvedHome> {
     }
 
     lookup_home()
+}
+
+fn write_stdout(content: &str) -> i32 {
+    match write_stdout_raw(content, false) {
+        Ok(()) => exit_code::OK,
+        Err(err) => {
+            emit_error(&format!("failed to write output: {err}"));
+            exit_code::INTERNAL
+        }
+    }
+}
+
+fn write_stdout_line(content: &str) -> i32 {
+    match write_stdout_raw(content, true) {
+        Ok(()) => exit_code::OK,
+        Err(err) => {
+            emit_error(&format!("failed to write output: {err}"));
+            exit_code::INTERNAL
+        }
+    }
+}
+
+fn write_stdout_raw(content: &str, trailing_newline: bool) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(content.as_bytes())?;
+    if trailing_newline {
+        stdout.write_all(b"\n")?;
+    }
+    stdout.flush()
 }
 
 fn emit_error(msg: &str) {

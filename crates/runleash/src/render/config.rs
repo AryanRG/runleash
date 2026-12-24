@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 pub const CONFIG_SHOW_SCHEMA_V1: &str = "runleash.config.show/v1";
 pub const CONFIG_PATH_SCHEMA_V1: &str = "runleash.config.path/v1";
 pub const CONFIG_VALIDATE_SCHEMA_V1: &str = "runleash.config.validate/v1";
+pub const REDACTED_VALUE: &str = "<redacted>";
 
 /// Resolved configuration and state paths for `config path`, `config show`, and `config validate`.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -52,138 +53,192 @@ pub fn format_config_show_human(resolved: &ResolvedConfig) -> String {
         None => "0 (unlimited)".to_owned(),
     };
 
-    let rows: Vec<(&str, String, &ConfigSource)> = vec![
-        ("version", c.version.to_string(), &s.version),
-        ("slots.count", c.slots.count.to_string(), &s.slots_count),
-        ("run.memory", format_size(c.run.memory_bytes), &s.run_memory),
-        ("run.timeout", timeout_str, &s.run_timeout),
+    let mut rows: Vec<(String, String, &ConfigSource)> = vec![
+        ("version".to_owned(), c.version.to_string(), &s.version),
         (
-            "run.queue_timeout",
+            "slots.count".to_owned(),
+            c.slots.count.to_string(),
+            &s.slots_count,
+        ),
+        (
+            "run.memory".to_owned(),
+            format_size(c.run.memory_bytes),
+            &s.run_memory,
+        ),
+        ("run.timeout".to_owned(), timeout_str, &s.run_timeout),
+        (
+            "run.queue_timeout".to_owned(),
             format_duration(c.run.queue_timeout),
             &s.run_queue_timeout,
         ),
         (
-            "run.disk_floor",
+            "run.disk_floor".to_owned(),
             format_size(c.run.disk_floor_bytes),
             &s.run_disk_floor,
         ),
         (
-            "run.log_cap",
+            "run.log_cap".to_owned(),
             format_size(c.run.log_cap_bytes),
             &s.run_log_cap,
         ),
         (
-            "run.on_log_cap",
+            "run.on_log_cap".to_owned(),
             c.run.on_log_cap.to_string(),
             &s.run_on_log_cap,
         ),
-        ("run.threads", c.run.threads.to_string(), &s.run_threads),
-        ("run.output", c.run.output.to_string(), &s.run_output),
         (
-            "run.sample_interval",
+            "run.threads".to_owned(),
+            c.run.threads.to_string(),
+            &s.run_threads,
+        ),
+        (
+            "run.output".to_owned(),
+            c.run.output.to_string(),
+            &s.run_output,
+        ),
+        (
+            "run.sample_interval".to_owned(),
             format_duration(c.run.sample_interval),
             &s.run_sample_interval,
         ),
-        ("run.tmp_root", c.run.tmp_root.to_string(), &s.run_tmp_root),
         (
-            "run.grace.interrupt",
+            "run.tmp_root".to_owned(),
+            c.run.tmp_root.to_string(),
+            &s.run_tmp_root,
+        ),
+        (
+            "run.grace.interrupt".to_owned(),
             format_duration(c.run.grace.interrupt),
             &s.run_grace_interrupt,
         ),
         (
-            "run.grace.terminate",
+            "run.grace.terminate".to_owned(),
             format_duration(c.run.grace.terminate),
             &s.run_grace_terminate,
         ),
         (
-            "run.grace.kill",
+            "run.grace.kill".to_owned(),
             format_duration(c.run.grace.kill),
             &s.run_grace_kill,
         ),
-        ("run.env", format_env_map(&c.run.env), &s.run_env),
+    ];
+
+    if c.run.env.is_empty() {
+        rows.push(("run.env".to_owned(), "{}".to_owned(), &s.run_env));
+    } else {
+        for key in c.run.env.keys() {
+            let entry_src = s.run_env_keys.get(key).unwrap_or(&s.run_env);
+            rows.push((
+                format!("run.env.{key}"),
+                REDACTED_VALUE.to_owned(),
+                entry_src,
+            ));
+        }
+    }
+
+    rows.extend([
         (
-            "policy.max_memory",
+            "policy.max_memory".to_owned(),
             format_size(c.policy.max_memory_bytes),
             &s.policy_max_memory,
         ),
         (
-            "policy.max_timeout",
+            "policy.max_timeout".to_owned(),
             format_duration(c.policy.max_timeout),
             &s.policy_max_timeout,
         ),
         (
-            "policy.min_disk_floor",
+            "policy.min_disk_floor".to_owned(),
             format_size(c.policy.min_disk_floor_bytes),
             &s.policy_min_disk_floor,
         ),
         (
-            "policy.allow_project_env",
+            "policy.allow_project_env".to_owned(),
             c.policy.allow_project_env.to_string(),
             &s.policy_allow_project_env,
         ),
         (
-            "check.max_agents",
+            "check.max_agents".to_owned(),
             c.check.max_agents.to_string(),
             &s.check_max_agents,
         ),
         (
-            "check.max_swap",
+            "check.max_swap".to_owned(),
             c.check.max_swap.to_string(),
             &s.check_max_swap,
         ),
         (
-            "check.agent_names",
+            "check.agent_names".to_owned(),
             format_string_list(&c.check.agent_names),
             &s.check_agent_names,
         ),
         (
-            "prune.older_than",
+            "prune.older_than".to_owned(),
             format_duration(c.prune.older_than),
             &s.prune_older_than,
         ),
         (
-            "prune.min_size",
+            "prune.min_size".to_owned(),
             format_size(c.prune.min_size_bytes),
             &s.prune_min_size,
         ),
-        ("prune.keep", format_path_list(&c.prune.keep), &s.prune_keep),
+    ]);
+
+    if c.prune.keep.is_empty() {
+        rows.push(("prune.keep".to_owned(), "[]".to_owned(), &s.prune_keep));
+    } else {
+        for (idx, path) in c.prune.keep.iter().enumerate() {
+            let entry_src = s.prune_keep_sources.get(idx).unwrap_or(&s.prune_keep);
+            rows.push((
+                format!("prune.keep[{idx}]"),
+                format!("{:?}", path.to_string_lossy()),
+                entry_src,
+            ));
+        }
+    }
+
+    rows.extend([
         (
-            "prune.consumer_roots",
+            "prune.consumer_roots".to_owned(),
             format_path_list(&c.prune.consumer_roots),
             &s.prune_consumer_roots,
         ),
-        ("hook.mode", c.hook.mode.to_string(), &s.hook_mode),
         (
-            "hook.extra_heavy",
+            "hook.mode".to_owned(),
+            c.hook.mode.to_string(),
+            &s.hook_mode,
+        ),
+        (
+            "hook.extra_heavy".to_owned(),
             format_string_list(&c.hook.extra_heavy),
             &s.hook_extra_heavy,
         ),
         (
-            "hook.never_heavy",
+            "hook.never_heavy".to_owned(),
             format_string_list(&c.hook.never_heavy),
             &s.hook_never_heavy,
         ),
         (
-            "receipts.keep_runs",
+            "receipts.keep_runs".to_owned(),
             c.receipts.keep_runs.to_string(),
             &s.receipts_keep_runs,
         ),
         (
-            "receipts.keep_days",
+            "receipts.keep_days".to_owned(),
             c.receipts.keep_days.to_string(),
             &s.receipts_keep_days,
         ),
         (
-            "receipts.max_total_logs",
+            "receipts.max_total_logs".to_owned(),
             format_size(c.receipts.max_total_logs_bytes),
             &s.receipts_max_total_logs,
         ),
         (
-            "receipts.record_args",
+            "receipts.record_args".to_owned(),
             c.receipts.record_args.to_string(),
             &s.receipts_record_args,
         ),
-    ];
+    ]);
 
     let mut out = String::new();
     for (key, value, source) in rows {
@@ -298,7 +353,23 @@ pub fn format_config_show_json(
         json!(duration_to_ms_u64(c.run.grace.kill)),
         &s.run_grace_kill,
     );
-    insert_entry(&mut values, "run.env", json!(c.run.env), &s.run_env);
+    let mut redacted_env = Map::new();
+    let mut env_sources_json = Map::new();
+    let mut env_entry_sources: Vec<&ConfigSource> = Vec::with_capacity(c.run.env.len());
+    for key in c.run.env.keys() {
+        redacted_env.insert(key.clone(), json!(REDACTED_VALUE));
+        let entry_src = s.run_env_keys.get(key).unwrap_or(&s.run_env);
+        env_sources_json.insert(key.clone(), source_json(entry_src));
+        env_entry_sources.push(entry_src);
+    }
+    values.insert(
+        "run.env".to_owned(),
+        json!({
+            "value": Value::Object(redacted_env),
+            "source": aggregate_source_json(&env_entry_sources, &s.run_env),
+            "sources": Value::Object(env_sources_json),
+        }),
+    );
     insert_entry(
         &mut values,
         "policy.max_memory",
@@ -359,11 +430,21 @@ pub fn format_config_show_json(
         json!(c.prune.min_size_bytes),
         &s.prune_min_size,
     );
-    insert_entry(
-        &mut values,
-        "prune.keep",
-        Value::Array(c.prune.keep.iter().map(|p| path_value_json(p)).collect()),
-        &s.prune_keep,
+    let keep_values: Vec<Value> = c.prune.keep.iter().map(|p| path_value_json(p)).collect();
+    let keep_entry_sources: Vec<&ConfigSource> = (0..c.prune.keep.len())
+        .map(|idx| s.prune_keep_sources.get(idx).unwrap_or(&s.prune_keep))
+        .collect();
+    let keep_sources_json: Vec<Value> = keep_entry_sources
+        .iter()
+        .map(|src| source_json(src))
+        .collect();
+    values.insert(
+        "prune.keep".to_owned(),
+        json!({
+            "value": Value::Array(keep_values),
+            "source": aggregate_source_json(&keep_entry_sources, &s.prune_keep),
+            "sources": Value::Array(keep_sources_json),
+        }),
     );
     insert_entry(
         &mut values,
@@ -543,6 +624,17 @@ fn insert_entry(map: &mut Map<String, Value>, key: &str, value: Value, source: &
     );
 }
 
+fn aggregate_source_json(entry_sources: &[&ConfigSource], fallback: &ConfigSource) -> Value {
+    let Some((first, rest)) = entry_sources.split_first() else {
+        return source_json(fallback);
+    };
+    if rest.iter().all(|src| *src == *first) {
+        source_json(first)
+    } else {
+        json!({ "kind": "merged" })
+    }
+}
+
 fn source_json(source: &ConfigSource) -> Value {
     match source {
         ConfigSource::Default => json!({ "kind": "default" }),
@@ -646,14 +738,6 @@ fn format_path_list(items: &[PathBuf]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
-fn format_env_map(env: &std::collections::BTreeMap<String, String>) -> String {
-    if env.is_empty() {
-        return "{}".to_owned();
-    }
-    let parts: Vec<String> = env.iter().map(|(k, v)| format!("{k} = {v:?}")).collect();
-    format!("{{ {} }}", parts.join(", "))
-}
-
 /// Standard RFC 4648 base64 encoder for non-UTF-8 path bytes (section 3.1).
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -690,7 +774,10 @@ fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runleash_core::config::{ALL_CONFIG_KEYS, ConfigSources};
+    use runleash_core::config::parse::{parse_global_toml, parse_project_toml};
+    use runleash_core::config::{
+        ALL_CONFIG_KEYS, ConfigSources, EnvOverrides, FlagOverrides, resolve_config,
+    };
 
     #[test]
     fn base64_matches_rfc_4648_vectors() {
@@ -753,5 +840,125 @@ mod tests {
                 "expected human output to contain `{key}`"
             );
         }
+    }
+
+    #[test]
+    fn show_renders_per_entry_sources_for_merged_env_and_keep_and_redacts_env_values() {
+        let defaults = Config::defaults_for_ram_bytes(16 * 1024 * 1024 * 1024);
+        let global = parse_global_toml(
+            r#"
+[policy]
+allow_project_env = true
+
+[run.env]
+GLOBAL_TOKEN = "secret-global-token"
+
+[prune]
+keep = ["/tmp/global-keep"]
+"#,
+        )
+        .unwrap();
+        let project = parse_project_toml(
+            r#"
+[run.env]
+PROJECT_TOKEN = "secret-project-token"
+
+[prune]
+keep = ["fixtures/venv"]
+"#,
+        )
+        .unwrap();
+        let global_path = PathBuf::from("/home/dev/.config/runleash/runleash.toml");
+        let project_path = PathBuf::from("/work/repo/runleash.toml");
+
+        let resolved = resolve_config(
+            &defaults,
+            Some((&global_path, &global)),
+            Some((&project_path, &project)),
+            &EnvOverrides::default(),
+            &FlagOverrides::default(),
+            None,
+        )
+        .unwrap();
+
+        let human = format_config_show_human(&resolved);
+        assert!(
+            human.contains("run.env.GLOBAL_TOKEN")
+                && human.contains("<redacted>")
+                && human.contains("global: /home/dev/.config/runleash/runleash.toml"),
+            "unexpected human output:\n{human}"
+        );
+        assert!(
+            human.contains("run.env.PROJECT_TOKEN")
+                && human.contains("project: /work/repo/runleash.toml"),
+            "unexpected human output:\n{human}"
+        );
+        assert!(
+            !human.contains("secret-global-token") && !human.contains("secret-project-token"),
+            "human output leaked run.env secrets:\n{human}"
+        );
+        assert!(
+            human.contains("prune.keep[0]")
+                && human.contains("/tmp/global-keep")
+                && human.contains("prune.keep[1]")
+                && human.contains("/work/repo/fixtures/venv"),
+            "unexpected prune.keep human output:\n{human}"
+        );
+
+        // Verify per-line source matching in human output.
+        let global_env_line = human
+            .lines()
+            .find(|l| l.starts_with("run.env.GLOBAL_TOKEN"))
+            .unwrap();
+        assert!(global_env_line.contains("# global: /home/dev/.config/runleash/runleash.toml"));
+        let project_env_line = human
+            .lines()
+            .find(|l| l.starts_with("run.env.PROJECT_TOKEN"))
+            .unwrap();
+        assert!(project_env_line.contains("# project: /work/repo/runleash.toml"));
+
+        let keep0_line = human
+            .lines()
+            .find(|l| l.starts_with("prune.keep[0]"))
+            .unwrap();
+        assert!(keep0_line.contains("# global: /home/dev/.config/runleash/runleash.toml"));
+        let keep1_line = human
+            .lines()
+            .find(|l| l.starts_with("prune.keep[1]"))
+            .unwrap();
+        assert!(keep1_line.contains("# project: /work/repo/runleash.toml"));
+
+        let paths = ConfigPathInfo {
+            state_dir: PathBuf::from("/tmp/state"),
+            state_dir_source: StateDirSource::Env,
+            global_config: Some(global_path.clone()),
+            global_config_exists: true,
+            global_config_source: GlobalConfigPathSource::Env,
+            project_config: Some(project_path.clone()),
+            project_config_exists: true,
+            home: None,
+            degraded: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let json_str = format_config_show_json(&resolved, &paths, &[]).unwrap();
+        assert!(
+            !json_str.contains("secret-global-token") && !json_str.contains("secret-project-token"),
+            "JSON output leaked run.env secrets:\n{json_str}"
+        );
+        let doc: Value = serde_json::from_str(&json_str).unwrap();
+        let env_entry = &doc["values"]["run.env"];
+        assert_eq!(env_entry["value"]["GLOBAL_TOKEN"], REDACTED_VALUE);
+        assert_eq!(env_entry["value"]["PROJECT_TOKEN"], REDACTED_VALUE);
+        assert_eq!(env_entry["source"]["kind"], "merged");
+        assert_eq!(env_entry["sources"]["GLOBAL_TOKEN"]["kind"], "global_file");
+        assert_eq!(
+            env_entry["sources"]["PROJECT_TOKEN"]["kind"],
+            "project_file"
+        );
+
+        let keep_entry = &doc["values"]["prune.keep"];
+        assert_eq!(keep_entry["source"]["kind"], "merged");
+        assert_eq!(keep_entry["sources"][0]["kind"], "global_file");
+        assert_eq!(keep_entry["sources"][1]["kind"], "project_file");
     }
 }

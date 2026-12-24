@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::config::ceilings::{CeilingWarning, enforce_ceilings_with_sources};
 use crate::config::parse::{
     RawGlobalConfig, RawProjectConfig, parse_env_override_pair, parse_threads_str,
+    validate_grace_step, validate_sample_interval,
 };
 use crate::config::{
     Config, ConfigError, ConfigSource, ConfigSources, OnLogCap, OutputMode, TmpRoot,
@@ -251,13 +252,16 @@ fn apply_global_layer(
         }
         if let Some(keep) = &prune.keep {
             let mut expanded = Vec::with_capacity(keep.len());
+            let mut keep_sources = Vec::with_capacity(keep.len());
             for path in keep {
                 let p = expand_tilde("prune.keep", path, home_dir)?;
                 if !expanded.contains(&p) {
                     expanded.push(p);
+                    keep_sources.push(src.clone());
                 }
             }
             config.prune.keep = expanded;
+            sources.prune_keep_sources = keep_sources;
             sources.prune_keep = src.clone();
         }
         if let Some(roots) = &prune.consumer_roots {
@@ -345,6 +349,7 @@ fn apply_project_layer(
 
     if let Some(prune) = &raw.prune {
         if let Some(keep) = &prune.keep {
+            let mut added_any = false;
             for path in keep {
                 let expanded = expand_tilde("prune.keep", path, home_dir)?;
                 let resolved = if expanded.is_relative() {
@@ -357,9 +362,13 @@ fn apply_project_layer(
                 };
                 if !config.prune.keep.contains(&resolved) {
                     config.prune.keep.push(resolved);
+                    sources.prune_keep_sources.push(src.clone());
+                    added_any = true;
                 }
             }
-            sources.prune_keep = src.clone();
+            if added_any || sources.prune_keep == ConfigSource::Default {
+                sources.prune_keep = src.clone();
+            }
         }
     }
 
@@ -406,6 +415,7 @@ fn apply_run_fields(
         sources.run_output = src.clone();
     }
     if let Some(sample_interval) = run.sample_interval {
+        validate_sample_interval(sample_interval)?;
         config.run.sample_interval = sample_interval;
         sources.run_sample_interval = src.clone();
     }
@@ -418,14 +428,17 @@ fn apply_run_fields(
     }
     if let Some(grace) = &run.grace {
         if let Some(interrupt) = grace.interrupt {
+            validate_grace_step("run.grace.interrupt", interrupt)?;
             config.run.grace.interrupt = interrupt;
             sources.run_grace_interrupt = src.clone();
         }
         if let Some(terminate) = grace.terminate {
+            validate_grace_step("run.grace.terminate", terminate)?;
             config.run.grace.terminate = terminate;
             sources.run_grace_terminate = src.clone();
         }
         if let Some(kill) = grace.kill {
+            validate_grace_step("run.grace.kill", kill)?;
             config.run.grace.kill = kill;
             sources.run_grace_kill = src.clone();
         }
@@ -603,13 +616,19 @@ fn apply_flag_layer(
     }
 
     if !flags.keep.is_empty() {
+        let flag_src = ConfigSource::Flag("--keep".to_owned());
+        let mut added_any = false;
         for path in &flags.keep {
             let p = expand_tilde("prune.keep", path, home_dir)?;
             if !config.prune.keep.contains(&p) {
                 config.prune.keep.push(p);
+                sources.prune_keep_sources.push(flag_src.clone());
+                added_any = true;
             }
         }
-        sources.prune_keep = ConfigSource::Flag("--keep".to_owned());
+        if added_any || sources.prune_keep == ConfigSource::Default {
+            sources.prune_keep = flag_src;
+        }
     }
 
     Ok(())
@@ -933,17 +952,22 @@ keep = ["fixtures/venv"]
     fn project_keep_extends_global_keep_without_dropping_it() {
         let defaults = Config::defaults_for_ram_bytes(16 * GIB);
         let global = parse_global_toml("[prune]\nkeep = [\"~/shared\"]\n").unwrap();
-        let project = parse_project_toml("[prune]\nkeep = [\"fixtures/venv\"]\n").unwrap();
+        let project =
+            parse_project_toml("[prune]\nkeep = [\"~/shared\", \"fixtures/venv\"]\n").unwrap();
         let home = PathBuf::from("/home/dev");
         let global_path = PathBuf::from("/home/dev/.config/runleash/runleash.toml");
         let project_path = PathBuf::from("/work/app/runleash.toml");
+        let flags = FlagOverrides {
+            keep: vec![PathBuf::from("/tmp/flag-keep")],
+            ..FlagOverrides::default()
+        };
 
         let resolved = resolve_config(
             &defaults,
             Some((&global_path, &global)),
             Some((&project_path, &project)),
             &EnvOverrides::default(),
-            &FlagOverrides::default(),
+            &flags,
             Some(&home),
         )
         .unwrap();
@@ -953,8 +977,149 @@ keep = ["fixtures/venv"]
             vec![
                 PathBuf::from("/home/dev/shared"),
                 PathBuf::from("/work/app/fixtures/venv"),
+                PathBuf::from("/tmp/flag-keep"),
             ]
         );
+        assert_eq!(
+            resolved.sources.prune_keep_sources,
+            vec![
+                ConfigSource::GlobalFile(global_path),
+                ConfigSource::ProjectFile(project_path),
+                ConfigSource::Flag("--keep".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_rejects_out_of_range_sample_interval_and_grace_in_project_config() {
+        use crate::config::parse::RawGraceConfig;
+
+        let defaults = Config::defaults_for_ram_bytes(16 * GIB);
+        let project_path = PathBuf::from("/repo/runleash.toml");
+
+        for bad_interval in [
+            Duration::ZERO,
+            Duration::from_millis(49),
+            Duration::from_millis(5_001),
+            Duration::from_secs(30),
+        ] {
+            let project = RawProjectConfig {
+                version: Some(1),
+                run: Some(RawRunConfig {
+                    sample_interval: Some(bad_interval),
+                    ..Default::default()
+                }),
+                prune: None,
+            };
+            let err = resolve_config(
+                &defaults,
+                None,
+                Some((&project_path, &project)),
+                &EnvOverrides::default(),
+                &FlagOverrides::default(),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "run.sample_interval"),
+                "expected InvalidValue(run.sample_interval) for {bad_interval:?}, got {err:?}"
+            );
+        }
+
+        let bad_graces = [
+            (
+                RawGraceConfig {
+                    interrupt: Some(Duration::from_secs(61)),
+                    ..Default::default()
+                },
+                "run.grace.interrupt",
+            ),
+            (
+                RawGraceConfig {
+                    terminate: Some(Duration::from_millis(60_001)),
+                    ..Default::default()
+                },
+                "run.grace.terminate",
+            ),
+            (
+                RawGraceConfig {
+                    kill: Some(Duration::from_secs(120)),
+                    ..Default::default()
+                },
+                "run.grace.kill",
+            ),
+        ];
+
+        for (grace, expected_key) in bad_graces {
+            let project = RawProjectConfig {
+                version: Some(1),
+                run: Some(RawRunConfig {
+                    grace: Some(grace),
+                    ..Default::default()
+                }),
+                prune: None,
+            };
+            let err = resolve_config(
+                &defaults,
+                None,
+                Some((&project_path, &project)),
+                &EnvOverrides::default(),
+                &FlagOverrides::default(),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { ref key, .. } if key == expected_key),
+                "expected InvalidValue({expected_key}), got {err:?}"
+            );
+        }
+
+        // Valid edge bounds succeed in project config.
+        let valid_edge_low = RawProjectConfig {
+            version: Some(1),
+            run: Some(RawRunConfig {
+                sample_interval: Some(Duration::from_millis(50)),
+                grace: Some(RawGraceConfig {
+                    interrupt: Some(Duration::ZERO),
+                    terminate: Some(Duration::from_secs(60)),
+                    kill: Some(Duration::from_secs(60)),
+                }),
+                ..Default::default()
+            }),
+            prune: None,
+        };
+        let r_low = resolve_config(
+            &defaults,
+            None,
+            Some((&project_path, &valid_edge_low)),
+            &EnvOverrides::default(),
+            &FlagOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r_low.config.run.sample_interval, Duration::from_millis(50));
+        assert_eq!(r_low.config.run.grace.interrupt, Duration::ZERO);
+        assert_eq!(r_low.config.run.grace.terminate, Duration::from_secs(60));
+        assert_eq!(r_low.config.run.grace.kill, Duration::from_secs(60));
+
+        let valid_edge_high = RawProjectConfig {
+            version: Some(1),
+            run: Some(RawRunConfig {
+                sample_interval: Some(Duration::from_secs(5)),
+                ..Default::default()
+            }),
+            prune: None,
+        };
+        let r_high = resolve_config(
+            &defaults,
+            None,
+            Some((&project_path, &valid_edge_high)),
+            &EnvOverrides::default(),
+            &FlagOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r_high.config.run.sample_interval, Duration::from_secs(5));
     }
 
     #[test]

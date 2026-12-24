@@ -139,6 +139,8 @@ pub struct ResolvedPaths {
 pub enum PathResolveError {
     /// Both `--config` and `--no-global-config` were supplied (exit 2).
     ConflictingConfigFlags,
+    /// `RUNLEASH_STATE_DIR` was set to a relative path (exit 2).
+    RelativeStateDir(PathBuf),
     /// Home directory could not be resolved and `RUNLEASH_STATE_DIR` was not set (exit 125).
     HomeUnavailable(String),
 }
@@ -149,6 +151,11 @@ impl fmt::Display for PathResolveError {
             Self::ConflictingConfigFlags => {
                 f.write_str("cannot combine `--config` with `--no-global-config`")
             }
+            Self::RelativeStateDir(path) => write!(
+                f,
+                "RUNLEASH_STATE_DIR must be an absolute path, got `{}`",
+                path.to_string_lossy()
+            ),
             Self::HomeUnavailable(msg) => f.write_str(msg),
         }
     }
@@ -174,7 +181,16 @@ where
         return Err(PathResolveError::ConflictingConfigFlags);
     }
 
-    let explicit_state_dir = env_state_dir.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let explicit_state_dir = match env_state_dir.filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() {
+                return Err(PathResolveError::RelativeStateDir(path));
+            }
+            Some(path)
+        }
+        None => None,
+    };
 
     let (known_global_config, known_global_source, needs_home_for_config) = if no_global_config {
         (None, Some(GlobalConfigPathSource::DisabledByFlag), false)
@@ -222,10 +238,18 @@ where
         Ok(resolved_home) => {
             if resolved_home.is_degraded() {
                 degraded.push(HOME_FROM_ENV_DEGRADED);
-                warnings.push(format!(
-                    "using $HOME ({}) because the password database has no entry for this user; set RUNLEASH_STATE_DIR to share one queue across agents",
-                    resolved_home.path.to_string_lossy()
-                ));
+                let warning = if explicit_state_dir.is_none() {
+                    format!(
+                        "using $HOME ({}) because the password database has no entry for this user; set RUNLEASH_STATE_DIR to share one queue across agents",
+                        resolved_home.path.to_string_lossy()
+                    )
+                } else {
+                    format!(
+                        "using $HOME ({}) because the password database has no entry for this user",
+                        resolved_home.path.to_string_lossy()
+                    )
+                };
+                warnings.push(warning);
             }
 
             let (state_dir, state_dir_source) = match explicit_state_dir {
@@ -455,19 +479,32 @@ pub fn run_getent_program(program: &Path, uid: u32, timeout: Duration) -> Option
     let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut stdout_done = false;
 
     loop {
-        drain_nonblocking(&mut stdout, &mut output, &mut chunk);
+        if !stdout_done {
+            stdout_done = drain_nonblocking(&mut stdout, &mut output, &mut chunk);
+        }
 
         match child.try_wait() {
             Ok(Some(status)) => {
-                drain_nonblocking(&mut stdout, &mut output, &mut chunk);
+                if !stdout_done {
+                    let _ = drain_nonblocking(&mut stdout, &mut output, &mut chunk);
+                }
                 if status.success() {
                     return parse_passwd_line(&output, uid);
                 }
                 return None;
             }
             Ok(None) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {
+                // Child was already reaped; do not signal a PID that may have been recycled.
+                if !stdout_done {
+                    let _ = drain_nonblocking(&mut stdout, &mut output, &mut chunk);
+                }
+                return parse_passwd_line(&output, uid);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -482,30 +519,62 @@ pub fn run_getent_program(program: &Path, uid: u32, timeout: Duration) -> Option
             return None;
         }
 
-        let remaining = deadline.saturating_duration_since(now);
-        let wait_ms = i32::try_from(remaining.as_millis().min(20)).unwrap_or(20);
-        let wait_ms = wait_ms.max(1);
-
-        let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
-        let _ = poll(&mut fds, wait_ms);
+        if stdout_done {
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        } else {
+            poll_stdout_until(&stdout, deadline, &mut stdout_done);
+        }
     }
 }
 
-fn drain_nonblocking(stdout: &mut impl Read, out: &mut Vec<u8>, chunk: &mut [u8]) {
+fn poll_stdout_until(
+    stdout: &std::process::ChildStdout,
+    deadline: Instant,
+    stdout_done: &mut bool,
+) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let wait_ms = i32::try_from(remaining.as_millis().min(20))
+            .unwrap_or(20)
+            .max(1);
+
+        let mut fds = [PollFd::new(stdout, PollFlags::IN)];
+        match poll(&mut fds, wait_ms) {
+            Ok(_) => return,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => {
+                *stdout_done = true;
+                return;
+            }
+        }
+    }
+}
+
+/// Drains available bytes from a non-blocking reader up to `MAX_GETENT_OUTPUT_BYTES`.
+/// Returns `true` when EOF, the cap, or a non-transient error is reached so callers stop polling.
+fn drain_nonblocking(stdout: &mut impl Read, out: &mut Vec<u8>, chunk: &mut [u8]) -> bool {
     loop {
         if out.len() >= MAX_GETENT_OUTPUT_BYTES {
-            break;
+            return true;
         }
         match stdout.read(chunk) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 let remaining = MAX_GETENT_OUTPUT_BYTES.saturating_sub(out.len());
                 let take = n.min(remaining);
                 out.extend_from_slice(&chunk[..take]);
+                if out.len() >= MAX_GETENT_OUTPUT_BYTES {
+                    return true;
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
         }
     }
 }
@@ -621,7 +690,15 @@ mod tests {
     fn lookup_home_times_out_hanging_getent_and_falls_back_to_env_home() {
         let dir = unique_temp_dir("getent-hang");
         let script = dir.join("hanging-getent");
-        fs::write(&script, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+        let pid_file = dir.join("child.pid");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$$\" > '{}'\nexec /bin/sleep 10\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let start = Instant::now();
@@ -639,8 +716,62 @@ mod tests {
         assert_eq!(res.source, HomeSource::EnvHome);
         assert!(res.is_degraded());
         assert!(
+            elapsed >= Duration::from_millis(250),
+            "hanging getent should run until the 300ms timeout, took {elapsed:?}"
+        );
+        assert!(
             elapsed < Duration::from_secs(2),
             "hanging getent should time out quickly, took {elapsed:?}"
+        );
+
+        let pid_text = fs::read_to_string(&pid_file).expect("child script should have written pid");
+        let raw_pid: i32 = pid_text.trim().parse().expect("valid child pid");
+        let pid = rustix::process::Pid::from_raw(raw_pid).expect("non-zero pid");
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH),
+            "hanging getent child (pid {raw_pid}) should have been killed and reaped"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_getent_handles_early_eof_before_timeout_and_reaps_child() {
+        let dir = unique_temp_dir("getent-eof");
+        let script = dir.join("eof-hang-getent");
+        let pid_file = dir.join("child.pid");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$$\" > '{}'\nexec >/dev/null\nexec /bin/sleep 10\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let res = run_getent_program(&script, 999_999, GETENT_TIMEOUT);
+        let elapsed = start.elapsed();
+
+        assert_eq!(res, None);
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "early-EOF hanging getent should hit timeout, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "early-EOF hanging getent should time out quickly, took {elapsed:?}"
+        );
+
+        let pid_text = fs::read_to_string(&pid_file).expect("child script should have written pid");
+        let raw_pid: i32 = pid_text.trim().parse().expect("valid child pid");
+        let pid = rustix::process::Pid::from_raw(raw_pid).expect("non-zero pid");
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH),
+            "early-EOF child (pid {raw_pid}) should have been killed and reaped"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -695,6 +826,23 @@ mod tests {
     }
 
     #[test]
+    fn resolve_paths_rejects_relative_state_dir() {
+        let err = resolve_paths(
+            None,
+            false,
+            Some(OsStr::new("relative/state")),
+            Some(OsStr::new("")),
+            || Err(io::Error::new(io::ErrorKind::NotFound, "unused")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PathResolveError::RelativeStateDir(PathBuf::from("relative/state"))
+        );
+        assert!(err.to_string().contains("RUNLEASH_STATE_DIR"));
+    }
+
+    #[test]
     fn resolve_paths_handles_only_state_dir_when_home_unavailable() {
         let resolved = resolve_paths(None, false, Some(OsStr::new("/tmp/rl-state")), None, || {
             Err(io::Error::new(io::ErrorKind::NotFound, "no home"))
@@ -733,6 +881,28 @@ mod tests {
         assert_eq!(resolved.degraded, vec![HOME_FROM_ENV_DEGRADED]);
         assert_eq!(resolved.warnings.len(), 1);
         assert!(resolved.warnings[0].contains("RUNLEASH_STATE_DIR"));
+
+        // When RUNLEASH_STATE_DIR is already set, the $HOME fallback warning must not suggest setting it.
+        let with_state = resolve_paths(
+            None,
+            false,
+            Some(OsStr::new("/tmp/shared-state")),
+            None,
+            || {
+                Ok(ResolvedHome {
+                    path: PathBuf::from("/tmp/fakehome"),
+                    source: HomeSource::EnvHome,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(with_state.degraded, vec![HOME_FROM_ENV_DEGRADED]);
+        assert_eq!(with_state.warnings.len(), 1);
+        assert!(
+            !with_state.warnings[0].contains("RUNLEASH_STATE_DIR"),
+            "warning should not mention RUNLEASH_STATE_DIR when already set: {}",
+            with_state.warnings[0]
+        );
     }
 
     #[test]
