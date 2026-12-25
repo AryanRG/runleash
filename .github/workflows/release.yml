@@ -147,21 +147,21 @@ jobs:
           trap 'rm -rf "$TMP_STATE"' EXIT
 
           run_smoke() {
-            local prefix=("$@")
+            local cmd=("$@" "$BIN")
             local ver
-            ver=$("${prefix[@]}" "$BIN" --version)
+            ver=$("${cmd[@]}" --version)
             echo "$ver"
             grep -Fq "$VERSION" <<<"$ver"
             local check_json check_rc=0
             check_json=$(RUNLEASH_STATE_DIR="$TMP_STATE" RUNLEASH_CONFIG="" \
-              "${prefix[@]}" "$BIN" --no-global-config --no-project-config check --json) || check_rc=$?
+              "${cmd[@]}" --no-global-config --no-project-config check --json) || check_rc=$?
             if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
               echo "error: check --json exited with unexpected status ${check_rc}" >&2
               exit 1
             fi
             jq -e '.schema == "runleash.check/v1"' <<<"$check_json" >/dev/null
             RUNLEASH_STATE_DIR="$TMP_STATE" RUNLEASH_CONFIG="" \
-              "${prefix[@]}" "$BIN" --no-global-config --no-project-config run -- true
+              "${cmd[@]}" --no-global-config --no-project-config run -- true
           }
 
           if [ "$KIND" = "macos-cross" ]; then
