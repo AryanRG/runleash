@@ -923,11 +923,12 @@ where
                 }
                 // A reader may still hold a shared run.lock after the supervisor
                 // and guardian die. Recheck phase and slot claims before publishing.
-                let conflict = has_unaccounted_owner(layout, known_finished, slot_index)
-                    .map_err(|source| QueueError::Io {
+                let conflict = has_unaccounted_owner(layout, known_finished, slot_index).map_err(
+                    |source| QueueError::Io {
                         context: "failed to verify slot ownership".to_owned(),
                         source,
-                    })?;
+                    },
+                )?;
                 if conflict {
                     drop(slot_lock);
                     return Ok(slots_busy(held_count + 1, max_slots));

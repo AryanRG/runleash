@@ -390,12 +390,14 @@ pub fn quarantine_corrupt(path: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 /// Returns `true` if `run_id` is a safe single path component (non-empty, not `.` or `..`,
-/// and containing no `/` or NUL byte).
+/// not a reserved `.tmp.*` or `*.corrupt` name, and containing no `/` or NUL byte).
 #[must_use]
 pub fn is_valid_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
         && run_id != "."
         && run_id != ".."
+        && !run_id.starts_with(".tmp.")
+        && !run_id.ends_with(".corrupt")
         && !run_id.bytes().any(|b| b == b'/' || b == 0)
 }
 
