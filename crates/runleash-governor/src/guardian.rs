@@ -539,7 +539,8 @@ pub fn reap_for_recovery(
 ) -> (Vec<Signal>, Vec<ReapProcessEntry>) {
     let mut tree = TrackedTree::from_stored(leader, stored_identities.iter().copied());
     let mut all_signals: Vec<Signal> = Vec::new();
-    let mut final_survivors: Vec<ReapProcessEntry> = Vec::new();
+    let mut verified_survivors: Vec<ProcInfo> = Vec::new();
+    let mut unverified_members: Vec<ProcInfo> = Vec::new();
 
     let leader_for_ctx = leader.unwrap_or(ProcId {
         pid: 0,
@@ -547,12 +548,9 @@ pub fn reap_for_recovery(
     });
     let leader_pgid = leader.map(|l| l.pid);
 
-    for _pass in 0..MAX_RECOVERY_PASSES {
+    for pass in 1..=MAX_RECOVERY_PASSES {
         let mut reap_state = ReapState::new(interrupt_grace, terminate_grace, kill_grace, false);
         let reap_origin = Instant::now();
-        let mut pass_survivors: Vec<ProcInfo> = Vec::new();
-        let mut unverified_members: Vec<ProcInfo> = Vec::new();
-
         let mut snapshot_failed = false;
 
         loop {
@@ -584,10 +582,7 @@ pub fn reap_for_recovery(
             let now = reap_origin.elapsed();
 
             match next_reap_step(&reap_state, &alive_ids, now) {
-                ReapAction::Finished => {
-                    pass_survivors.clear();
-                    break;
-                }
+                ReapAction::Finished => break,
                 ReapAction::Wait(dur) => {
                     thread::sleep(dur);
                 }
@@ -653,40 +648,13 @@ pub fn reap_for_recovery(
                     reap_state.record_signal_sent(signal, now);
                 }
                 ReapAction::Incomplete { .. } => {
-                    pass_survivors = alive_non_zombie;
+                    verified_survivors = alive_non_zombie;
                     break;
                 }
             }
         }
 
-        if !pass_survivors.is_empty() || !unverified_members.is_empty() {
-            final_survivors.clear();
-            let mut seen_pids = HashSet::new();
-            for p in &pass_survivors {
-                if seen_pids.insert(p.id.pid) {
-                    final_survivors.push(ReapProcessEntry {
-                        pid: p.id.pid,
-                        name: p.name.to_string_lossy().into_owned(),
-                        status: None,
-                    });
-                }
-            }
-            for p in &unverified_members {
-                if seen_pids.insert(p.id.pid) {
-                    final_survivors.push(ReapProcessEntry {
-                        pid: p.id.pid,
-                        name: p.name.to_string_lossy().into_owned(),
-                        status: Some("unverified".to_owned()),
-                    });
-                }
-            }
-            if !pass_survivors.is_empty() {
-                push_warning_unique(warnings, RunWarning::ReapIncomplete);
-            }
-            break;
-        }
-
-        if snapshot_failed {
+        if snapshot_failed || !verified_survivors.is_empty() || !unverified_members.is_empty() {
             break;
         }
 
@@ -708,18 +676,35 @@ pub fn reap_for_recovery(
         if !check_rec.update.unresolved.is_empty() {
             push_warning_unique(warnings, RunWarning::ReapIncomplete);
         }
-        if check_rec.update.live_non_zombie.is_empty() {
+        // If no more passes remain, report the final scan through the same
+        // survivor path as a reap that exhausted its kill grace period.
+        if check_rec.update.live_non_zombie.is_empty() || pass == MAX_RECOVERY_PASSES {
             if check_rec.should_warn_session_unconfirmed() {
                 push_warning_unique(warnings, RunWarning::SessionUnconfirmed);
-                for p in check_rec.unverified_session_members {
-                    final_survivors.push(ReapProcessEntry {
-                        pid: p.id.pid,
-                        name: p.name.to_string_lossy().into_owned(),
-                        status: Some("unverified".to_owned()),
-                    });
-                }
             }
+            verified_survivors = check_rec.update.live_non_zombie;
+            unverified_members = check_rec.unverified_session_members;
             break;
+        }
+    }
+
+    if !verified_survivors.is_empty() {
+        push_warning_unique(warnings, RunWarning::ReapIncomplete);
+    }
+    let mut final_survivors = Vec::new();
+    let mut seen_pids = HashSet::new();
+    for (members, status) in [
+        (verified_survivors, None),
+        (unverified_members, Some("unverified")),
+    ] {
+        for p in members {
+            if seen_pids.insert(p.id.pid) {
+                final_survivors.push(ReapProcessEntry {
+                    pid: p.id.pid,
+                    name: p.name.to_string_lossy().into_owned(),
+                    status: status.map(str::to_owned),
+                });
+            }
         }
     }
 
@@ -1044,6 +1029,78 @@ mod tests {
                 start: None,
             }
         );
+    }
+
+    #[test]
+    fn r2_recovery_reports_helpers_first_seen_on_the_last_confirmation_scan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LateHelpers(AtomicUsize);
+
+        impl ProcessTable for LateHelpers {
+            fn snapshot(&self) -> io::Result<Vec<ProcInfo>> {
+                // Each reap sees an empty tree. Its confirmation sees a new helper
+                // carrying our run marker, gone by the start of the next pass.
+                let scan = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                if scan % 2 == 1 {
+                    return Ok(Vec::new());
+                }
+                let pid = 500 + i32::try_from(scan / 2).unwrap();
+                Ok(vec![ProcInfo {
+                    id: ProcId {
+                        pid,
+                        start: Some(1000),
+                    },
+                    ppid: 1,
+                    pgid: pid,
+                    sid: pid,
+                    uid: 1000,
+                    name: OsString::from("helper"),
+                    zombie: false,
+                }])
+            }
+
+            fn lookup(&self, _pid: i32) -> Result<ProcInfo, ProbeError> {
+                Err(ProbeError::Gone)
+            }
+
+            fn run_marker(&self, _id: ProcId) -> RunMarker {
+                RunMarker::Value(OsString::from("late"))
+            }
+
+            fn holds_pipe(&self, _id: ProcId, _pipes: &[PipeId]) -> Result<bool, ProbeError> {
+                Ok(false)
+            }
+
+            fn command(&self, _id: ProcId) -> Option<CommandLine> {
+                None
+            }
+        }
+
+        let table = LateHelpers(AtomicUsize::new(0));
+        let mut warnings = Vec::new();
+        let (signals, survivors) = reap_for_recovery(
+            &table,
+            &FakeRecoveryOs::default(),
+            None,
+            &HashSet::new(),
+            &[],
+            Some(OsStr::new("late")),
+            &HashSet::new(),
+            true,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            &mut warnings,
+        );
+        let last_pid = 500 + i32::try_from(MAX_RECOVERY_PASSES).unwrap();
+        assert_eq!(table.0.load(Ordering::Relaxed), 2 * MAX_RECOVERY_PASSES);
+        assert!(signals.is_empty());
+        assert_eq!(warnings, [RunWarning::ReapIncomplete]);
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].pid, last_pid);
+        assert_eq!(survivors[0].name, "helper");
+        assert_eq!(survivors[0].status, None);
     }
 
     #[test]

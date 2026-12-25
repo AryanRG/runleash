@@ -400,20 +400,39 @@ pub(crate) fn live_slot_limit(
     ))
 }
 
-/// The candidate was free at the slot count. A non-finished owner whose
-/// descriptor closed first must still reserve it until cleanup completes.
+/// Called under admission.lock after locking the candidate and claiming stale runs.
+/// A shared retention probe can mask a dead owner from both lock probes. Only a
+/// finished phase releases a run's claim, regardless of who holds run.lock.
 pub(crate) fn has_unaccounted_owner(
     layout: &StateLayout,
     known_finished: &HashSet<String>,
-    busy_indices: &HashSet<usize>,
+    candidate: usize,
 ) -> io::Result<bool> {
-    let mut errors = Vec::new();
-    let runs = scan_active_runs(layout, known_finished, &mut errors, false)?;
-    let conflict = runs.iter().any(|run| {
-        let slot = run.record.slot;
-        slot.is_none_or(|index| !busy_indices.contains(&index))
-    });
-    Ok(conflict || !errors.is_empty())
+    for entry in fs::read_dir(layout.runs_dir())? {
+        let entry = entry?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.starts_with(".tmp.") || id.ends_with(".corrupt") || known_finished.contains(&id) {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir_exists(&dir)? || read_phase_in_dir(&dir)? == Some(RunPhase::Finished) {
+            continue;
+        }
+        let record = match read_run_record(&dir.join("run.json")) {
+            Ok(record) => record,
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !dir_exists(&dir)? => continue,
+            Err(_) => return Ok(true),
+        };
+        let Some(slot) = record.slot else {
+            return Ok(true);
+        };
+        // Our own lock would make the candidate appear occupied. For other
+        // slots recheck the current locks, since the earlier count can be stale.
+        if slot == candidate || !is_locked_by_other(&layout.slot_lock_path(slot))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn effective_slot_count(

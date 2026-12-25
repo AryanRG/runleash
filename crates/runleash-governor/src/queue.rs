@@ -124,6 +124,8 @@ impl QueueRequest {
 ///
 /// Created inside the `admission.lock` critical section together with `runs/<run_id>/`,
 /// its locked `run.lock`, initial `run.json`, and `phase.running` (section 3.3.3 step 3).
+/// Mark a completed run `Finished` before dropping its lease. An unfinished run
+/// reserves its slot until a waiter with cleanup can recover it.
 /// Dropping `SlotLease` closes `run.lock` first, then the `O_CLOEXEC` slot lock descriptor
 /// (unless duplicated descriptors are still held by a guardian process).
 #[derive(Debug)]
@@ -911,18 +913,6 @@ where
         let slot_path = layout.slot_lock_path(slot_index);
         match FileLock::try_lock_exclusive(&slot_path) {
             Ok(Some(slot_lock)) => {
-                // The kernel may close a dying holder's slot before its run.lock.
-                // Check locked owners first, then claim any that became stale. Doing
-                // these in the opposite order would miss a release between the scans.
-                let conflict = has_unaccounted_owner(layout, known_finished, &busy_indices)
-                    .map_err(|source| QueueError::Io {
-                        context: "failed to verify slot ownership".to_owned(),
-                        source,
-                    })?;
-                if conflict {
-                    drop(slot_lock);
-                    return Ok(slots_busy(held_count + 1, max_slots));
-                }
                 if enable_stale_cleanup {
                     let stale =
                         claim_next_stale_run(layout, known_finished, cleaned_this_wait, warnings)?;
@@ -930,6 +920,17 @@ where
                         drop(slot_lock);
                         return Ok(PromoteOutcome::ClaimedStale(claimed));
                     }
+                }
+                // A reader may still hold a shared run.lock after the supervisor
+                // and guardian die. Recheck phase and slot claims before publishing.
+                let conflict = has_unaccounted_owner(layout, known_finished, slot_index)
+                    .map_err(|source| QueueError::Io {
+                        context: "failed to verify slot ownership".to_owned(),
+                        source,
+                    })?;
+                if conflict {
+                    drop(slot_lock);
+                    return Ok(slots_busy(held_count + 1, max_slots));
                 }
                 return Ok(PromoteOutcome::Acquired {
                     slot_index,
@@ -1042,7 +1043,7 @@ fn claim_next_stale_run(
                 }
                 let claimed_lock = match FileLock::try_lock_exclusive_existing(&run_lock_path) {
                     Ok(Some(lock)) => Some(lock),
-                    Ok(None) => None, // Active supervisor, guardian, or another cleaner holds it.
+                    Ok(None) => None, // A shared retention probe can also block the claim.
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
                         match FileLock::try_lock_exclusive(&run_lock_path) {
                             Ok(Some(lock)) => Some(lock),
@@ -1357,6 +1358,11 @@ mod tests {
         }
     }
 
+    fn finish_lease(lease: SlotLease) {
+        transition_phase(lease.run_dir(), RunPhase::Running, RunPhase::Finished).unwrap();
+        drop(lease);
+    }
+
     fn wait_for_condition(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -1562,7 +1568,7 @@ mod tests {
         assert_eq!(fs::read_dir(layout.queue_dir()).unwrap().count(), 0);
 
         // Release holder so capacity decisions run at head of queue.
-        drop(holder);
+        finish_lease(holder);
 
         // 4. DiskFloor fails immediately with exit 122.
         let disk_err = acquire_slot(
@@ -1652,7 +1658,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let state = tmp.path().join("state");
         let layout = StateLayout::new(state.clone());
-        let first = fast_request(state.clone(), 1, Duration::ZERO, "first");
+        let first = fast_request(state, 1, Duration::ZERO, "first");
         let holder = acquire_slot_simple(&first).unwrap();
 
         // On process death the kernel can close the slot before the per-run lock.
@@ -1660,10 +1666,34 @@ mod tests {
         assert!(wait_for_condition(Duration::from_secs(2), || {
             !is_locked_by_other(&layout.slot_lock_path(0)).unwrap()
         }));
+        assert_slot_waits_for_cleanup(&layout, holder.run_lock);
+    }
 
-        let mut owner = Some(holder.run_lock);
+    #[test]
+    fn r2_shared_reader_cannot_hide_an_unfinished_slot_claim() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let layout = StateLayout::new(state.clone());
+        let first = fast_request(state, 1, Duration::ZERO, "first");
+        let holder = acquire_slot_simple(&first).unwrap();
+        let run_lock = holder.run_dir().join("run.lock");
+        drop(holder);
+
+        // A retention probe can take LOCK_SH after the owner dies. It admits a
+        // second shared probe but prevents the waiter from claiming cleanup.
+        let mut reader = None;
+        assert!(wait_for_condition(Duration::from_secs(2), || {
+            reader = FileLock::try_lock_shared(&run_lock).unwrap();
+            reader.is_some() && !is_locked_by_other(&layout.slot_lock_path(0)).unwrap()
+        }));
+        assert!(!is_locked_by_other(&run_lock).unwrap());
+        assert_slot_waits_for_cleanup(&layout, reader.unwrap());
+    }
+
+    fn assert_slot_waits_for_cleanup(layout: &StateLayout, lock: FileLock) {
+        let mut owner = Some(lock);
         let mut cleaned = false;
-        let second = fast_request(state, 1, Duration::from_secs(5), "second");
+        let second = fast_request(layout.root.clone(), 1, Duration::from_secs(5), "second");
         let lease = acquire_slot_with_cleanup(
             &second,
             || false,
@@ -1810,7 +1840,7 @@ mod tests {
             thread::sleep(Duration::from_millis(hold_ms));
         }
 
-        drop(lease);
+        finish_lease(lease);
     }
 
     #[test]
@@ -1965,7 +1995,7 @@ mod tests {
         assert!(!is_locked_by_other(&layout.ticket_path(3)).unwrap());
 
         // Release parent's slot: A must run first, then C must reap dead ticket 3 and run second.
-        drop(parent_lease);
+        finish_lease(parent_lease);
 
         let status_a = child_a.wait().unwrap();
         let status_c = child_c.wait().unwrap();
