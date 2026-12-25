@@ -21,7 +21,7 @@
 
 ## Artifact signatures
 
-A directory name alone never qualifies an artifact. Generic directories such as `build`, `dist`, and `out` are never matched. All marker and config files are read through `SafeFs::read_regular_file_capped` (regular files only, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, capped at 1 MiB) so a symlink to `/dev/zero`, a FIFO, or a huge file cannot hang or OOM the scanner.
+A directory name alone never qualifies an artifact. Generic directories such as `build`, `dist`, and `out` are never matched by name alone. All marker and config files are read through `SafeFs::read_regular_file_capped` (regular files only, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, capped at 1 MiB) so a symlink to `/dev/zero`, a FIFO, or a huge file cannot hang or OOM the scanner.
 
 | Kind | Required signature | Extra signature refusals |
 | --- | --- | --- |
@@ -169,7 +169,7 @@ Linked worktrees are excluded from default scans and require `--kind worktree`. 
 | No `assume-unchanged` index entries, and no `skip-worktree` entries (except sparse-checkout missing entries; a `skip-worktree` file present on disk is always refused) | `HIDDEN_CHANGES` |
 | Every ignored file belongs to an artifact that passes all of its own rules (regardless of `--kind` and `--min-size`) | `IGNORED_FILES` |
 | No initialized submodules | `SUBMODULES` |
-| `HEAD` is reachable from at least one local remote-tracking ref (offline check; squash-merged branches with deleted remote branches are refused) | `UNPUSHED_COMMITS` |
+| `HEAD` is reachable from at least one local remote-tracking ref (offline check; squash-merged branches are refused when no local remote-tracking ref contains `HEAD`) | `UNPUSHED_COMMITS` |
 | `HEAD` exists and resolves | `UNBORN_HEAD` |
 | Bidirectional repository identity verified | `CHECK_FAILED` |
 

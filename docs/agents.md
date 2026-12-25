@@ -90,7 +90,7 @@ Some agents execute `PreToolUse` hooks outside the sandbox used for shell tool c
 `runleash hook print-config` prints the two directories that the agent's shell sandbox must allow for writing:
 
 1. **State directory**: `~/.local/state/runleash` (or `RUNLEASH_STATE_DIR`).
-2. **Resolved temp root**: `/private/tmp` on macOS, or `/tmp` (or `/var/tmp` if `/tmp` is `tmpfs`/`ramfs`) on Linux.
+2. **Resolved temp root**: explicitly configured `run.tmp_root`, or the automatic OS default (`/private/tmp` on macOS; `/tmp` or `/var/tmp` when `/tmp` is `tmpfs`/`ramfs` on Linux).
 
 ### macOS (Seatbelt) and Linux (Landlock)
 
