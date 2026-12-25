@@ -47,7 +47,7 @@ Note that a daemon **started by** the governed run itself is tracked and stopped
 - **`git worktree remove` window**: see [docs/prune-safety.md](prune-safety.md#documented-edge-cases) for the step 3 artifact-removal ordering and the short window between step 5 verification and step 7 `git worktree remove`.
 - **Consumer graph scope**: external dependencies are only detected within the requested roots, worktrees of repositories found there, and `[prune] consumer_roots`. Consumers elsewhere on disk are invisible.
 - **Config and state paths**: `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are intentionally not honored so agent wrappers that override XDG or `HOME` variables cannot split one user's machine into separate slot queues.
-- **macOS notarization**: v0.1 release binaries are not Apple-notarized; Homebrew and `cargo install` are the recommended installation methods on macOS.
+- **macOS notarization**: v0.1 release binaries are not Apple-notarized; `cargo install` is the recommended installation method on macOS (a Homebrew tap is planned).
 
 ## Section 2.4 measured performance and binary size
 
@@ -68,4 +68,4 @@ Measured in a Linux x86_64 virtual machine (Ubuntu 24.04, Linux kernel `6.18.65`
 | `runleash run -- true` median overhead (15 runs vs plain `/bin/true`) | `<= 100 ms` | **`70.45 ms`** (`72.95 ms` vs `2.50 ms`; min `67.24 ms`, max `77.47 ms` on overlayfs; `45.46 ms` median on `tmpfs`) | Pass |
 | 20-process tree sampling CPU at 500 ms interval (`1 /bin/sh` + `19 /bin/sleep`, `linux-pss-anon-shmem-swap`, 32 samples) | `< 2%` of 1 core | **`1.58%`** of 1 core (`150.0 ms` supervisor CPU over `9.50 s` steady-state window) | Pass |
 
-Note: the numbers above are **Linux x86_64 VM measurements** only. macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`) binary sizes and runtime overheads are measured on macOS CI/release runners and recorded in the release notes.
+Note: the numbers above are **Linux x86_64 VM measurements** only. macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`) binary sizes and release smoke results are recorded in the GitHub release notes.

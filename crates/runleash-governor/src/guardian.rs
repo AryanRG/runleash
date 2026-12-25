@@ -537,8 +537,12 @@ pub fn reap_for_recovery(
         let mut pass_survivors: Vec<ProcInfo> = Vec::new();
         let mut unverified_members: Vec<ProcInfo> = Vec::new();
 
+        let mut snapshot_failed = false;
+
         loop {
             let Ok(snapshot) = table.snapshot() else {
+                snapshot_failed = true;
+                push_warning_unique(warnings, RunWarning::ReapIncomplete);
                 break;
             };
             let stored_snapshot = tree.tracked.clone();
@@ -663,8 +667,13 @@ pub fn reap_for_recovery(
             break;
         }
 
+        if snapshot_failed {
+            break;
+        }
+
         // Fresh confirmation scan after reap (section 4.6 step 3): if nothing remains, done!
         let Ok(check_snap) = table.snapshot() else {
+            push_warning_unique(warnings, RunWarning::ReapIncomplete);
             break;
         };
         let stored_check = tree.tracked.clone();
@@ -1082,5 +1091,60 @@ mod tests {
                 start: None,
             }
         );
+    }
+
+    #[test]
+    fn reap_for_recovery_reports_reap_incomplete_on_snapshot_failure() {
+        struct FailingTable;
+
+        impl ProcessTable for FailingTable {
+            fn snapshot(&self) -> io::Result<Vec<ProcInfo>> {
+                Err(io::Error::other("proc table unreadable"))
+            }
+
+            fn lookup(&self, _pid: i32) -> Result<ProcInfo, ProbeError> {
+                Err(ProbeError::Other(io::Error::other("proc table unreadable")))
+            }
+
+            fn run_marker(&self, _id: ProcId) -> RunMarker {
+                RunMarker::Unreadable
+            }
+
+            fn holds_pipe(&self, _id: ProcId, _pipes: &[PipeId]) -> Result<bool, ProbeError> {
+                Ok(false)
+            }
+
+            fn command(&self, _id: ProcId) -> Option<CommandLine> {
+                None
+            }
+        }
+
+        let control = FakeRecoveryOs {
+            procs: Mutex::new(Vec::new()),
+            signals: Mutex::new(Vec::new()),
+            kill_on_sigkill: true,
+        };
+        let leader = ProcId {
+            pid: 500,
+            start: Some(1000),
+        };
+        let stored = HashSet::from([leader]);
+        let excluded = HashSet::from([100, 101]);
+        let mut warnings = Vec::new();
+        let (_sigs, _survivors) = reap_for_recovery(
+            &FailingTable,
+            &control,
+            Some(leader),
+            &stored,
+            &[],
+            Some(OsStr::new("run-fail")),
+            &excluded,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            &mut warnings,
+        );
+        assert!(warnings.contains(&RunWarning::ReapIncomplete));
     }
 }

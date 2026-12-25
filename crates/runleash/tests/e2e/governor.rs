@@ -3137,6 +3137,7 @@ fn m8_both_supervisor_and_guardian_sigkilled_status_orphaned_then_head_waiter_cl
         .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_file)
         .env("RUNLEASH_TEST_GUARDIAN_PID_FILE", &guard_pid_file)
         .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .stdout(std::process::Stdio::piped())
         .args([
             "run",
             "--label",
@@ -3153,6 +3154,20 @@ fn m8_both_supervisor_and_guardian_sigkilled_status_orphaned_then_head_waiter_cl
     let (sup_pid, leader_pid, run_id, tmp_dir) =
         wait_for_ready_file(&ready_file, Duration::from_secs(5));
     let guard_pid = wait_for_pid_file(&guard_pid_file, Duration::from_secs(5));
+    {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(
+            child1
+                .stdout
+                .take()
+                .expect("piped stdout from orphan fixture"),
+        );
+        let mut ready_line = String::new();
+        reader
+            .read_line(&mut ready_line)
+            .expect("read READY line from orphan fixture");
+        assert_eq!(ready_line.trim(), "READY");
+    }
 
     // Kill GUARDIAN first so it does not reap when supervisor dies, wait until guardian is gone,
     // then SIGKILL the supervisor too, leaving the workload alive and run.lock free!

@@ -1402,6 +1402,35 @@ fn run_supervisor_with_probes(
         let snapshot = match table.snapshot() {
             Ok(s) => s,
             Err(_) => {
+                // Even when the process table cannot be read, still evaluate wall-clock
+                // timeout, disk floor, log cap, and consecutive probe failures.
+                let sample_disk_min = measure_min_disk_free(system, &watched_disk_paths);
+                if let Some(free) = sample_disk_min {
+                    disk_min_free_bytes = Some(match disk_min_free_bytes {
+                        Some(prev) => prev.min(free),
+                        None => free,
+                    });
+                }
+                run_state.elapsed = elapsed;
+                run_state.log_bytes = relay_handle.as_ref().map_or(0, |r| r.log_bytes());
+                let degraded_sample = TreeSample {
+                    sum_now_bytes: 0,
+                    peak_one_bytes: None,
+                    process_count: 0,
+                    min_disk_free_bytes: sample_disk_min.unwrap_or(u64::MAX),
+                    probe_failed: true,
+                    critical_system_pressure: false,
+                };
+                if let Some(reason) = decide_limits(&run_state, &degraded_sample, &run_policy) {
+                    run_state.advance_probe(degraded_sample.probe_failed);
+                    limit_hit = Some(reason);
+                    persisted.base.elapsed_ms =
+                        Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                    persisted.disk_min_free_bytes = disk_min_free_bytes;
+                    let _ = persisted.write_to_dir(&run_dir);
+                    break;
+                }
+                run_state.advance_probe(degraded_sample.probe_failed);
                 next_sample_at = Instant::now() + req.config.run.sample_interval;
                 continue;
             }
@@ -1716,66 +1745,81 @@ fn run_supervisor_with_probes(
             &excluded_pids,
             true,
         );
-        if remaining.is_empty() {
-            false
-        } else {
-            let linger_deadline = Instant::now() + LINGERING_WAIT;
-            let mut after_wait = remaining;
-            while Instant::now() < linger_deadline {
-                let rem = linger_deadline.saturating_duration_since(Instant::now());
-                match event_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
-                    Ok(SupervisorEvent::CancelSignal(sig)) => {
-                        if first_cancel_sig.is_none() {
-                            first_cancel_sig = Some(sig);
-                        } else {
-                            second_cancel = true;
+        match remaining {
+            None => {
+                push_warning_unique(&mut warnings, RunWarning::ReapIncomplete);
+                true
+            }
+            Some(remaining) if remaining.is_empty() => false,
+            Some(remaining) => {
+                let linger_deadline = Instant::now() + LINGERING_WAIT;
+                let mut after_wait = remaining;
+                let mut scan_failed_during_linger = false;
+                while Instant::now() < linger_deadline {
+                    let rem = linger_deadline.saturating_duration_since(Instant::now());
+                    match event_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+                        Ok(SupervisorEvent::CancelSignal(sig)) => {
+                            if first_cancel_sig.is_none() {
+                                first_cancel_sig = Some(sig);
+                            } else {
+                                second_cancel = true;
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    Ok(SupervisorEvent::GuardianExited) => {
-                        if !guardian_reaped
-                            && matches!(reap_child_pid(guardian_pid, true), Ok(Some(_)))
-                        {
-                            guardian_reaped = true;
+                        Ok(SupervisorEvent::GuardianExited) => {
+                            if !guardian_reaped
+                                && matches!(reap_child_pid(guardian_pid, true), Ok(Some(_)))
+                            {
+                                guardian_reaped = true;
+                                push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                            }
+                        }
+                        Ok(SupervisorEvent::GuardianLost) => {
                             push_warning_unique(&mut warnings, RunWarning::GuardianLost);
                         }
+                        Ok(SupervisorEvent::GuardianStalled) => {
+                            push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
+                        }
+                        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    Ok(SupervisorEvent::GuardianLost) => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
-                    }
-                    Ok(SupervisorEvent::GuardianStalled) => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
-                    }
-                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                after_wait = scan_live_non_zombie(
-                    table,
-                    &mut tree,
-                    &run_id,
-                    supervisor_pid,
-                    &preexisting_children,
-                    &excluded_pids,
-                    false,
-                );
-                if after_wait.is_empty() {
-                    break;
-                }
-            }
-            if after_wait.is_empty() {
-                false
-            } else {
-                // Record lingering descendants (exclude leader itself).
-                for p in &after_wait {
-                    if p.id.pid != leader_pid {
-                        lingering_entries.push(ReapProcessEntry {
-                            pid: p.id.pid,
-                            name: p.name.to_string_lossy().into_owned(),
-                            status: None,
-                        });
+                    match scan_live_non_zombie(
+                        table,
+                        &mut tree,
+                        &run_id,
+                        supervisor_pid,
+                        &preexisting_children,
+                        &excluded_pids,
+                        false,
+                    ) {
+                        Some(live) => {
+                            after_wait = live;
+                            if after_wait.is_empty() {
+                                break;
+                            }
+                        }
+                        None => {
+                            scan_failed_during_linger = true;
+                            push_warning_unique(&mut warnings, RunWarning::ReapIncomplete);
+                            break;
+                        }
                     }
                 }
-                true
+                if !scan_failed_during_linger && after_wait.is_empty() {
+                    false
+                } else {
+                    // Record lingering descendants (exclude leader itself).
+                    for p in &after_wait {
+                        if p.id.pid != leader_pid {
+                            lingering_entries.push(ReapProcessEntry {
+                                pid: p.id.pid,
+                                name: p.name.to_string_lossy().into_owned(),
+                                status: None,
+                            });
+                        }
+                    }
+                    true
+                }
             }
         }
     };
@@ -1813,9 +1857,11 @@ fn run_supervisor_with_probes(
     }
 
     // Collect the leader's zombie now that the process group is empty (section 5.2).
+    // Never block on waitpid if the leader survived or process-table scans were inconclusive.
     if let Ok(Some(status)) = reap_child_pid(
         leader_pid,
-        survivor_entries.iter().any(|s| s.pid == leader_pid),
+        survivor_entries.iter().any(|s| s.pid == leader_pid)
+            || warnings.contains(&RunWarning::ReapIncomplete),
     ) {
         leader_exit = Some(status);
     }
@@ -1880,6 +1926,7 @@ fn run_supervisor_with_probes(
     });
 
     let has_survivors = !survivor_entries.is_empty();
+    let reap_incomplete = has_survivors || warnings.contains(&RunWarning::ReapIncomplete);
     let (outcome, reason, final_exit) = if let Some(limit) = limit_hit {
         if has_survivors {
             push_warning_unique(&mut warnings, RunWarning::ReapIncomplete);
@@ -1921,7 +1968,7 @@ fn run_supervisor_with_probes(
             Some(RunReason::Cancelled),
             exit_code::from_signal(sig),
         )
-    } else if has_survivors {
+    } else if reap_incomplete {
         (
             RunOutcome::InternalError,
             Some(RunReason::ReapIncomplete),
@@ -2168,7 +2215,7 @@ fn run_supervisor_reap_loop(
             }
         }
 
-        let live_non_zombie = scan_live_non_zombie(
+        let scan_result = scan_live_non_zombie(
             table,
             tree,
             cfg.run_id,
@@ -2179,14 +2226,32 @@ fn run_supervisor_reap_loop(
         );
         first_reap_scan = false;
 
-        let alive_ids: Vec<ProcId> = live_non_zombie.iter().map(|p| p.id).collect();
+        let (live_non_zombie, alive_ids) = match scan_result {
+            Some(live) => {
+                let ids: Vec<ProcId> = live.iter().map(|p| p.id).collect();
+                (live, ids)
+            }
+            None => {
+                // Do not treat an unreadable process table as an empty tree: keep
+                // escalating signals to the confirmed session process group and mark
+                // cleanup unconfirmed so the leader wait never blocks indefinitely.
+                push_warning_unique(state.warnings, RunWarning::ReapIncomplete);
+                (
+                    Vec::new(),
+                    vec![ProcId {
+                        pid: cfg.leader_pid,
+                        start: None,
+                    }],
+                )
+            }
+        };
         let now = reap_origin.elapsed();
 
         match next_reap_step(&reap_state, &alive_ids, now) {
             ReapAction::Finished => {
                 // Section 4.5: Run Rule 4 marker scan once after reap to ensure no
                 // escaped process was missed.
-                let post_check = scan_live_non_zombie(
+                let Some(post_check) = scan_live_non_zombie(
                     table,
                     tree,
                     cfg.run_id,
@@ -2194,7 +2259,10 @@ fn run_supervisor_reap_loop(
                     cfg.preexisting_children,
                     cfg.excluded_pids,
                     true,
-                );
+                ) else {
+                    push_warning_unique(state.warnings, RunWarning::ReapIncomplete);
+                    break;
+                };
                 if post_check.is_empty() {
                     break;
                 }
@@ -2267,7 +2335,7 @@ fn run_supervisor_reap_loop(
                 if stop_before_kill {
                     record_signal_once(state.signals_sent, Signal::Stop);
                     dispatch_signal_targets(control, &targets, Signal::Stop, cfg.excluded_pids);
-                    let fresh = scan_live_non_zombie(
+                    let fresh_targets = match scan_live_non_zombie(
                         table,
                         tree,
                         cfg.run_id,
@@ -2275,9 +2343,18 @@ fn run_supervisor_reap_loop(
                         cfg.preexisting_children,
                         cfg.excluded_pids,
                         true,
-                    );
-                    let fresh_targets =
-                        plan_signal_targets(&fresh, Some(cfg.leader_pid), true, cfg.excluded_pids);
+                    ) {
+                        Some(fresh) => plan_signal_targets(
+                            &fresh,
+                            Some(cfg.leader_pid),
+                            true,
+                            cfg.excluded_pids,
+                        ),
+                        None => {
+                            push_warning_unique(state.warnings, RunWarning::ReapIncomplete);
+                            targets.clone()
+                        }
+                    };
                     record_signal_once(state.signals_sent, Signal::Kill);
                     dispatch_signal_targets(
                         control,
@@ -2572,10 +2649,8 @@ fn scan_live_non_zombie(
     preexisting_children: &HashSet<ProcId>,
     excluded_pids: &HashSet<i32>,
     scan_markers: bool,
-) -> Vec<ProcInfo> {
-    let Ok(snapshot) = table.snapshot() else {
-        return Vec::new();
-    };
+) -> Option<Vec<ProcInfo>> {
+    let snapshot = table.snapshot().ok()?;
     let opts = TreeScanOptions {
         run_id: Some(OsStr::new(run_id)),
         scan_markers,
@@ -2585,7 +2660,7 @@ fn scan_live_non_zombie(
         excluded_pids,
     };
     let update = tree.update(&snapshot, table, &opts);
-    update.live_non_zombie
+    Some(update.live_non_zombie)
 }
 
 fn build_watched_disk_paths(cwd: &Path, state_dir: &Path, tmp_path: Option<&Path>) -> Vec<PathBuf> {
