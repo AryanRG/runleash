@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://github.com/AryanRG/runleash/tree/main/docs"
+keywords = ["cli", "agents", "process", "memory", "prune"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lints]
 workspace = true

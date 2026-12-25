@@ -1,0 +1,64 @@
+name: publish
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-crates:
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Verify release tag matches workspace version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "runleash") | .version')
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "error: release tag '${TAG}' does not match workspace version 'v${VERSION}'" >&2
+            exit 1
+          fi
+
+      - name: Publish crates to crates.io in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "error: CARGO_REGISTRY_TOKEN secret is not configured" >&2
+            exit 1
+          fi
+
+          # Publish in strict dependency order; runleash-testkit has publish = false.
+          CRATES=(
+            runleash-core
+            runleash-sys
+            runleash-governor
+            runleash-prune
+            runleash-hook
+            runleash
+          )
+
+          for i in "${!CRATES[@]}"; do
+            crate="${CRATES[$i]}"
+            echo "Publishing ${crate}..."
+            cargo publish --locked -p "$crate"
+            if [ "$i" -lt "$(( ${#CRATES[@]} - 1 ))" ]; then
+              sleep 20
+            fi
+          done
