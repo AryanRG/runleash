@@ -6,7 +6,7 @@
 
 | ID | Invariant |
 | --- | --- |
-| P1 | A dry run changes nothing outside the state directory (and does not take `prune.lock` or run crash recovery). |
+| P1 | A dry run takes no `prune.lock` and performs no recovery or deletion. Its only explicit file output is the new plan file requested with `--save-plan FILE`. |
 | P2 | Nothing outside the requested roots is deleted, regardless of path swaps, symlinks, or mounts appearing during the run. The final `git worktree remove` is the single documented exception (see [Worktree removal and rescue refs](#worktree-removal-and-rescue-refs)). |
 | P3 | No artifact containing Git-tracked files is deleted, no worktree with unsaved or unpushed work is deleted, and commits reachable only from a worktree's own reflog or per-worktree refs are preserved with a rescue ref before removal. |
 | P4 | Any incomplete, timed-out, unreadable, or ambiguous check causes a refusal (`CHECK_FAILED` or a specific code). |
@@ -15,7 +15,7 @@
 ### Forbidden scan roots and execution guards
 
 - `runleash prune` refuses exact top-level roots (`/`, `/var`, `/private`, `/private/var`, `/tmp`, `/private/tmp`, `/home`, `/Users`, `/Volumes`, `/opt`, `/srv`, `/snap`) and the resolved home directory itself, while allowing subdirectories beneath them (such as `~/code`). It refuses full system directory subtrees (`/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`, `/etc`, `/private/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/root`, `/run`, `/System`, `/Library`, `/Applications`, `/cores`), rejecting both the directory itself and any path inside it.
-- `--apply` requires interactive confirmation when stdin is a terminal, or `--yes` when stdin is not a terminal.
+- With terminal input, `--apply` asks for confirmation before deleting newly selected items unless you pass `--yes`. With nonterminal input, `--yes` is required. Recovery runs before the scan and prompt.
 - `runleash prune --apply` refuses to run as `root` (and `runleash` refuses to run setuid or setgid).
 - `runleash prune --apply` acquires an exclusive lock on `<state>/prune.lock` for the full duration of recovery and deletion; a concurrent `--apply` exits with `1` without touching anything.
 
@@ -34,11 +34,11 @@ Notes:
 
 - **Workspace `node_modules` grouping**: all `node_modules` directories belonging to a single workspace lockfile form **one atomic item**. If any existing member directory lies outside the requested scan roots, the entire item is refused with `UNSAFE_PATH`, and the message names the enclosing workspace root to scan instead.
 - **Files saved deep inside Cargo targets**: `cargo-target` validates top-level layout, not arbitrary nested build output. A file that a user manually saved deep inside `target/release` cannot be distinguished from compiler output.
-- **Rebuild metadata**: every plan and receipt records rebuild information (for `venv`: Python interpreter version and installed distributions with versions and direct URLs; for other kinds: lockfile path or regenerating tool).
+- **Rebuild metadata.** Plans and receipts can record the Python interpreter version and installed distributions with versions and direct URLs for a `venv`, or a tool and optional lockfile for other artifacts. Worktree items have `rebuild: null`.
 
 ## Artifact safety checks and refusal codes
 
-An item is eligible only if **all** checks pass both during the scan and again immediately before deletion:
+All checks must pass during the fresh scan. Immediately before deleting an artifact, `runleash` repeats the safety checks using the age decision from that scan.
 
 | Check | Refusal code |
 | --- | --- |
@@ -69,11 +69,11 @@ During scanning, `runleash prune` constructs directed edges from **consumer** to
 | --- | --- | --- |
 | 1 | Linked worktree -> administrative Git directory | `.git` file, `worktrees/*/gitdir`, `commondir` |
 | 2 | Repository -> borrowed object store | `objects/info/alternates` (resolved relative to `objects`, followed recursively) |
-| 3 | Python environment -> base interpreter / base venv | `home`, `executable`, `base-executable`, `base-prefix`, `base-exec-prefix` in `pyvenv.cfg`, and `bin/python` symlinks |
+| 3 | Python environment -> base interpreter / base venv | `home`, `executable`, `base-executable`, `base-prefix`, `base-exec-prefix` in `pyvenv.cfg`, and `bin/python*` symlinks |
 | 4 | Python environment -> editable source trees | Absolute paths in `*.pth` and `file:` URLs in `direct_url.json` |
 | 5 | Project -> shared dependency directory | Symlinks named `.venv`, `venv`, `node_modules`, or `target` |
 | 6 | `node_modules` item -> linked packages | Symlinks at top level of each `node_modules` and one level down inside `@scope` directories |
-| 7 | Cargo project -> shared target directory | `build.target-dir` in `.cargo/config.toml` |
+| 7 | Cargo project -> shared target directory | `build.target-dir` in `.cargo/config.toml` or legacy `.cargo/config` |
 
 An edge inside one item, or from a project to its own artifact (such as a Cargo project naming its own `target` directory), is not external. If two candidates depend on each other, both are refused. Consumers outside the scanned roots and `prune.consumer_roots` cannot be detected; the dry run always prints this limitation.
 
@@ -93,9 +93,9 @@ Because a scanned directory may belong to an untrusted repository whose `.git/co
 Every Git command invocation is hardened:
 
 - Requires **Git 2.36+** (`git worktree list --porcelain -z`), and **Git 2.45+** for partial clones (`extensions.partialclone` or `remote.*.promisor`, where `GIT_NO_LAZY_FETCH=1` is honored).
-- Invoked directly without a shell with `-z` NUL-delimited output and `--no-pager -c protocol.allow=never -c core.fsmonitor=false -c core.hooksPath=/dev/null -c status.showUntrackedFiles=all`.
+- Invokes Git directly without a shell using `--no-pager -c protocol.allow=never -c core.fsmonitor=false -c core.hooksPath=/dev/null -c status.showUntrackedFiles=all`. Commands that return NUL-delimited records, including `status`, `ls-files`, and `worktree list`, use `-z`.
 - Clears all inherited `GIT_*` variables and sets `GIT_ALLOW_PROTOCOL=""`, `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, `GIT_TERMINAL_PROMPT=0`, and `LC_ALL=C`.
-- Keeps `safe.directory` checks active, lists submodules first with `git ls-files -s -z` (refusing worktrees with initialized submodules and passing `--ignore-submodules=dirty` for non-worktree artifact scans), and applies a 30-second timeout to all read-only Git calls.
+- Keeps `safe.directory` checks active and applies a 30-second timeout to read-only Git calls. Before running `git status`, the inspector checks gitlinks with `git ls-files -s -z`. If any submodule is initialized, status uses `--ignore-submodules=all` to avoid entering it, and the worktree is ineligible for removal. Otherwise status uses `--ignore-submodules=dirty`.
 
 Note: filters defined identically in the user's own global Git config (such as Git LFS) may still run during `git status`.
 
@@ -103,7 +103,7 @@ Note: filters defined identically in the user's own global Git config (such as G
 
 When `runleash prune --apply` deletes an artifact item (every directory in a multi-directory workspace completes steps 1 to 6 before step 7):
 
-1. Repeat every safety check from the scan.
+1. Repeat the safety checks, retaining the age decision from the fresh scan.
 2. Open the parent directory by walking down from the scan root descriptor using `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
 3. Append a `RENAMING` record (original path, `.runleash-trash-<id>` path, device, inode) to `<state>/prune/journal/<apply_id>.jsonl` and `fsync` it.
 4. Atomically rename the artifact to `.runleash-trash-<id>` inside the same parent using `rename_exclusive` (`renameat2(..., RENAME_NOREPLACE)` on Linux, `renameatx_np(..., RENAME_EXCL)` on macOS). If rename fails (for example on a `0555` parent), restore any already-moved sibling directories, append a final record, and refuse.
@@ -143,17 +143,18 @@ For multi-directory items in mixed `RENAMING` states, all possible restores run 
 
 ## `--plan` narrowing (Invariant P5)
 
-You can inspect and approve an exact dry-run plan before deleting:
+Save a dry run to a new file and review it before applying.
 
 ```sh
 runleash prune ~/code --save-plan plan.json
 runleash prune ~/code --apply --plan plan.json
 ```
 
-`--apply --plan` **always runs a fresh scan** and intersects the fresh results with `plan.json`:
+`--apply --plan` always runs a fresh scan and narrows its results using the saved plan.
 
-- Items added to or altered in `plan.json` are never deleted.
-- If an item's device, inode, kind, or `mtime` changed between `--save-plan` and `--apply`, it is refused with `CHANGED_SINCE_PLAN`.
+- Each fresh item is matched by ID, falling back to its primary path. Both decisions must be `REMOVE`. The kind, primary path (including `path_b64` when present), and full set of directory records must agree. Each record includes the path, optional `path_b64`, device, inode, and `mtime_ns`.
+- A newly eligible item absent from the plan, a saved `KEEP`, or an identity mismatch yields `CHANGED_SINCE_PLAN`. A saved `REMOVE` missing from the new scan is also refused. If the fresh scan already decided `KEEP`, the item retains its specific reasons, such as `IN_USE`.
+- The comparison does not authenticate descriptive metadata. Treat the plan as a filter on the fresh scan and protect the saved file from edits.
 
 ## Worktree removal and rescue refs
 
