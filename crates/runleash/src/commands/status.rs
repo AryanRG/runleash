@@ -28,7 +28,7 @@ use runleash_sys::unix::spawn::boot_id;
 use crate::cli::{Cli, StatusArgs};
 use crate::commands::check::run_check_with_probes;
 use crate::commands::config::discover_project_config;
-use crate::render::status::{format_status_human, format_status_json};
+use crate::render::status::{escape_terminal_control, format_status_human, format_status_json};
 
 /// Fallback RAM size (16 GiB) used only when no memory scope reports a positive total.
 const FALLBACK_RAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -475,7 +475,8 @@ fn emit_warnings(suppress: bool, warnings: &[String]) {
     }
     let mut stderr = io::stderr().lock();
     for warning in warnings {
-        let _ = writeln!(stderr, "runleash: warning: {warning}");
+        let safe = escape_terminal_control(warning);
+        let _ = writeln!(stderr, "runleash: warning: {safe}");
     }
 }
 

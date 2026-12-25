@@ -211,6 +211,7 @@ fn check_process_in_dead_run(
             .find(|p| p.id.pid == leader.pid)
             .is_some_and(|p| match (leader.start, p.id.start) {
                 (Some(expected), Some(actual)) => expected != actual,
+                (Some(_), None) => p.sid != 0 && p.sid != leader.pid,
                 _ => false,
             }),
         (Some(leader), None) if leader.pid > 1 => {
@@ -219,6 +220,7 @@ fn check_process_in_dead_run(
                 .ok()
                 .is_some_and(|p| match (leader.start, p.id.start) {
                     (Some(expected), Some(actual)) => expected != actual,
+                    (Some(_), None) => p.sid != 0 && p.sid != leader.pid,
                     _ => false,
                 })
         }

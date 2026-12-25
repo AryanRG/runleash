@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,9 @@ use runleash_core::schema::RUN_SCHEMA_V1;
 use runleash_core::schema::run::{
     DiskReceipt, LogReceipt, ReapProcessEntry, ReapReceipt, RunLimitsDoc, RunReceipt,
 };
-use runleash_core::traits::{FileKind, ProcId, ProcessControl, ProcessTable, SafeFs, Signal};
+use runleash_core::traits::{
+    FileId, FileKind, ProcId, ProcessControl, ProcessTable, SafeFs, Signal,
+};
 use runleash_core::tree::boot_id_matches;
 use runleash_sys::unix::flock::{
     FileLock, current_euid, ensure_private_file, is_locked_by_other, open_regular_readonly,
@@ -886,6 +888,9 @@ pub fn cleanup_claimed_stale_run<F: SafeFs>(
                 (false, None, None)
             }
         }
+    } else if tmp_path_opt.is_some() {
+        push_warning_unique(&mut receipt_warnings, RunWarning::CleanupFailed);
+        (false, None, None)
     } else {
         (true, None, None)
     };
@@ -1107,6 +1112,136 @@ pub fn run_retention_if_due<F: SafeFs>(
     Ok(summary)
 }
 
+/// Opens `<state>/runs` via `SafeFs` after verifying that `<state>` and `<state>/runs`
+/// are real directories (never symlinks) owned by the current effective UID, with stable
+/// `FileId` checks across open.
+pub(crate) fn open_verified_runs_dir<F: SafeFs>(
+    layout: &StateLayout,
+    safe_fs: &F,
+) -> io::Result<Option<F::Dir>> {
+    let root_meta = match fs::symlink_metadata(&layout.root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !root_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "state directory `{}` is not a real directory",
+                layout.root.display()
+            ),
+        ));
+    }
+    let euid = current_euid();
+    if root_meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "state directory `{}` is owned by uid {}, expected {euid}",
+                layout.root.display(),
+                root_meta.uid()
+            ),
+        ));
+    }
+    let expected_root_id = FileId {
+        device: root_meta.dev(),
+        inode: root_meta.ino(),
+    };
+
+    let root_fd = match safe_fs.open_root(&layout.root) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if safe_fs.identity(&root_fd)? != expected_root_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "state directory `{}` changed during open",
+                layout.root.display()
+            ),
+        ));
+    }
+
+    let runs_stat = match safe_fs.lstat_at(&root_fd, OsStr::new("runs")) {
+        Ok(st) => st,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if runs_stat.kind != FileKind::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "runs directory `{}` is not a real directory",
+                layout.runs_dir().display()
+            ),
+        ));
+    }
+    if runs_stat.uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "runs directory `{}` is owned by uid {}, expected {euid}",
+                layout.runs_dir().display(),
+                runs_stat.uid
+            ),
+        ));
+    }
+
+    let runs_fd = match safe_fs.open_dir_beneath(&root_fd, Path::new("runs")) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if safe_fs.identity(&runs_fd)? != runs_stat.id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "runs directory `{}` changed during open",
+                layout.runs_dir().display()
+            ),
+        ));
+    }
+
+    Ok(Some(runs_fd))
+}
+
+/// Removes `runs/<run_id>` via descriptor-based [`SafeFs::remove_tree`], never following
+/// symlinks and never deleting by path string.
+pub(crate) fn remove_run_dir_safe<F: SafeFs>(
+    layout: &StateLayout,
+    safe_fs: &F,
+    run_id: &str,
+) -> io::Result<()> {
+    if !is_valid_run_id(run_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid run_id `{run_id}`"),
+        ));
+    }
+    let Some(runs_fd) = open_verified_runs_dir(layout, safe_fs)? else {
+        return Ok(());
+    };
+    let name = OsStr::new(run_id);
+    let st = match safe_fs.lstat_at(&runs_fd, name) {
+        Ok(st) => st,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if st.kind != FileKind::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("run entry `{run_id}` is not a directory"),
+        ));
+    }
+    match safe_fs.remove_tree(&runs_fd, name, st.id) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Immediately enforces `[receipts]` retention (`keep_days`, `keep_runs`, `max_total_logs`)
 /// oldest-first on finished, unlocked runs (section 5.3).
 pub fn run_retention_now<F: SafeFs>(
@@ -1116,12 +1251,8 @@ pub fn run_retention_now<F: SafeFs>(
     now: SystemTime,
 ) -> io::Result<RetentionSummary> {
     let runs_dir = layout.runs_dir();
-    let runs_fd = match safe_fs.open_root(&runs_dir) {
-        Ok(fd) => fd,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(RetentionSummary::default());
-        }
-        Err(err) => return Err(err),
+    let Some(runs_fd) = open_verified_runs_dir(layout, safe_fs)? else {
+        return Ok(RetentionSummary::default());
     };
 
     let mut entry_names: Vec<OsString> = Vec::new();
@@ -1138,7 +1269,7 @@ pub fn run_retention_now<F: SafeFs>(
     struct RetentionCandidate {
         run_id: String,
         name: OsString,
-        file_id: runleash_core::traits::FileId,
+        file_id: FileId,
         finished_secs: u64,
         log_bytes: u64,
     }
@@ -1226,8 +1357,8 @@ pub fn run_retention_now<F: SafeFs>(
         remaining.push(cand);
     }
 
-    // Pass 3: Enforce `max_total_logs_bytes` by removing oldest finished `output.log` files
-    // (preserving their small `receipt.json` files for `status --recent`).
+    // Pass 3: Enforce `max_total_logs_bytes` by removing oldest finished run directories
+    // holding logs via descriptor-based `SafeFs::remove_tree` (never deleting by path string).
     let mut total_log_bytes: u64 = active_log_bytes;
     for cand in &remaining {
         total_log_bytes = total_log_bytes.saturating_add(cand.log_bytes);
@@ -1240,26 +1371,14 @@ pub fn run_retention_now<F: SafeFs>(
         if cand.log_bytes == 0 {
             continue;
         }
-        // Verify via SafeFs that the run directory and `output.log` are real regular objects
-        // (never following symlinks) before removing `output.log`.
-        let verified_regular = safe_fs
-            .open_dir_beneath(&runs_fd, Path::new(&cand.name))
-            .ok()
-            .and_then(|dir_fd| {
-                let dir_id = safe_fs.identity(&dir_fd).ok()?;
-                if dir_id != cand.file_id {
-                    return None;
-                }
-                safe_fs.lstat_at(&dir_fd, OsStr::new("output.log")).ok()
-            })
-            .is_some_and(|st| st.kind == FileKind::Regular);
-        if verified_regular {
-            let log_path = runs_dir.join(&cand.name).join("output.log");
-            if fs::remove_file(&log_path).is_ok() {
-                total_log_bytes = total_log_bytes.saturating_sub(cand.log_bytes);
-                cand.log_bytes = 0;
-                summary.logs_removed += 1;
-            }
+        if safe_fs
+            .remove_tree(&runs_fd, &cand.name, cand.file_id)
+            .is_ok()
+        {
+            total_log_bytes = total_log_bytes.saturating_sub(cand.log_bytes);
+            cand.log_bytes = 0;
+            summary.runs_removed += 1;
+            summary.logs_removed += 1;
         }
     }
 
@@ -2091,28 +2210,15 @@ mod tests {
         let safe_fs = runleash_sys::unix::safe_fs::UnixSafeFs;
         let summary = run_retention_if_due(&layout, &policy, &safe_fs, now).unwrap();
         assert!(!summary.skipped_throttled);
-        // 01OLD20D removed by keep_days, 02REC01 removed by keep_runs=2 -> 2 runs removed.
-        assert_eq!(summary.runs_removed, 2);
-        // Remaining finished runs: 03REC02 (500B) and 04REC03 (500B). Total logs with active = 3000B > 2600B.
-        // Oldest remaining finished log (03REC02/output.log) deleted -> total 2500B <= 2600B!
+        // 01OLD20D removed by keep_days, 02REC01 removed by keep_runs=2, and 03REC02 removed by
+        // max_total_logs_bytes (active 2000B + 03REC02 500B + 04REC03 500B = 3000B > 2600B) via
+        // descriptor-based SafeFs::remove_tree -> 3 runs removed, 1 log-budget removal.
+        assert_eq!(summary.runs_removed, 3);
         assert_eq!(summary.logs_removed, 1);
 
         assert!(!layout.try_run_dir("01OLD20D").unwrap().exists());
         assert!(!layout.try_run_dir("02REC01").unwrap().exists());
-        assert!(
-            layout
-                .try_run_dir("03REC02")
-                .unwrap()
-                .join("receipt.json")
-                .exists()
-        );
-        assert!(
-            !layout
-                .try_run_dir("03REC02")
-                .unwrap()
-                .join("output.log")
-                .exists()
-        );
+        assert!(!layout.try_run_dir("03REC02").unwrap().exists());
         assert!(
             layout
                 .try_run_dir("04REC03")
@@ -2144,5 +2250,92 @@ mod tests {
                 .unwrap();
         assert!(!after_corrupt.skipped_throttled);
         assert!(layout.root.join("retention.last.corrupt").exists());
+    }
+
+    #[test]
+    fn retention_refuses_symlinked_runs_dir_and_symlinked_state_root() {
+        let tmp = TempDir::new().unwrap();
+        let real_target = tmp.path().join("victim-runs");
+        fs::create_dir(&real_target).unwrap();
+        let victim_run = real_target.join("01VICTIM");
+        fs::create_dir(&victim_run).unwrap();
+        fs::write(victim_run.join(RunPhase::Finished.file_name()), b"").unwrap();
+        fs::write(victim_run.join("run.lock"), b"").unwrap();
+        fs::write(victim_run.join("output.log"), vec![b'z'; 512]).unwrap();
+
+        let state_root = tmp.path().join("state");
+        fs::create_dir(&state_root).unwrap();
+        std::os::unix::fs::symlink(&real_target, state_root.join("runs")).unwrap();
+
+        let layout = StateLayout::new(state_root.clone());
+        let policy = ReceiptsConfig {
+            keep_runs: 0,
+            keep_days: 0,
+            max_total_logs_bytes: 0,
+            record_args: true,
+        };
+        let safe_fs = runleash_sys::unix::safe_fs::UnixSafeFs;
+        let now = UNIX_EPOCH + Duration::from_secs(1_768_471_200);
+
+        let err = run_retention_now(&layout, &policy, &safe_fs, now).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            victim_run.join("output.log").exists(),
+            "retention must never traverse symlinked runs directory"
+        );
+
+        // Also verify symlinked state root is refused.
+        let link_root = tmp.path().join("state-link");
+        std::os::unix::fs::symlink(&state_root, &link_root).unwrap();
+        let link_layout = StateLayout::new(link_root);
+        let root_err = run_retention_now(&link_layout, &policy, &safe_fs, now).unwrap_err();
+        assert_eq!(root_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(victim_run.join("output.log").exists());
+    }
+
+    #[test]
+    fn stale_cleanup_reports_cleanup_failed_when_tmp_dir_lacks_file_id() {
+        let tmp = TempDir::new().unwrap();
+        let layout = StateLayout::new(tmp.path().join("state"));
+        layout.ensure_private_dirs().unwrap();
+
+        let run_tmp = tmp.path().join("rl-missing-id");
+        fs::create_dir(&run_tmp).unwrap();
+
+        let run_dir = layout.try_run_dir("01NOTMPID").unwrap();
+        fs::create_dir(&run_dir).unwrap();
+        fs::write(run_dir.join(RunPhase::Reaping.file_name()), b"").unwrap();
+        let mut persisted = make_test_persisted("01NOTMPID", Some("boot-1"), None, None, false);
+        let (lossy, raw) = encode_path(&run_tmp);
+        persisted.base.tmp_dir = Some(lossy);
+        persisted.base.tmp_dir_bytes = raw;
+        persisted.tmp_file_id = None;
+        persisted.write_to_dir(&run_dir).unwrap();
+
+        let run_lock = FileLock::try_lock_exclusive(&run_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+        let fake_os = FakeCleanupOs::default();
+        let report = cleanup_claimed_stale_run(
+            ClaimedStaleRun {
+                run_id: "01NOTMPID".to_owned(),
+                run_dir: run_dir.clone(),
+                run_lock,
+            },
+            &fake_os,
+            &fake_os,
+            &runleash_sys::unix::safe_fs::UnixSafeFs,
+            Some("boot-1"),
+        );
+
+        assert!(!report.tmp_removed);
+        assert!(
+            run_tmp.exists(),
+            "tmp dir without stored FileId must not be deleted"
+        );
+        let receipt: RunReceipt =
+            serde_json::from_slice(&fs::read(run_dir.join("receipt.json")).unwrap()).unwrap();
+        assert!(receipt.warnings.contains(&RunWarning::CleanupFailed));
+        assert_eq!(receipt.reap.as_ref().map(|r| r.tmp_removed), Some(false));
     }
 }

@@ -21,7 +21,7 @@ use runleash_core::schema::status::{
 };
 use runleash_core::traits::{ProcId, ProcInfo, ProcessTable, SlotCounts, SystemProbe};
 use runleash_core::tree::{SessionCheckContext, TrackedTree, boot_id_matches};
-use runleash_sys::unix::flock::is_locked_by_other;
+use runleash_sys::unix::flock::{is_flock_unsupported, is_locked_by_other};
 use runleash_sys::unix::spawn::boot_id;
 
 use crate::guardian::PersistedRunRecord;
@@ -296,37 +296,14 @@ fn scan_runs_for_status(
         }
 
         let run_id = lossy.into_owned();
-        let run_lock_path = run_dir.join("run.lock");
-        let run_lock_held = is_locked_by_other(&run_lock_path)?;
-        let phase = match read_phase_in_dir(&run_dir) {
-            Ok(p) => p,
-            Err(err) => {
-                warnings.push(format!(
-                    "failed to read phase for `{}`: {err}",
-                    run_dir.display()
-                ));
-                None
-            }
-        };
-
-        match phase {
-            Some(RunPhase::Finished) => {
-                let (sort_ts, doc) = build_recent_run_doc(&run_id, &run_dir);
+        match classify_run_dir(run_id, run_dir, now, warnings)? {
+            RunDirClassification::Skip => {}
+            RunDirClassification::Active(doc) => active.push(doc),
+            RunDirClassification::Recent(sort_ts, run_id, doc) => {
                 recent_with_sort.push((sort_ts, run_id, doc));
             }
-            Some(RunPhase::Running) if run_lock_held => {
-                if let Some(doc) = build_active_run_doc(&run_id, &run_dir, now, warnings) {
-                    active.push(doc);
-                }
-            }
-            Some(RunPhase::Reaping) if run_lock_held => {
-                // Currently being cleaned by guardian or head waiter; neither active nor orphaned.
-            }
-            other_phase => {
-                // Section 5.3: Non-finished run with free `run.lock` is stale/orphaned.
-                if !run_lock_held {
-                    orphaned_raw.push((run_id, run_dir, other_phase));
-                }
+            RunDirClassification::Orphaned(run_id, run_dir, phase) => {
+                orphaned_raw.push((run_id, run_dir, phase));
             }
         }
     }
@@ -336,6 +313,10 @@ fn scan_runs_for_status(
     if !orphaned_raw.is_empty() {
         let snapshot: Option<Vec<ProcInfo>> = table.snapshot().ok();
         for (run_id, run_dir, phase) in orphaned_raw {
+            if matches!(fs::symlink_metadata(&run_dir), Err(err) if err.kind() == io::ErrorKind::NotFound)
+            {
+                continue;
+            }
             orphaned.push(build_orphaned_run_doc(
                 run_id,
                 &run_dir,
@@ -359,6 +340,83 @@ fn scan_runs_for_status(
         .collect();
 
     Ok((active, recent, orphaned))
+}
+
+#[derive(Debug)]
+enum RunDirClassification {
+    Skip,
+    Active(ActiveRunDoc),
+    Recent(u64, String, RecentRunDoc),
+    Orphaned(String, PathBuf, Option<RunPhase>),
+}
+
+fn classify_run_dir(
+    run_id: String,
+    run_dir: PathBuf,
+    now: SystemTime,
+    warnings: &mut Vec<String>,
+) -> io::Result<RunDirClassification> {
+    let run_lock_path = run_dir.join("run.lock");
+    let run_lock_held = match is_locked_by_other(&run_lock_path) {
+        Ok(held) => held,
+        Err(err) if is_flock_unsupported(&err) => return Err(err),
+        Err(err) => {
+            warnings.push(format!(
+                "failed to probe lock for `{}`: {err}",
+                run_lock_path.display()
+            ));
+            return Ok(RunDirClassification::Skip);
+        }
+    };
+    let phase = match read_phase_in_dir(&run_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            warnings.push(format!(
+                "failed to read phase for `{}`: {err}",
+                run_dir.display()
+            ));
+            None
+        }
+    };
+
+    match phase {
+        Some(RunPhase::Finished) => {
+            let (sort_ts, doc) = build_recent_run_doc(&run_id, &run_dir);
+            Ok(RunDirClassification::Recent(sort_ts, run_id, doc))
+        }
+        Some(RunPhase::Running) if run_lock_held => {
+            Ok(build_active_run_doc(&run_id, &run_dir, now, warnings)
+                .map_or(RunDirClassification::Skip, RunDirClassification::Active))
+        }
+        Some(RunPhase::Reaping) if run_lock_held => {
+            // Currently being cleaned by guardian or head waiter; neither active nor orphaned.
+            Ok(RunDirClassification::Skip)
+        }
+        other_phase => {
+            // Section 5.3: Non-finished run with free `run.lock` is stale/orphaned.
+            // Section 3.3.3: A record that has disappeared entirely is skipped.
+            if !run_lock_held {
+                if other_phase.is_none() {
+                    match fs::symlink_metadata(&run_dir) {
+                        Ok(m) if m.file_type().is_dir() => {}
+                        Ok(_) => return Ok(RunDirClassification::Skip),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            return Ok(RunDirClassification::Skip);
+                        }
+                        Err(err) => {
+                            warnings.push(format!(
+                                "failed to inspect run directory `{}`: {err}",
+                                run_dir.display()
+                            ));
+                            return Ok(RunDirClassification::Skip);
+                        }
+                    }
+                }
+                return Ok(RunDirClassification::Orphaned(run_id, run_dir, other_phase));
+            }
+            Ok(RunDirClassification::Skip)
+        }
+    }
 }
 
 fn build_active_run_doc(
@@ -890,5 +948,66 @@ mod tests {
         assert_eq!(snap.orphaned[0].survivors.len(), 1);
         assert_eq!(snap.orphaned[0].survivors[0].pid, 4242);
         assert_eq!(snap.orphaned[0].survivors[0].name, "sleep");
+    }
+
+    #[test]
+    fn disappeared_run_dir_mid_scan_is_skipped_not_reported_as_orphaned() {
+        let tmp = TempDir::new().unwrap();
+        let vanished_run_dir = tmp.path().join("runs").join("01VANISHED");
+        let mut warnings = Vec::new();
+        let res = classify_run_dir(
+            "01VANISHED".to_owned(),
+            vanished_run_dir,
+            SystemTime::now(),
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(
+            matches!(res, RunDirClassification::Skip),
+            "disappeared run directory must be skipped, got {res:?}"
+        );
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    }
+
+    #[test]
+    fn corrupt_run_lock_emits_warning_without_aborting_status_scan() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        // Valid finished run alongside a run whose `run.lock` is a symlink (corrupt).
+        let ok_dir = layout.try_run_dir("01VALID").unwrap();
+        fs::create_dir(&ok_dir).unwrap();
+        fs::write(ok_dir.join(RunPhase::Finished.file_name()), b"").unwrap();
+        fs::write(ok_dir.join("run.lock"), b"").unwrap();
+
+        let bad_dir = layout.try_run_dir("02BADLOCK").unwrap();
+        fs::create_dir(&bad_dir).unwrap();
+        fs::write(bad_dir.join(RunPhase::Running.file_name()), b"").unwrap();
+        let target = tmp.path().join("other.lock");
+        fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, bad_dir.join("run.lock")).unwrap();
+
+        let snap = collect_state_status(
+            &StatusOptions {
+                state_dir: &state_dir,
+                configured_slots: 2,
+                recent_limit: 10,
+                now: SystemTime::now(),
+                current_boot: Some("boot-1"),
+            },
+            &FakeTable::default(),
+        )
+        .expect("corrupt run.lock on one entry must not abort status");
+
+        assert_eq!(snap.recent.len(), 1);
+        assert_eq!(snap.recent[0].run_id, "01VALID");
+        assert!(snap.orphaned.is_empty());
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("02BADLOCK")),
+            "expected warning for corrupt run.lock, got {:?}",
+            snap.warnings
+        );
     }
 }

@@ -3283,13 +3283,16 @@ fn m8_both_killed_shell_starts_sleep_and_exits_cleaner_confirms_session_via_pipe
     let workdir = TempDir::new().expect("workdir");
     let ready_file = workdir.path().join("ready");
     let guard_pid_file = workdir.path().join("guard.pid");
+    let spawn_trigger = workdir.path().join("spawn.trigger");
     let sleep_pid_file = workdir.path().join("sleep.pid");
 
-    // `/bin/sh` starts `/bin/sleep 60` in the background (inheriting stdout/stderr output pipes!),
-    // writes sleep's PID, then waits until killed (after which the supervisor & guardian are killed
-    // and only `/bin/sleep` remains in session P holding the run's output pipes).
+    // Gate `/bin/sleep 60 &` behind `spawn_trigger`, which is touched only AFTER guardian and
+    // supervisor are both dead. That guarantees `/bin/sleep` was never recorded in `run.json`'s
+    // `tracked` list and that `/bin/sh` exits on its own, leaving ONLY `/bin/sleep` in session P
+    // holding the run's output pipes so Rule 4 output-pipe confirmation is exercised!
     let script = format!(
-        "/bin/sleep 60 & sp=$!; echo $sp > '{}'; /bin/sleep 60",
+        "while [ ! -f '{}' ]; do /bin/sleep 0.05; done; /bin/sleep 60 & sp=$!; echo $sp > '{}'; exit 0",
+        spawn_trigger.display(),
         sleep_pid_file.display()
     );
     let mut c1 = Command::new(runleash_bin());
@@ -3302,27 +3305,47 @@ fn m8_both_killed_shell_starts_sleep_and_exits_cleaner_confirms_session_via_pipe
         .spawn()
         .expect("spawn shell+sleep run");
 
-    let (sup_pid, leader_pid, _run_id, _tmp_dir) =
+    let (sup_pid, leader_pid, run_id, _tmp_dir) =
         wait_for_ready_file(&ready_file, Duration::from_secs(5));
     let guard_pid = wait_for_pid_file(&guard_pid_file, Duration::from_secs(5));
-    let sleep_pid = wait_for_pid_file(&sleep_pid_file, Duration::from_secs(5));
 
-    // Kill guardian, then supervisor, then the `/bin/sh` leader itself so ONLY the background
-    // `/bin/sleep` (whose environment is unreadable on macOS!) remains in session `leader_pid`,
-    // holding the output pipe!
+    // Kill guardian and supervisor while `/bin/sh` is still waiting on `spawn_trigger`.
     send_signal_to_pid("KILL", guard_pid);
     assert!(wait_until(Duration::from_secs(5), || {
         !pid_is_live_non_zombie(guard_pid)
     }));
     send_signal_to_pid("KILL", sup_pid);
     let _ = child1.wait();
-    send_signal_to_pid("KILL", leader_pid);
-    assert!(wait_until(Duration::from_secs(5), || {
-        !pid_is_live_non_zombie(leader_pid)
-    }));
+
+    // Now release `/bin/sh`: it starts `/bin/sleep 60 &` (inheriting the run's output pipes),
+    // writes sleep's PID, and exits so ONLY `/bin/sleep` remains in session `leader_pid`.
+    fs::write(&spawn_trigger, b"go\n").expect("write spawn trigger");
+    let sleep_pid = wait_for_pid_file(&sleep_pid_file, Duration::from_secs(5));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            !pid_is_live_non_zombie(leader_pid)
+        }),
+        "/bin/sh leader ({leader_pid}) should exit after spawning /bin/sleep"
+    );
     assert!(
         pid_is_live_non_zombie(sleep_pid),
         "background /bin/sleep should still be alive before cleaner runs"
+    );
+
+    // Confirm `sleep_pid` is NOT in `run.json`'s `tracked` list so Rule 4 pipe confirmation
+    // (not Rule 3 stored identities) is what confirms the session.
+    let run_json: Value = serde_json::from_slice(
+        &fs::read(env.state_dir().join("runs").join(&run_id).join("run.json"))
+            .expect("read run.json"),
+    )
+    .expect("parse run.json");
+    let tracked_has_sleep = run_json["tracked"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|entry| entry["pid"].as_i64() == Some(i64::from(sleep_pid)))
+    });
+    assert!(
+        !tracked_has_sleep,
+        "sleep_pid ({sleep_pid}) must not be in stored tracked list: {run_json}"
     );
 
     // Head waiter confirms session via output pipe and reaps `/bin/sleep` on both Linux & macOS!
@@ -3475,7 +3498,11 @@ fn m8_nested_mode_live_json_exit_2_leftover_exit_125_and_copied_marker_reexec() 
     // Trigger the surviving leftover process to invoke `runleash run`!
     fs::write(&trigger_file, b"go\n").expect("write trigger");
     assert!(
-        wait_until(Duration::from_secs(5), || rc_file.exists()),
+        wait_until(Duration::from_secs(5), || {
+            fs::read_to_string(&rc_file)
+                .ok()
+                .is_some_and(|s| s.contains('\n'))
+        }),
         "leftover process did not write inner exit code"
     );
     let leftover_rc = fs::read_to_string(&rc_file)
@@ -3667,7 +3694,13 @@ fn m8_status_read_only_missing_dir_live_active_waiting_recent_receipt_missing_an
     assert!(
         wait_until(Duration::from_secs(5), || {
             fs::read_dir(&queue_dir)
-                .map(|it| it.count() > 0)
+                .map(|it| {
+                    it.flatten().any(|entry| {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        !s.starts_with(".tmp.") && s.ends_with(".json")
+                    })
+                })
                 .unwrap_or(false)
         }),
         "waiter ticket did not appear in queue/"

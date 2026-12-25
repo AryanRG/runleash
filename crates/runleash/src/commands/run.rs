@@ -70,10 +70,6 @@ struct LoadedRunContext {
 
 /// Runs `runleash run` and returns the section 3.2 exit code.
 pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
-    if current_euid() == 0 && !cli.quiet && !args.json {
-        let _ = writeln!(io::stderr(), "runleash: warning: running as root");
-    }
-
     #[cfg(target_os = "linux")]
     let system = runleash_sys::linux::system::LinuxSystemProbe;
     #[cfg(target_os = "macos")]
@@ -82,38 +78,35 @@ pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
     let loaded = match load_run_context(cli, args, &system) {
         Ok(loaded) => loaded,
         Err(failure) => {
-            if !cli.quiet && !args.json {
-                for w in &failure.warnings {
-                    let _ = writeln!(io::stderr(), "runleash: warning: {w}");
-                }
-            }
+            emit_startup_warnings(cli, args, &failure.warnings);
             let _ = writeln!(io::stderr(), "runleash: {}", failure.err.message());
             return failure.err.exit_code();
         }
     };
 
-    if !cli.quiet && !args.json {
-        for w in &loaded.warnings {
-            let _ = writeln!(io::stderr(), "runleash: warning: {w}");
-        }
-    }
-
     // Resolve command vs `--shell[=PATH]` (section 3.3.1).
     let (program, cmd_args, display_command, default_label) = match resolve_command(args) {
         Ok(parts) => parts,
         Err(msg) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
             let _ = writeln!(io::stderr(), "runleash: {msg}");
             return exit_code::USAGE;
         }
     };
 
     // Section 3.3.2 step 2 & section 5.6: Check `RUNLEASH_RUN_ID` before queueing.
+    // Defer emitting startup/root warnings until after `StaleCopiedMarker` so re-exec
+    // does not print duplicate warnings.
     match detect_nested_mode(&loaded.state_dir) {
-        Ok(NestedMode::TopLevel) => {}
+        Ok(NestedMode::TopLevel) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
+        }
         Ok(NestedMode::NestedLive { run_id }) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
             return exec_nested_live(cli, args, &run_id, &loaded.cwd, &program, &cmd_args);
         }
         Ok(NestedMode::StaleLeftover { run_id, reason }) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
             let _ = writeln!(
                 io::stderr(),
                 "runleash: refusing to start inside dead run `{run_id}` ({reason})"
@@ -121,6 +114,7 @@ pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
             return exit_code::INTERNAL;
         }
         Ok(NestedMode::ReexecLoop { run_id }) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
             let _ = writeln!(
                 io::stderr(),
                 "runleash: refusing to re-exec: {RUN_ID_ENV_VAR} (`{run_id}`) is still set while {REEXEC_ENV_VAR} is active"
@@ -131,6 +125,7 @@ pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
             return reexec_without_stale_marker();
         }
         Err(err) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
             let _ = writeln!(
                 io::stderr(),
                 "runleash: failed to inspect nested run state: {err}"
@@ -187,6 +182,18 @@ pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
             let _ = writeln!(io::stderr(), "runleash: {msg}");
             exit_code::INTERNAL
         }
+    }
+}
+
+fn emit_startup_warnings(cli: &Cli, args: &RunArgs, warnings: &[String]) {
+    if cli.quiet || args.json {
+        return;
+    }
+    if current_euid() == 0 {
+        let _ = writeln!(io::stderr(), "runleash: warning: running as root");
+    }
+    for w in warnings {
+        let _ = writeln!(io::stderr(), "runleash: warning: {w}");
     }
 }
 

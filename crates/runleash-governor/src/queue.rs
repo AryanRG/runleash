@@ -3,8 +3,9 @@
 use core::fmt;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,10 +15,13 @@ use runleash_sys::unix::flock::{
     FileLock, detect_network_fs, format_flock_unsupported, is_flock_unsupported,
     is_locked_by_other, network_fs_warning,
 };
+use runleash_sys::unix::safe_fs::UnixSafeFs;
 
+use crate::guardian::PersistedRunRecord;
 use crate::state::{
-    ClaimedStaleRun, RunPhase, StateLayout, TicketRecord, compute_next_ticket, parse_slot_filename,
-    quarantine_corrupt, read_phase_in_dir, sort_ticket_entries, transition_phase,
+    ClaimedStaleRun, RunPhase, RunRecord, StateLayout, TicketRecord, compute_next_ticket,
+    parse_slot_filename, quarantine_corrupt, read_phase_in_dir, remove_run_dir_safe,
+    sort_ticket_entries, transition_phase, write_initial_phase,
 };
 
 /// Default interval between queue polls (section 3.3.3: 250 ms).
@@ -84,6 +88,9 @@ pub struct QueueRequest {
     pub poll_interval: Duration,
     pub poll_jitter_max: Duration,
     pub admission_poll_interval: Duration,
+    /// Optional initial `run.json` metadata written inside the `admission.lock`
+    /// critical section when a slot is acquired (section 3.3.3 step 3).
+    pub initial_run_record: Option<PersistedRunRecord>,
 }
 
 impl QueueRequest {
@@ -107,20 +114,26 @@ impl QueueRequest {
             poll_interval: DEFAULT_QUEUE_POLL_INTERVAL,
             poll_jitter_max: DEFAULT_QUEUE_POLL_JITTER_MAX,
             admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
+            initial_run_record: None,
         }
     }
 }
 
 /// Acquired slot lease held for the duration of a run.
 ///
-/// Dropping `SlotLease` closes its `O_CLOEXEC` lock descriptor, releasing the slot
-/// (unless a duplicated descriptor is still held by a guardian process).
+/// Created inside the `admission.lock` critical section together with `runs/<run_id>/`,
+/// its locked `run.lock`, initial `run.json`, and `phase.running` (section 3.3.3 step 3).
+/// Dropping `SlotLease` closes `run.lock` first, then the `O_CLOEXEC` slot lock descriptor
+/// (unless duplicated descriptors are still held by a guardian process).
 #[derive(Debug)]
 pub struct SlotLease {
     pub slot_index: usize,
     pub ticket: u64,
     pub waited: Duration,
     pub warnings: Vec<String>,
+    pub run_dir: PathBuf,
+    // Declared before `lock` so `run.lock` drops before the slot lock is released.
+    run_lock: FileLock,
     lock: FileLock,
 }
 
@@ -131,7 +144,19 @@ impl SlotLease {
         &self.lock
     }
 
-    /// Consumes the lease and returns the underlying [`FileLock`] without releasing it.
+    /// Borrows the underlying `O_CLOEXEC` per-run `run.lock` file lock.
+    #[must_use]
+    pub fn run_lock(&self) -> &FileLock {
+        &self.run_lock
+    }
+
+    /// Borrows the initialized `runs/<run_id>` directory path.
+    #[must_use]
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    /// Consumes the lease and returns the underlying slot [`FileLock`] without releasing it.
     #[must_use]
     pub fn into_lock(self) -> FileLock {
         self.lock
@@ -453,15 +478,32 @@ where
                 slot_index,
                 slot_lock,
             }) => {
-                ticket_guard.remove_now();
-                drop(admission);
-                return Ok(SlotLease {
-                    slot_index,
-                    ticket: ticket_guard.ticket,
-                    waited: start.elapsed(),
-                    warnings,
-                    lock: slot_lock,
-                });
+                let waited = start.elapsed();
+                // Section 3.3.3 step 3: Create `runs/<run_id>/`, lock `run.lock`, write
+                // initial `run.json` and `phase.running`, and remove our ticket ALL INSIDE
+                // the `admission.lock` critical section so no concurrent waiter or `status`
+                // reader can observe an unlocked or phase-less run directory.
+                match initialize_run_under_admission_lock(&layout, request, slot_index, waited) {
+                    Ok((run_dir, run_lock)) => {
+                        ticket_guard.remove_now();
+                        drop(admission);
+                        return Ok(SlotLease {
+                            slot_index,
+                            ticket: ticket_guard.ticket,
+                            waited,
+                            warnings,
+                            run_dir,
+                            run_lock,
+                            lock: slot_lock,
+                        });
+                    }
+                    Err(err) => {
+                        drop(slot_lock);
+                        ticket_guard.remove_now();
+                        drop(admission);
+                        return Err(err);
+                    }
+                }
             }
             Ok(PromoteOutcome::DiskFloor(message)) => {
                 ticket_guard.remove_now();
@@ -500,6 +542,83 @@ where
             }
         }
     }
+}
+
+/// Creates `runs/<run_id>/` (mode `0700`), acquires exclusive `run.lock`, writes initial
+/// `run.json`, and creates `phase.running` while `admission.lock` is held (section 3.3.3 step 3).
+///
+/// On any failure, removes `runs/<run_id>/` via descriptor-based [`SafeFs::remove_tree`]
+/// BEFORE releasing `run.lock` (and still under `admission.lock`) so no unlocked or phase-less
+/// run directory is ever exposed to concurrent waiters or `status` readers.
+fn initialize_run_under_admission_lock(
+    layout: &StateLayout,
+    request: &QueueRequest,
+    slot_index: usize,
+    waited: Duration,
+) -> Result<(PathBuf, FileLock), QueueError> {
+    let run_dir = layout
+        .try_run_dir(&request.run_id)
+        .ok_or_else(|| QueueError::Io {
+            context: format!("invalid run ID `{}`", request.run_id),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "invalid run ID"),
+        })?;
+
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&run_dir)
+        .map_err(|source| QueueError::Io {
+            context: format!("failed to create run directory `{}`", run_dir.display()),
+            source,
+        })?;
+
+    let run_lock_path = run_dir.join("run.lock");
+    let run_lock = match FileLock::try_lock_exclusive_create_new(&run_lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let _ = remove_run_dir_safe(layout, &UnixSafeFs, &request.run_id);
+            if is_flock_unsupported(&err) {
+                return Err(map_flock_unsupported(&layout.root, err));
+            }
+            return Err(QueueError::Io {
+                context: format!("failed to lock `{}`", run_lock_path.display()),
+                source: err,
+            });
+        }
+    };
+
+    let write_res = match &request.initial_run_record {
+        Some(template) => {
+            let mut persisted = template.clone();
+            persisted.base.slot = Some(slot_index);
+            persisted.queue_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            persisted
+                .write_to_dir(&run_dir)
+                .and_then(|()| write_initial_phase(&run_dir))
+        }
+        None => {
+            let record = RunRecord::new(
+                request.run_id.clone(),
+                request.label.clone(),
+                &request.cwd,
+                Some(slot_index),
+            );
+            layout
+                .write_run_record(&run_dir, &record)
+                .and_then(|()| write_initial_phase(&run_dir))
+        }
+    };
+
+    if let Err(source) = write_res {
+        // Remove `run_dir` BEFORE dropping `run_lock` while `admission.lock` is still held.
+        let _ = remove_run_dir_safe(layout, &UnixSafeFs, &request.run_id);
+        drop(run_lock);
+        return Err(QueueError::Io {
+            context: format!("failed to initialize run directory `{}`", run_dir.display()),
+            source,
+        });
+    }
+
+    Ok((run_dir, run_lock))
 }
 
 struct WaitStatus {
@@ -874,7 +993,7 @@ fn claim_next_stale_run(
             Ok(Some(RunPhase::Finished)) => {
                 known_finished.insert(run_id);
             }
-            Ok(Some(phase @ (RunPhase::Running | RunPhase::Reaping))) => {
+            Ok(Some(RunPhase::Running | RunPhase::Reaping)) => {
                 let claimed_lock = match FileLock::try_lock_exclusive_existing(&run_lock_path) {
                     Ok(Some(lock)) => Some(lock),
                     Ok(None) => None, // Active supervisor, guardian, or another cleaner holds it.
@@ -941,10 +1060,11 @@ fn claim_next_stale_run(
                     }
                     Ok(Some(RunPhase::Reaping)) => {}
                     Ok(None) => {
-                        if phase == RunPhase::Running {
-                            drop(run_lock);
-                            continue;
-                        }
+                        // Phase disappeared after locking `run.lock` (e.g. directory removed or
+                        // external corruption). Drop `run_lock` without returning a phase-less
+                        // `ClaimedStaleRun` so the on-disk `phase.reaping` invariant always holds.
+                        drop(run_lock);
+                        continue;
                     }
                     Err(err) => {
                         warnings.push(format!(
@@ -1187,6 +1307,7 @@ mod tests {
             poll_interval: Duration::from_millis(15),
             poll_jitter_max: Duration::from_millis(5),
             admission_poll_interval: Duration::from_millis(2),
+            initial_run_record: None,
         }
     }
 
@@ -1864,5 +1985,96 @@ mod tests {
             "expected quarantine warnings, got {:?}",
             lease.warnings
         );
+    }
+
+    #[test]
+    fn slot_lease_initializes_locked_run_dir_under_admission_lock() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        let mut req1 = fast_request(state_dir.clone(), 2, Duration::from_secs(2), "01RUNA");
+        req1.initial_run_record = Some(PersistedRunRecord {
+            base: RunRecord::new(
+                "01RUNA".to_owned(),
+                "alpha".to_owned(),
+                Path::new("/tmp"),
+                None,
+            ),
+            runleash_version: "0.1.0".to_owned(),
+            command: vec!["cargo".to_owned(), "test".to_owned()],
+            supervisor_pid: i32::try_from(std::process::id()).unwrap_or(0),
+            guardian_pid: None,
+            tmp_file_id: None,
+            tmp_in_memory: false,
+            output_pipes: Vec::new(),
+            grace_interrupt_ms: 2_000,
+            grace_terminate_ms: 3_000,
+            grace_kill_ms: 5_000,
+            limits: None,
+            queue_ms: 0,
+            leader: None,
+            tracked: Vec::new(),
+            memory: None,
+            disk_min_free_bytes: None,
+            log_path: None,
+            log_path_b64: None,
+            log_bytes: 0,
+            log_truncated: false,
+            warnings: Vec::new(),
+        });
+
+        let lease1 = acquire_slot_simple(&req1).expect("first run acquires slot 0");
+        assert_eq!(lease1.slot_index, 0);
+        assert_eq!(lease1.run_dir(), layout.runs_dir().join("01RUNA").as_path());
+        assert!(
+            is_locked_by_other(&lease1.run_dir().join("run.lock")).unwrap(),
+            "SlotLease must hold an exclusive lock on run.lock as soon as admission.lock is released"
+        );
+        assert_eq!(
+            read_phase_in_dir(lease1.run_dir()).unwrap(),
+            Some(RunPhase::Running),
+            "phase.running must be written before admission.lock is released"
+        );
+        let persisted = PersistedRunRecord::read_from_dir(lease1.run_dir())
+            .expect("initial run.json must be written before admission.lock is released");
+        assert_eq!(persisted.base.slot, Some(0));
+        assert_eq!(persisted.command, vec!["cargo", "test"]);
+
+        // A second concurrent run entering claim_next_stale_run under admission.lock while
+        // lease1 is held must NOT claim lease1 as stale or quarantine it as `.corrupt`.
+        let mut cleaned_ids = Vec::new();
+        let req2 = fast_request(state_dir.clone(), 2, Duration::from_secs(2), "02RUNB");
+        let lease2 = acquire_slot_with_cleanup(
+            &req2,
+            || false,
+            || CapacityDecision::Go,
+            |claimed| {
+                cleaned_ids.push(claimed.run_id);
+                Vec::new()
+            },
+            |_| {},
+        )
+        .expect("second run acquires slot 1");
+
+        assert!(
+            cleaned_ids.is_empty(),
+            "live starting run must not be claimed as stale"
+        );
+        assert!(
+            !layout.runs_dir().join("01RUNA.corrupt").exists(),
+            "live starting run must never be quarantined as .corrupt"
+        );
+        assert!(lease1.run_dir().exists());
+        assert_eq!(lease2.slot_index, 1);
+        assert_eq!(
+            read_phase_in_dir(lease2.run_dir()).unwrap(),
+            Some(RunPhase::Running)
+        );
+        assert!(is_locked_by_other(&lease2.run_dir().join("run.lock")).unwrap());
+
+        drop(lease2);
+        drop(lease1);
     }
 }

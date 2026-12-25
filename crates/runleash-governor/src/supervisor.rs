@@ -6,10 +6,9 @@
 use core::fmt;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -57,7 +56,8 @@ use crate::environment::{WorkloadEnvInput, available_cpus, build_workload_env};
 use crate::guardian::{ControlFrame, PersistedRunRecord, dispatch_signal_targets};
 use crate::nested::REEXEC_ENV_VAR;
 use crate::queue::{
-    CapacityDecision, QueueError, QueueRequest, QueueWaitReason, acquire_slot_with_cleanup,
+    CapacityDecision, QueueError, QueueRequest, QueueWaitReason, SlotLease,
+    acquire_slot_with_cleanup,
 };
 use crate::receipt::{
     ReceiptWriteOutcome, build_not_started_receipt, create_reserve, encode_json_path,
@@ -66,8 +66,8 @@ use crate::receipt::{
 };
 use crate::relay::{POST_REAP_DRAIN_LIMIT, RelayConfig, start_relays};
 use crate::state::{
-    RunPhase, RunRecord, StateLayout, cleanup_claimed_stale_run, encode_path, run_retention_if_due,
-    transition_phase, write_initial_phase,
+    RunPhase, RunRecord, StateLayout, cleanup_claimed_stale_run, encode_path, remove_run_dir_safe,
+    run_retention_if_due, transition_phase,
 };
 use crate::tmpdir::{
     TmpDirError, create_run_tmp_dir, probe_tmp_root_for_disk, remove_run_tmp_dir,
@@ -482,8 +482,59 @@ fn run_supervisor_with_probes(
         }
     }
 
-    // Step 3: Join FIFO slot queue.
-    let queue_req = QueueRequest::new(
+    // Step 3: Join FIFO slot queue (section 3.3.3 step 3 creates `runs/<run_id>/`,
+    // locks `run.lock`, writes initial `run.json` + `phase.running`, and removes the
+    // ticket all inside the `admission.lock` critical section).
+    let layout = StateLayout::new(req.state_dir.clone());
+    let current_boot = boot_id().ok();
+    let output_mode = if req.json_output {
+        OutputMode::Log
+    } else {
+        req.config.run.output
+    };
+    let write_to_log = matches!(output_mode, OutputMode::Log | OutputMode::Both);
+    let planned_log_path = layout.runs_dir().join(&run_id).join("output.log");
+    let (log_path_lossy, log_path_b64) = encode_json_path(&planned_log_path);
+
+    let mut initial_base = RunRecord::new(run_id.clone(), req.label.clone(), &req.cwd, None);
+    initial_base.queued_at = Some(queued_at.clone());
+    initial_base.boot_id = current_boot.clone();
+    initial_base.keep_tmp = req.keep_tmp;
+    initial_base.memory_cap_bytes = Some(req.config.run.memory_bytes);
+    initial_base.timeout_ms = limits_doc.timeout_ms;
+
+    let mut persisted = PersistedRunRecord {
+        base: initial_base,
+        runleash_version: req.runleash_version.clone(),
+        command: receipt_command.clone(),
+        supervisor_pid,
+        guardian_pid: None,
+        tmp_file_id: None,
+        tmp_in_memory: false,
+        output_pipes: Vec::new(),
+        grace_interrupt_ms: u64::try_from(req.config.run.grace.interrupt.as_millis())
+            .unwrap_or(2_000),
+        grace_terminate_ms: u64::try_from(req.config.run.grace.terminate.as_millis())
+            .unwrap_or(3_000),
+        grace_kill_ms: u64::try_from(req.config.run.grace.kill.as_millis()).unwrap_or(5_000),
+        limits: Some(limits_doc.clone()),
+        queue_ms: 0,
+        leader: None,
+        tracked: Vec::new(),
+        memory: None,
+        disk_min_free_bytes: None,
+        log_path: write_to_log.then(|| log_path_lossy.clone()),
+        log_path_b64: if write_to_log {
+            log_path_b64.clone()
+        } else {
+            None
+        },
+        log_bytes: 0,
+        log_truncated: false,
+        warnings: Vec::new(),
+    };
+
+    let mut queue_req = QueueRequest::new(
         req.state_dir.clone(),
         req.config.slots.count,
         req.config.run.queue_timeout,
@@ -491,11 +542,11 @@ fn run_supervisor_with_probes(
         req.label.clone(),
         req.cwd.clone(),
     );
+    queue_req.initial_run_record = Some(persisted.clone());
 
     let mut queued_cancel_sig: Option<i32> = None;
     let mut printed_wait_notice = false;
     let mut last_wait_notice: Option<Instant> = None;
-    let current_boot = boot_id().ok();
 
     let slot_lease = match acquire_slot_with_cleanup(
         &queue_req,
@@ -620,6 +671,10 @@ fn run_supervisor_with_probes(
     };
 
     let queue_ms = u64::try_from(slot_lease.waited.as_millis()).unwrap_or(u64::MAX);
+    let run_dir = slot_lease.run_dir.clone();
+    let log_path = run_dir.join("output.log");
+    persisted.base.slot = Some(slot_lease.slot_index);
+    persisted.queue_ms = queue_ms;
 
     // Emit any non-fatal queue warnings (e.g. network FS).
     if !req.quiet && !req.json_output {
@@ -631,7 +686,7 @@ fn run_supervisor_with_probes(
     // Section 5.4: If a signal arrived between acquiring a slot and starting the workload,
     // return without starting!
     if let Some(sig) = signal_pipe.try_recv().or(queued_cancel_sig) {
-        drop(slot_lease);
+        discard_unstarted_run_dir(&layout, &run_id, slot_lease);
         return Ok(finish_not_started(
             &req,
             run_id,
@@ -645,55 +700,14 @@ fn run_supervisor_with_probes(
         ));
     }
 
-    // Step 4: Create run directory, run.lock, 64 KiB reserve, private temp dir, output pipes,
-    // `run.json`, and `phase.running`.
-    let layout = StateLayout::new(req.state_dir.clone());
-    let run_dir = layout.runs_dir().join(&run_id);
-    if let Err(err) = DirBuilder::new().mode(0o700).create(&run_dir) {
-        drop(slot_lease);
-        let _ = writeln!(
-            io::stderr(),
-            "runleash: failed to create run directory `{}`: {err}",
-            run_dir.display()
-        );
-        return Ok(finish_not_started(
-            &req,
-            run_id,
-            receipt_command,
-            RunReason::Internal,
-            exit_code::INTERNAL,
-            queued_at,
-            queue_ms,
-            limits_doc,
-            Vec::new(),
-        ));
-    }
-
-    let run_lock = match FileLock::try_lock_exclusive_create_new(&run_dir.join("run.lock")) {
-        Ok(lock) => lock,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&run_dir);
-            drop(slot_lease);
-            let _ = writeln!(io::stderr(), "runleash: failed to lock run.lock: {err}");
-            return Ok(finish_not_started(
-                &req,
-                run_id,
-                receipt_command,
-                RunReason::Internal,
-                exit_code::INTERNAL,
-                queued_at,
-                queue_ms,
-                limits_doc,
-                Vec::new(),
-            ));
-        }
-    };
+    // Step 4: `runs/<run_id>/`, `run.lock`, initial `run.json`, and `phase.running` were
+    // already created inside `admission.lock` by `acquire_slot_with_cleanup`. Preallocate
+    // the 64 KiB reserve, create the private temp dir and output pipes, then atomically
+    // update `run.json` with their identities.
 
     // Section 5.5: Preallocate 64 KiB non-zero reserve; failure exits with 122 before starting.
     if let Err(err) = create_reserve(&run_dir) {
-        drop(run_lock);
-        let _ = fs::remove_dir_all(&run_dir);
-        drop(slot_lease);
+        discard_unstarted_run_dir(&layout, &run_id, slot_lease);
         let _ = writeln!(
             io::stderr(),
             "runleash: failed to preallocate receipt reserve (disk full?): {err}"
@@ -716,9 +730,7 @@ fn run_supervisor_with_probes(
         Ok(dir) => dir,
         Err(err) => {
             remove_reserve(&run_dir);
-            drop(run_lock);
-            let _ = fs::remove_dir_all(&run_dir);
-            drop(slot_lease);
+            discard_unstarted_run_dir(&layout, &run_id, slot_lease);
             let _ = writeln!(io::stderr(), "runleash: {err}");
             return Ok(finish_not_started(
                 &req,
@@ -737,24 +749,13 @@ fn run_supervisor_with_probes(
         push_warning_unique(&mut warnings, RunWarning::TmpInMemory);
     }
 
-    let output_mode = if req.json_output {
-        OutputMode::Log
-    } else {
-        req.config.run.output
-    };
-    let write_to_log = matches!(output_mode, OutputMode::Log | OutputMode::Both);
-    let log_path = run_dir.join("output.log");
-    let (log_path_lossy, log_path_b64) = encode_json_path(&log_path);
-
     let ((stdout_read, stdout_write), (stderr_read, stderr_write)) =
         match (cloexec_pipe(), cloexec_pipe()) {
             (Ok(out_p), Ok(err_p)) => (out_p, err_p),
             (Err(err), _) | (_, Err(err)) => {
                 let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
                 remove_reserve(&run_dir);
-                drop(run_lock);
-                let _ = fs::remove_dir_all(&run_dir);
-                drop(slot_lease);
+                discard_unstarted_run_dir(&layout, &run_id, slot_lease);
                 let _ = writeln!(
                     io::stderr(),
                     "runleash: failed to create output pipes: {err}"
@@ -782,64 +783,18 @@ fn run_supervisor_with_probes(
     }
 
     let (tmp_lossy, tmp_bytes) = encode_path(&run_tmp.path);
-    let mut base_record = RunRecord::new(
-        run_id.clone(),
-        req.label.clone(),
-        &req.cwd,
-        Some(slot_lease.slot_index),
-    );
-    base_record.queued_at = Some(queued_at.clone());
-    base_record.boot_id = boot_id().ok();
-    base_record.keep_tmp = req.keep_tmp;
-    base_record.tmp_dir = Some(tmp_lossy);
-    base_record.tmp_dir_bytes = tmp_bytes;
-    base_record.memory_cap_bytes = Some(req.config.run.memory_bytes);
-    base_record.timeout_ms = limits_doc.timeout_ms;
+    persisted.base.tmp_dir = Some(tmp_lossy);
+    persisted.base.tmp_dir_bytes = tmp_bytes;
+    persisted.tmp_file_id = Some(run_tmp.id);
+    persisted.tmp_in_memory = run_tmp.in_memory;
+    persisted.output_pipes = output_pipes;
+    persisted.warnings = warnings.clone();
 
-    let mut persisted = PersistedRunRecord {
-        base: base_record,
-        runleash_version: req.runleash_version.clone(),
-        command: receipt_command.clone(),
-        supervisor_pid,
-        guardian_pid: None,
-        tmp_file_id: Some(run_tmp.id),
-        tmp_in_memory: run_tmp.in_memory,
-        output_pipes: output_pipes.clone(),
-        grace_interrupt_ms: u64::try_from(req.config.run.grace.interrupt.as_millis())
-            .unwrap_or(2_000),
-        grace_terminate_ms: u64::try_from(req.config.run.grace.terminate.as_millis())
-            .unwrap_or(3_000),
-        grace_kill_ms: u64::try_from(req.config.run.grace.kill.as_millis()).unwrap_or(5_000),
-        limits: Some(limits_doc.clone()),
-        queue_ms,
-        leader: None,
-        tracked: Vec::new(),
-        memory: None,
-        disk_min_free_bytes: None,
-        log_path: write_to_log.then(|| log_path_lossy.clone()),
-        log_path_b64: if write_to_log {
-            log_path_b64.clone()
-        } else {
-            None
-        },
-        log_bytes: 0,
-        log_truncated: false,
-        warnings: warnings.clone(),
-    };
-
-    if let Err(err) = persisted
-        .write_to_dir(&run_dir)
-        .and_then(|()| write_initial_phase(&run_dir))
-    {
+    if let Err(err) = persisted.write_to_dir(&run_dir) {
         let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
         remove_reserve(&run_dir);
-        drop(run_lock);
-        let _ = fs::remove_dir_all(&run_dir);
-        drop(slot_lease);
-        let _ = writeln!(
-            io::stderr(),
-            "runleash: failed to initialize run record: {err}"
-        );
+        discard_unstarted_run_dir(&layout, &run_id, slot_lease);
+        let _ = writeln!(io::stderr(), "runleash: failed to update run record: {err}");
         return Ok(finish_not_started(
             &req,
             run_id,
@@ -861,7 +816,6 @@ fn run_supervisor_with_probes(
                 &req,
                 &run_dir,
                 &run_tmp,
-                run_lock,
                 slot_lease,
                 run_id,
                 receipt_command,
@@ -880,7 +834,6 @@ fn run_supervisor_with_probes(
                 &req,
                 &run_dir,
                 &run_tmp,
-                run_lock,
                 slot_lease,
                 run_id,
                 receipt_command,
@@ -900,7 +853,6 @@ fn run_supervisor_with_probes(
                 &req,
                 &run_dir,
                 &run_tmp,
-                run_lock,
                 slot_lease,
                 run_id,
                 receipt_command,
@@ -922,7 +874,7 @@ fn run_supervisor_with_probes(
         ctrl_read.as_fd(),
         ready_write.as_fd(),
         slot_lease.lock().as_fd(),
-        run_lock.as_fd(),
+        slot_lease.run_lock().as_fd(),
         &guardian_env,
     ) {
         Ok(pid) => pid,
@@ -931,7 +883,6 @@ fn run_supervisor_with_probes(
                 &req,
                 &run_dir,
                 &run_tmp,
-                run_lock,
                 slot_lease,
                 run_id,
                 receipt_command,
@@ -962,9 +913,7 @@ fn run_supervisor_with_probes(
             drop(stderr_read);
             let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
             remove_reserve(&run_dir);
-            drop(run_lock);
-            let _ = fs::remove_dir_all(&run_dir);
-            drop(slot_lease);
+            discard_unstarted_run_dir(&layout, &run_id, slot_lease);
             return Ok(finish_not_started(
                 &req,
                 run_id,
@@ -986,7 +935,6 @@ fn run_supervisor_with_probes(
                 &req,
                 &run_dir,
                 &run_tmp,
-                run_lock,
                 slot_lease,
                 run_id,
                 receipt_command,
@@ -1018,9 +966,7 @@ fn run_supervisor_with_probes(
         wait_or_kill_guardian(guardian_pid, guardian_shutdown_wait());
         let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
         remove_reserve(&run_dir);
-        drop(run_lock);
-        let _ = fs::remove_dir_all(&run_dir);
-        drop(slot_lease);
+        discard_unstarted_run_dir(&layout, &run_id, slot_lease);
         return Ok(finish_not_started(
             &req,
             run_id,
@@ -1103,9 +1049,7 @@ fn run_supervisor_with_probes(
             drop(stderr_read);
             let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
             remove_reserve(&run_dir);
-            drop(run_lock);
-            let _ = fs::remove_dir_all(&run_dir);
-            drop(slot_lease);
+            discard_unstarted_run_dir(&layout, &run_id, slot_lease);
             if !req.quiet && !req.json_output {
                 let _ = writeln!(
                     io::stderr(),
@@ -1145,7 +1089,6 @@ fn run_supervisor_with_probes(
                 &req,
                 &run_dir,
                 &run_tmp,
-                run_lock,
                 slot_lease,
                 run_id,
                 receipt_command,
@@ -2092,7 +2035,7 @@ fn run_supervisor_with_probes(
     }
 
     // Step 16: Release locks LAST so the next waiter starts on a clean machine (R2).
-    drop(run_lock);
+    // `SlotLease` drops `run.lock` before releasing the slot lock.
     drop(slot_lease);
 
     // Best-effort receipt and log retention (section 5.3: at most once per hour,
@@ -2405,13 +2348,45 @@ fn wait_or_kill_guardian(guardian_pid: i32, timeout: Duration) {
     }
 }
 
+/// Safely removes an unstarted `runs/<run_id>` directory on early setup abort.
+///
+/// Acquires `admission.lock` briefly and deletes `runs/<run_id>` via descriptor-based
+/// `SafeFs::remove_tree` BEFORE releasing `run.lock` (owned by `slot_lease`), so no
+/// concurrent waiter or `status` reader can ever observe an unlocked or half-removed
+/// run directory. If removal fails, finalizes `phase.finished` before dropping `slot_lease`.
+fn discard_unstarted_run_dir(layout: &StateLayout, run_id: &str, slot_lease: SlotLease) {
+    let admission_lock = acquire_short_admission_lock(layout);
+    let remove_ok = remove_run_dir_safe(layout, &UnixSafeFs, run_id).is_ok();
+    if !remove_ok {
+        let _ = transition_phase(slot_lease.run_dir(), RunPhase::Running, RunPhase::Finished);
+    }
+    drop(slot_lease);
+    drop(admission_lock);
+}
+
+fn acquire_short_admission_lock(layout: &StateLayout) -> Option<FileLock> {
+    let path = layout.admission_lock_path();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match FileLock::try_lock_exclusive(&path) {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn abort_setup_after_run_dir(
     req: &SupervisorRequest,
     run_dir: &Path,
     run_tmp: &crate::tmpdir::RunTmpDir,
-    run_lock: FileLock,
-    slot_lease: crate::queue::SlotLease,
+    slot_lease: SlotLease,
     run_id: String,
     receipt_command: Vec<String>,
     queued_at: String,
@@ -2458,7 +2433,6 @@ fn abort_setup_after_run_dir(
         }
     };
     let _ = transition_phase(run_dir, RunPhase::Running, RunPhase::Finished);
-    drop(run_lock);
     drop(slot_lease);
     SupervisorResult {
         receipt,
