@@ -875,6 +875,31 @@ mod tests {
         fn lexer_never_panics_on_arbitrary_utf8(s in "\\PC{0,200}") {
             let _ = lex_simple_commands(&s);
         }
+
+        #[test]
+        fn classify_command_never_panics_on_arbitrary_utf8(s in "\\PC{0,200}") {
+            use runleash_core::config::{HookConfig, HookMode};
+            use crate::classify::{Classification, classify_command};
+
+            let default_cfg = HookConfig {
+                mode: HookMode::Steer,
+                extra_heavy: Vec::new(),
+                never_heavy: Vec::new(),
+            };
+            let _ = classify_command(&s, &default_cfg);
+
+            let custom_cfg = HookConfig {
+                mode: HookMode::Steer,
+                extra_heavy: vec!["just test".to_owned(), "make e2e".to_owned()],
+                never_heavy: vec!["npm run dev".to_owned()],
+            };
+            let _ = classify_command(&s, &custom_cfg);
+
+            // Any command wrapped with `runleash run --shell -- <single-quoted>`
+            // must classify as Light so the hook never causes a steer loop.
+            let wrapped = format!("runleash run --shell -- {}", shell_quote_single(&s));
+            prop_assert_eq!(classify_command(&wrapped, &default_cfg), Classification::Light);
+        }
     }
 
     proptest! {

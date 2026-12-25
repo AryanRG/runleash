@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -306,7 +306,13 @@ fn random_hex_suffix() -> io::Result<String> {
 }
 
 /// Atomically writes `bytes` to `path` via a unique sibling temporary file
-/// (`O_CREAT | O_EXCL | O_CLOEXEC`, mode `0o600`), `fsync`, and `rename`.
+/// (`O_CREAT | O_EXCL | O_CLOEXEC`, mode `0o600`) and `rename(2)`.
+///
+/// Used for ephemeral same-boot coordination files (`run.json`, `ticket.counter`,
+/// `retention.stamp`) where `rename(2)` provides atomic visibility across process
+/// crashes (`SIGKILL`) without per-update disk flushes. Durable files that must
+/// survive power loss or disk-full conditions (`reserve`, `receipt.json`, prune
+/// journals) call `sync_all()` explicitly per sections 3.5.7 and 5.5.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -347,11 +353,7 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         ));
     };
 
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+    let write_res = file.write_all(bytes);
 
     drop(file);
 
@@ -363,11 +365,6 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
-    }
-
-    // Best-effort parent directory sync for durability.
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
     }
 
     Ok(())
@@ -458,12 +455,11 @@ pub fn read_run_record(path: &Path) -> io::Result<RunRecord> {
 /// Creates the initial `phase.running` marker file inside `run_dir` with mode `0o600`.
 pub fn write_initial_phase(run_dir: &Path) -> io::Result<()> {
     let path = run_dir.join(RunPhase::Running.file_name());
-    let file = OpenOptions::new()
+    let _file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(PRIVATE_FILE_MODE)
         .open(&path)?;
-    file.sync_all()?;
     Ok(())
 }
 
@@ -1112,6 +1108,25 @@ pub fn run_retention_if_due<F: SafeFs>(
     Ok(summary)
 }
 
+/// Normalizes `MetadataExt::dev()` to match `UnixSafeFs::identity`'s `FileId.device`.
+///
+/// On macOS, `dev_t` is a signed 32-bit `i32` which `MetadataExt::dev()` sign-extends
+/// to `u64`, whereas `UnixSafeFs::identity` zero-extends through `u32` (matching libproc
+/// `vst_dev`). Masking to the low 32 bits ensures synthetic or FUSE volumes with bit 31
+/// set match `FileId.device` cleanly without cast warnings.
+#[cfg(target_os = "macos")]
+#[inline]
+const fn normalize_metadata_dev(raw: u64) -> u64 {
+    raw & 0xFFFF_FFFF
+}
+
+/// Normalizes `MetadataExt::dev()` to match `UnixSafeFs::identity`'s `FileId.device`.
+#[cfg(not(target_os = "macos"))]
+#[inline]
+const fn normalize_metadata_dev(raw: u64) -> u64 {
+    raw
+}
+
 /// Opens `<state>/runs` via `SafeFs` after verifying that `<state>` and `<state>/runs`
 /// are real directories (never symlinks) owned by the current effective UID, with stable
 /// `FileId` checks across open.
@@ -1145,7 +1160,7 @@ pub(crate) fn open_verified_runs_dir<F: SafeFs>(
         ));
     }
     let expected_root_id = FileId {
-        device: root_meta.dev(),
+        device: normalize_metadata_dev(root_meta.dev()),
         inode: root_meta.ino(),
     };
 
@@ -1958,7 +1973,7 @@ mod tests {
         fs::create_dir(&run_tmp).unwrap();
         let run_tmp_meta = fs::symlink_metadata(&run_tmp).unwrap();
         let run_tmp_id = runleash_core::traits::FileId {
-            device: run_tmp_meta.dev(),
+            device: normalize_metadata_dev(run_tmp_meta.dev()),
             inode: run_tmp_meta.ino(),
         };
 
@@ -2337,5 +2352,29 @@ mod tests {
             serde_json::from_slice(&fs::read(run_dir.join("receipt.json")).unwrap()).unwrap();
         assert!(receipt.warnings.contains(&RunWarning::CleanupFailed));
         assert_eq!(receipt.reap.as_ref().map(|r| r.tmp_removed), Some(false));
+    }
+
+    #[test]
+    fn normalize_metadata_dev_matches_safe_fs_identity() {
+        let tmp = TempDir::new().unwrap();
+        let meta = fs::symlink_metadata(tmp.path()).unwrap();
+        let safe_fs = runleash_sys::unix::safe_fs::UnixSafeFs;
+        let dir = safe_fs.open_root(tmp.path()).unwrap();
+        let id = safe_fs.identity(&dir).unwrap();
+        assert_eq!(normalize_metadata_dev(meta.dev()), id.device);
+
+        // Verify high-bit dev_t handling (macOS sign-extended i32 -> zero-extended u32,
+        // Linux full 64-bit dev_t preserved).
+        let sign_extended_high_bit = 0xFFFF_FFFF_8000_0001_u64;
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            normalize_metadata_dev(sign_extended_high_bit),
+            0x0000_0000_8000_0001_u64
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            normalize_metadata_dev(sign_extended_high_bit),
+            sign_extended_high_bit
+        );
     }
 }

@@ -220,7 +220,12 @@ fn process_table_lookup_snapshot_and_command_work_for_system_and_fixture_binarie
             snap.iter().any(|p| p.id == info.id),
             "snapshot must include child pid {pid}"
         );
-        let cmd = table.command(info.id).expect("command line for child");
+        let cmd = wait_until(Duration::from_secs(2), || {
+            table
+                .command(info.id)
+                .filter(|command| !command.args.is_empty())
+        })
+        .expect("command line with non-empty argv for child within 2s");
         assert!(!cmd.args.is_empty(), "argv must be non-empty for pid {pid}");
     }
 

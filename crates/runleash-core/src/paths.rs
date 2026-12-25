@@ -441,5 +441,33 @@ mod tests {
             prop_assert!(path_components_inside(&p3, &p2, CS));
             prop_assert!(path_components_inside(&p3, &p1, CS));
         }
+
+        #[test]
+        fn prop_arbitrary_utf8_paths_respect_normalization_invariants(
+            a in "\\PC{0,100}",
+            b in "\\PC{0,100}",
+        ) {
+            let pa = Path::new(&a);
+            let pb = Path::new(&b);
+            let a_norm = is_normalized_absolute(pa);
+            let b_norm = is_normalized_absolute(pb);
+
+            if !a_norm {
+                prop_assert!(!path_components_inside(pa, Path::new("/"), CS));
+                prop_assert!(!path_components_inside(Path::new("/"), pa, CS));
+                prop_assert_eq!(relative_components(pa, pb, CS), None);
+            } else {
+                prop_assert!(path_components_inside(pa, Path::new("/"), CS));
+                prop_assert!(path_components_inside(pa, pa, CS));
+                prop_assert!(path_components_inside(pa, pa, CI));
+            }
+
+            if let Some(rel) = relative_components(pa, pb, CS) {
+                prop_assert!(a_norm && b_norm);
+                prop_assert!(path_components_inside(pa, pb, CS));
+                prop_assert!(path_components_inside(pa, pb, CI));
+                prop_assert_eq!(pb.join(rel), pa);
+            }
+        }
     }
 }

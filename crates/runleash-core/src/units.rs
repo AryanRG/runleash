@@ -436,5 +436,31 @@ mod tests {
             let formatted = format_duration(dur);
             prop_assert_eq!(parse_duration(&formatted), Ok(dur));
         }
+
+        #[test]
+        fn prop_parse_size_never_panics_on_arbitrary_strings(
+            s in "\\PC{0,128}",
+            semi in "[0-9. \\t+-]{0,24}[a-zA-Z]{0,6}",
+        ) {
+            if let Ok(bytes) = parse_size(&s) {
+                prop_assert_eq!(parse_size(&format_size(bytes)), Ok(bytes));
+            }
+            if let Ok(bytes) = parse_size(&semi) {
+                prop_assert_eq!(parse_size(&format_size(bytes)), Ok(bytes));
+            }
+        }
+
+        #[test]
+        fn prop_parse_duration_never_panics_on_arbitrary_strings(
+            s in "\\PC{0,128}",
+            semi in "([0-9]{0,12}[a-zA-Z]{0,3}){0,6}",
+        ) {
+            if let Ok(dur) = parse_duration(&s) {
+                prop_assert_eq!(parse_duration(&format_duration(dur)), Ok(dur));
+            }
+            if let Ok(dur) = parse_duration(&semi) {
+                prop_assert_eq!(parse_duration(&format_duration(dur)), Ok(dur));
+            }
+        }
     }
 }
