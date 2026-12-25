@@ -6,7 +6,7 @@ Use these presets as **global** configs. Project files only accept a
 | Preset | When to use it |
 | --- | --- |
 | [macbook-16gb.toml](macbook-16gb.toml) | Two to four agents on a 16 GB Mac. Two heavy slots, a 3 GiB cap per run and a 20 GiB disk floor. |
-| [linux-workstation.toml](linux-workstation.toml) | Longer builds on a 32 to 64 GB workstation. Slots and memory scale down under a smaller cgroup v2 limit. |
+| [linux-workstation.toml](linux-workstation.toml) | Longer builds on a 32 to 64 GB workstation. Slot count and per-run memory are recalculated from the smaller cgroup v2 limit. |
 | [ci-runner.toml](ci-runner.toml) | A disposable runner. One run at a time, a 30-second queue wait, a 10-minute timeout and a capped log. |
 
 Run these commands from the repository root to preview a preset before installing it.
@@ -29,7 +29,7 @@ In CI, select the file for one command. Replace `echo ready` with your build or 
 runleash --config examples/ci-runner.toml --no-project-config run --json -- echo ready
 ```
 
-The JSON receipt lists the output file under `log.path`. Save it before the runner exits.
+If the workload starts, the JSON receipt lists the output file under `log.path`. Save it before the runner exits.
 
 ## Claude Code
 
