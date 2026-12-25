@@ -12,7 +12,7 @@ use runleash_core::config::parse::{
     RawGlobalConfig, RawProjectConfig, parse_global_toml, parse_project_toml,
 };
 use runleash_core::config::{
-    Config, ConfigError, EnvOverrides, FlagOverrides, ResolvedConfig, TmpRoot, resolve_config,
+    ConfigError, EnvOverrides, FlagOverrides, ResolvedConfig, TmpRoot, resolve_config_for_ram,
 };
 use runleash_core::reason::exit_code;
 use runleash_core::schema::STATUS_SCHEMA_V1;
@@ -26,7 +26,7 @@ use runleash_sys::unix::home::{
 use runleash_sys::unix::spawn::boot_id;
 
 use crate::cli::{Cli, StatusArgs};
-use crate::commands::check::run_check_with_probes;
+use crate::commands::check::{run_check_with_probes, watched_disk_paths};
 use crate::commands::config::discover_project_config;
 use crate::render::status::{escape_terminal_control, format_status_human, format_status_json};
 
@@ -129,12 +129,11 @@ pub fn execute(cli: &Cli, args: &StatusArgs) -> i32 {
 
     emit_warnings(cli.quiet || args.json, &state_snapshot.warnings);
 
-    let mut watch_paths = vec![loaded.cwd.clone()];
-    if let Some(ancestor) = nearest_existing_ancestor(&loaded.state_dir) {
-        if ancestor != loaded.cwd {
-            watch_paths.push(ancestor);
-        }
-    }
+    let watch_paths = watched_disk_paths(
+        &loaded.cwd,
+        &loaded.state_dir,
+        &loaded.resolved.config.run.tmp_root,
+    );
 
     let mut extra_degraded: Vec<&str> = loaded.degraded.to_vec();
     for tag in state_health.degraded {
@@ -291,10 +290,9 @@ fn load_status_context(
         }
     };
     let ram_bytes = smallest_scope_total(&scopes).unwrap_or(FALLBACK_RAM_BYTES);
-    let defaults = Config::defaults_for_ram_bytes(ram_bytes);
 
-    let resolved = match resolve_config(
-        &defaults,
+    let resolved = match resolve_config_for_ram(
+        ram_bytes,
         raw_global.as_ref().map(|(p, c)| (p.as_path(), c)),
         raw_project.as_ref().map(|(p, c)| (p.as_path(), c)),
         &env_overrides,
@@ -322,25 +320,6 @@ fn load_status_context(
         degraded,
         warnings,
     })
-}
-
-fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut current = Some(path);
-    while let Some(dir) = current {
-        match fs::metadata(dir) {
-            Ok(_) => return Some(dir.to_path_buf()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                current = dir.parent();
-            }
-            Err(_) => return None,
-        }
-    }
-    None
 }
 
 fn map_path_resolve_error(err: PathResolveError) -> LoadError {

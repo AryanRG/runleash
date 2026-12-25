@@ -1,6 +1,7 @@
 //! End-to-end hook tests covering invariants H1 and H2, protocols, state-dir checks,
 //! and `hook print-config` (sections 3.8 and 7.2).
 
+use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
@@ -13,10 +14,15 @@ use runleash_testkit::env::TestEnv;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-#[allow(clippy::expect_used)]
 fn run_hook_with_stdin(env: &TestEnv, args: &[&str], stdin_bytes: &[u8]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
     env.apply_to_command(&mut cmd);
+    cmd.current_dir(env.root_dir());
+    run_hook_command(&mut cmd, args, stdin_bytes)
+}
+
+#[allow(clippy::expect_used)]
+fn run_hook_command(cmd: &mut Command, args: &[&str], stdin_bytes: &[u8]) -> Output {
     let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
@@ -37,7 +43,6 @@ fn run_hook_with_stdin(env: &TestEnv, args: &[&str], stdin_bytes: &[u8]) -> Outp
 fn bash_pre_tool_use_payload(command: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "session_id": "abc123",
-        "cwd": "/home/dev/project",
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": {
@@ -57,6 +62,8 @@ fn h1_bad_arguments_never_exit_2_and_produce_empty_stdout() {
 
     let cases: &[&[&str]] = &[
         &["--bad", "hook", "pre-tool-use"],
+        &["--color", "hook", "pre-tool-use", "--agent", "claude"],
+        &["--config", "hook", "pre-tool-use", "--agent", "codex"],
         &["--agent", "claude", "hook", "pre-tool-use"],
         &["--confg", "/x.toml", "hook", "pre-tool-use"],
         &["hook", "pre-tool-usee"],
@@ -378,7 +385,7 @@ fn h1_steer_protocol_exact_match_and_first_run_state_dir_not_created() {
 
     let payload = serde_json::to_vec(&json!({
         "session_id": "abc123",
-        "cwd": "/home/dev/project",
+        "cwd": env.root_dir(),
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "unknown_extra_field": {"k": "v"},
@@ -411,6 +418,45 @@ fn h1_steer_protocol_exact_match_and_first_run_state_dir_not_created() {
             "hook steer mode must NOT create state_dir on first run"
         );
     }
+}
+
+#[test]
+fn h2_steering_uses_event_project_and_run_environment() -> Result<(), Box<dyn Error>> {
+    let env = TestEnv::new()?;
+    let project = env.fake_home_dir().join("runleash.toml");
+    let payload = serde_json::to_vec(&json!({
+        "cwd": env.fake_home_dir(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "pytest" }
+    }))?;
+    let invoke = |timeout: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+        env.apply_to_command(&mut cmd);
+        cmd.current_dir(env.root_dir());
+        cmd.env("RUNLEASH_TIMEOUT", timeout);
+        let args = ["hook", "pre-tool-use", "--agent", "claude"];
+        run_hook_command(&mut cmd, &args, &payload)
+    };
+
+    fs::write(&project, "[run")?;
+    let bad_project = invoke("5m");
+    assert!(bad_project.status.success() && bad_project.stdout.is_empty());
+
+    fs::write(&project, "[run]\ntmp_root = 'runleash.toml'")?;
+    let bad_tmp = invoke("5m");
+    assert!(bad_tmp.status.success() && bad_tmp.stdout.is_empty());
+
+    fs::write(&project, "[run]\ntimeout = '30m'")?;
+    let bad_env = invoke("0");
+    assert!(bad_env.status.success() && bad_env.stdout.is_empty());
+
+    let valid = invoke("5m");
+    assert!(valid.status.success());
+    let doc: Value = serde_json::from_slice(&valid.stdout)?;
+    assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(!env.state_dir().exists());
+    Ok(())
 }
 
 #[test]

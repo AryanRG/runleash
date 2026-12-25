@@ -11,10 +11,11 @@ use runleash_core::config::parse::{
     RawGlobalConfig, RawProjectConfig, parse_global_toml, parse_project_toml,
 };
 use runleash_core::config::{
-    Config, ConfigError, EnvOverrides, FlagOverrides, ResolvedConfig, TmpRoot, resolve_config,
+    ConfigError, EnvOverrides, FlagOverrides, ResolvedConfig, TmpRoot, resolve_config_for_ram,
 };
 use runleash_core::reason::exit_code;
 use runleash_core::traits::SystemProbe;
+use runleash_governor::{TmpDirError, validate_configured_tmp_root};
 use runleash_sys::unix::home::{
     HOME_FROM_ENV_DEGRADED, PathResolveError, ResolvedHome, ResolvedPaths, StateDirSource,
     lookup_home, resolve_paths,
@@ -121,7 +122,24 @@ fn execute_show(cli: &Cli, json: bool) -> i32 {
 }
 
 fn execute_validate(cli: &Cli, json: bool) -> i32 {
-    match load_effective_config(cli) {
+    let validated = load_effective_config(cli).and_then(|loaded| {
+        if let Err(err) = validate_configured_tmp_root(&loaded.resolved.config.run.tmp_root) {
+            let err = match err {
+                TmpDirError::Config(msg) => LoadError::Usage(msg),
+                TmpDirError::Io { path, source } => LoadError::Internal(format!(
+                    "failed to access run.tmp_root `{}`: {source}",
+                    path.display()
+                )),
+            };
+            return Err(Box::new(LoadFailure {
+                err,
+                paths: Some(loaded.paths),
+                warnings: loaded.warnings,
+            }));
+        }
+        Ok(loaded)
+    });
+    match validated {
         Ok(loaded) => {
             emit_warnings(cli.quiet, &loaded.warnings);
             if json {
@@ -340,10 +358,9 @@ fn load_effective_config(cli: &Cli) -> Result<LoadedConfig, Box<LoadFailure>> {
             }));
         }
     };
-    let defaults = Config::defaults_for_ram_bytes(ram_bytes);
 
-    let resolved = match resolve_config(
-        &defaults,
+    let resolved = match resolve_config_for_ram(
+        ram_bytes,
         raw_global.as_ref().map(|(p, c)| (p.as_path(), c)),
         raw_project.as_ref().map(|(p, c)| (p.as_path(), c)),
         &env_overrides,
@@ -543,7 +560,7 @@ fn detect_total_memory_bytes() -> Result<u64, LoadError> {
     }
 }
 
-fn lookup_home_for_command() -> io::Result<ResolvedHome> {
+pub(super) fn lookup_home_for_command() -> io::Result<ResolvedHome> {
     #[cfg(feature = "test-hooks")]
     {
         if let Some(mode) = std::env::var_os("RUNLEASH_TEST_HOME_MODE") {

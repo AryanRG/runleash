@@ -13,7 +13,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use merge::{ConfigWarning, EnvOverrides, FlagOverrides, ResolvedConfig, resolve_config};
+pub use merge::{
+    ConfigWarning, EnvOverrides, FlagOverrides, ResolvedConfig, resolve_config,
+    resolve_config_for_ram,
+};
 pub use sources::{ALL_CONFIG_KEYS, ConfigSource, ConfigSources, SourcedValue};
 
 /// Supported configuration file schema version.
@@ -279,18 +282,17 @@ impl Config {
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: u64 = 1024 * 1024;
 
-        let ram_gib_rounded = ram_bytes.saturating_add(GIB / 2) / GIB;
-        let slots_u64 = (ram_gib_rounded.saturating_add(4) / 8).clamp(1, 4);
+        let slots_u64 = (ram_bytes.saturating_add(4 * GIB) / (8 * GIB)).clamp(1, 4);
         let slots = usize::try_from(slots_u64).unwrap_or(1);
 
-        let default_memory = (ram_bytes / 2) / slots_u64;
+        let budget = ram_bytes / 2;
         let default_max_memory = (ram_bytes / 4).saturating_mul(3);
 
         Self {
             version: CONFIG_VERSION,
             slots: SlotsConfig { count: slots },
             run: RunConfig {
-                memory_bytes: default_memory,
+                memory_bytes: budget / slots_u64,
                 timeout: Some(Duration::from_secs(30 * 60)),
                 queue_timeout: Duration::from_secs(30 * 60),
                 disk_floor_bytes: 10 * GIB,
@@ -403,7 +405,9 @@ mod tests {
         assert_eq!(c16.slots.count, 2);
         assert_eq!(c16.run.memory_bytes, 4 * GIB);
 
-        // 15.5 GiB must round to 16 GiB and yield 2 slots (section 3.7.2).
+        // Round the ratio only once, at the 12 GiB midpoint (section 3.7.2).
+        assert_eq!(Config::defaults_for_ram_bytes(12 * GIB - 1).slots.count, 1);
+        assert_eq!(Config::defaults_for_ram_bytes(12 * GIB).slots.count, 2);
         let c15_5 = Config::defaults_for_ram_bytes(15 * GIB + GIB / 2);
         assert_eq!(c15_5.slots.count, 2);
 

@@ -75,7 +75,7 @@ fn classify_simple_command(raw_words: &[String], config: &HookConfig) -> Classif
         return Classification::Light;
     }
 
-    if is_builtin_heavy(&words) || matches_extra_heavy(&words, &config.extra_heavy) {
+    if matches_heavy(&words, &config.extra_heavy) {
         Classification::Heavy
     } else {
         Classification::Light
@@ -601,43 +601,56 @@ fn has_universal_light_flag(words: &[String]) -> bool {
     false
 }
 
-fn is_builtin_heavy(words: &[String]) -> bool {
+fn matches_heavy(words: &[String], patterns: &[String]) -> bool {
     let Some(first) = words.first() else {
         return false;
     };
     let prog = program_basename(first);
     let args = &words[1..];
 
-    match prog {
+    // A tool that defaults to heavy is light only for an explicit exclusion.
+    // Return its decision directly so a broad custom pattern cannot undo it.
+    let builtin = match prog {
         "cargo" => is_heavy_cargo(args),
-        "npm" | "pnpm" | "yarn" | "bun" => is_heavy_js_pkg_manager(prog, args),
-        "jest" => !has_short_watch_flag(args),
-        "vitest" => is_heavy_vitest(args),
+        "npm" | "pnpm" | "yarn" | "bun" => match js_script_name(prog, args) {
+            Some(name) if is_dev_script(name) => return false,
+            Some(name) => is_heavy_script_name(name),
+            None => false,
+        },
+        "jest" => return !has_short_watch_flag(args),
+        "vitest" => return is_heavy_vitest(args),
         "playwright" => first_positional_after_flags(args) == Some("test"),
         "cypress" => first_positional_after_flags(args) == Some("run"),
-        "tsc" => !has_short_watch_flag(args) && !args.iter().any(|a| a == "-v"),
-        "eslint" => !args.iter().any(|a| a == "-v"),
-        "webpack" => is_heavy_webpack(args),
-        "next" => first_positional_after_flags(args) == Some("build"),
-        "vite" => {
-            first_positional_after_flags(args) == Some("build") && !has_short_watch_flag(args)
-        }
-        "turbo" => is_heavy_turbo(args),
-        "nx" => is_heavy_nx(args),
+        "tsc" => return !has_short_watch_flag(args) && !args.iter().any(|a| a == "-v"),
+        "eslint" => return !args.iter().any(|a| a == "-v"),
+        "webpack" => return is_heavy_webpack(args),
+        "vite" if has_short_watch_flag(args) => return false,
+        "next" | "vite" | "nx" => match first_positional_after_flags(args) {
+            Some("run-many") if prog == "nx" => return is_heavy_nx(args),
+            Some("build") => prog != "nx",
+            Some(name) if is_dev_script(name) => return false,
+            None if prog == "vite" => return false,
+            _ => false,
+        },
+        "turbo" => match turbo_run_rule(args) {
+            Some(heavy) => return heavy,
+            None => false,
+        },
         "node" => is_heavy_node(args),
-        "pytest" | "tox" | "nox" | "mypy" => !args.iter().any(|a| a == "-V"),
+        "pytest" | "tox" | "nox" | "mypy" => return !args.iter().any(|a| a == "-V"),
         "go" => matches!(
             args.first().map(String::as_str),
             Some("build" | "test" | "vet")
         ),
         "cmake" => is_heavy_cmake(args),
         "bazel" => is_heavy_bazel(args),
-        "make" | "gmake" => is_heavy_make(args),
-        "ninja" => is_heavy_ninja(args),
-        "mvn" | "mvnw" => is_heavy_mvn(args),
-        "gradle" | "gradlew" => is_heavy_gradle(args),
+        "make" | "gmake" => return is_heavy_make(words, patterns),
+        "ninja" => return is_heavy_ninja(args),
+        "mvn" | "mvnw" => return is_heavy_mvn(args),
+        "gradle" | "gradlew" => return is_heavy_gradle(args),
         _ => false,
-    }
+    };
+    builtin || matches_any_pattern(words, patterns)
 }
 
 fn has_short_watch_flag(args: &[String]) -> bool {
@@ -703,12 +716,12 @@ fn is_heavy_cargo(args: &[String]) -> bool {
     false
 }
 
-fn is_heavy_js_pkg_manager(prog: &str, args: &[String]) -> bool {
+fn js_script_name<'a>(prog: &str, args: &'a [String]) -> Option<&'a str> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            return false;
+            return None;
         }
         if matches!(
             arg.as_str(),
@@ -731,18 +744,12 @@ fn is_heavy_js_pkg_manager(prog: &str, args: &[String]) -> bool {
             continue;
         }
         if arg.starts_with('-') {
-            return false;
+            return None;
         }
         break;
     }
 
-    let Some(sub) = args.get(i).map(String::as_str) else {
-        return false;
-    };
-
-    if sub == "test" {
-        return true;
-    }
+    let sub = args.get(i)?.as_str();
 
     if sub == "run" || sub == "run-script" {
         let mut j = i + 1;
@@ -753,37 +760,26 @@ fn is_heavy_js_pkg_manager(prog: &str, args: &[String]) -> bool {
                 continue;
             }
             if a.starts_with('-') {
-                return false;
+                return None;
             }
-            return is_heavy_script_name(a);
+            return Some(a);
         }
-        return false;
+        return None;
     }
 
     // `pnpm`/`yarn` allow running package scripts directly without `run`,
     // and `bun build` is a built-in bundler.
-    if (prog == "pnpm" || prog == "yarn") && is_heavy_script_name(sub) {
-        return true;
-    }
-    if prog == "bun" && sub == "build" {
-        return true;
-    }
-
-    false
+    let direct = matches!(prog, "pnpm" | "yarn")
+        || sub == "test"
+        || (prog == "bun" && sub == "build")
+        || is_dev_script(sub);
+    direct.then_some(sub)
 }
 
 /// Matches script names `test`, `build`, `lint`, `typecheck`, `check` and suffixes
-/// like `test:unit` or `build-prod`, excluding watch/dev/serve variants.
+/// like `test:unit` or `build-prod` after excluding watch/dev/serve variants.
 fn is_heavy_script_name(name: &str) -> bool {
     const BASES: &[&str] = &["test", "build", "lint", "typecheck", "check"];
-    const EXCLUDED_SEGMENTS: &[&str] = &["watch", "dev", "serve", "preview", "start"];
-
-    if name
-        .split([':', '-', '_', '.'])
-        .any(|seg| EXCLUDED_SEGMENTS.contains(&seg))
-    {
-        return false;
-    }
 
     for base in BASES {
         if name == *base {
@@ -796,6 +792,11 @@ fn is_heavy_script_name(name: &str) -> bool {
         }
     }
     false
+}
+
+fn is_dev_script(name: &str) -> bool {
+    name.split([':', '-', '_', '.'])
+        .any(|s| matches!(s, "watch" | "dev" | "serve" | "preview" | "start"))
 }
 
 fn is_heavy_vitest(args: &[String]) -> bool {
@@ -825,7 +826,8 @@ fn is_heavy_webpack(args: &[String]) -> bool {
     true
 }
 
-fn is_heavy_turbo(args: &[String]) -> bool {
+/// A recognized `turbo run` is definitive. Other subcommands can have custom rules.
+fn turbo_run_rule(args: &[String]) -> Option<bool> {
     const VALUE_OPTS: &[&str] = &[
         "--filter",
         "-F",
@@ -839,7 +841,7 @@ fn is_heavy_turbo(args: &[String]) -> bool {
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
-            return false;
+            return None;
         }
         if VALUE_OPTS.contains(&arg.as_str()) {
             i += 2;
@@ -851,8 +853,10 @@ fn is_heavy_turbo(args: &[String]) -> bool {
         }
         break;
     }
-    if args.get(i).map(String::as_str) != Some("run") {
-        return false;
+    match args.get(i)?.as_str() {
+        "run" => {}
+        "dev" | "watch" | "serve" | "start" => return Some(false),
+        _ => return None,
     }
     let mut tasks = Vec::new();
     let mut j = i + 1;
@@ -872,19 +876,14 @@ fn is_heavy_turbo(args: &[String]) -> bool {
         tasks.push(arg.as_str());
         j += 1;
     }
-    if tasks.is_empty() {
-        return false;
-    }
     // `turbo run dev` / `turbo run serve` / `turbo run watch` are dev servers or watch modes.
-    !tasks
+    let heavy = tasks
         .iter()
-        .all(|t| matches!(*t, "dev" | "serve" | "watch" | "start" | "clean" | "help"))
+        .any(|t| !matches!(*t, "dev" | "serve" | "watch" | "start" | "clean" | "help"));
+    Some(heavy)
 }
 
 fn is_heavy_nx(args: &[String]) -> bool {
-    if first_positional_after_flags(args) != Some("run-many") {
-        return false;
-    }
     for (idx, arg) in args.iter().enumerate() {
         if let Some(target) = arg
             .strip_prefix("--target=")
@@ -1112,15 +1111,18 @@ fn is_make_assignment(arg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
-fn is_heavy_make(args: &[String]) -> bool {
-    let parsed = parse_make_args(args);
+fn is_heavy_make(words: &[String], patterns: &[String]) -> bool {
+    let parsed = parse_make_args(&words[1..]);
     if parsed.dry_run_or_query {
         return false;
     }
-    if parsed.targets.is_empty() {
+    if parsed.targets.is_empty() || parsed.targets.iter().any(|t| is_heavy_make_target(t)) {
         return true;
     }
-    parsed.targets.iter().any(|t| is_heavy_make_target(t))
+    if parsed.targets.iter().all(|t| is_dev_script(t)) {
+        return false;
+    }
+    matches_extra_make_target(words, &parsed.targets, patterns)
 }
 
 fn is_heavy_make_target(target: &str) -> bool {
@@ -1349,32 +1351,19 @@ fn matches_any_pattern(words: &[String], patterns: &[String]) -> bool {
     false
 }
 
-fn matches_extra_heavy(words: &[String], patterns: &[String]) -> bool {
-    let Some(first) = words.first() else {
-        return false;
-    };
-    let prog = program_basename(first);
-
+fn matches_extra_make_target(words: &[String], targets: &[String], patterns: &[String]) -> bool {
     for pattern in patterns {
         let pat_words = parse_pattern_words(pattern);
         if pat_words.is_empty() {
             continue;
         }
-        // For `make`/`gmake`, respect dry-run/query flags and allow options between
-        // `make` and the custom heavy target (e.g. `make -j4 e2e` for `extra_heavy = ["make e2e"]`).
-        if (prog == "make" || prog == "gmake")
-            && (pat_words[0] == "make" || pat_words[0] == "gmake")
+        // Allow options between `make` and a custom heavy target (e.g. `make -j4 e2e`).
+        if matches!(pat_words[0].as_str(), "make" | "gmake")
+            && pat_words.len() == 2
+            && !pat_words[1].starts_with('-')
+            && targets.contains(&pat_words[1])
         {
-            let parsed = parse_make_args(&words[1..]);
-            if parsed.dry_run_or_query {
-                continue;
-            }
-            if pat_words.len() == 2
-                && !pat_words[1].starts_with('-')
-                && parsed.targets.iter().any(|t| t == &pat_words[1])
-            {
-                return true;
-            }
+            return true;
         }
 
         if pattern_matches_words(&pat_words, words) {
@@ -1505,6 +1494,47 @@ mod tests {
             classify_command("cargo test && pytest", &cfg),
             Classification::Heavy
         );
+    }
+
+    #[test]
+    fn array_elements_are_data_but_following_commands_are_still_checked() {
+        let cfg = default_hook_config();
+        for cmd in [
+            "commands=(pytest)",
+            "commands+=(cargo test)",
+            "declare -a cmds=(pytest ')' \"$(echo x)\")",
+            "commands=(pytest",
+        ] {
+            assert_eq!(classify_command(cmd, &cfg), Classification::Light, "{cmd}");
+        }
+        assert_eq!(
+            classify_command("commands=(pytest); (cargo test)", &cfg),
+            Classification::Heavy
+        );
+    }
+
+    #[test]
+    fn extra_heavy_respects_tool_exclusions() {
+        let mut cfg = default_hook_config();
+        for (program, cmd) in [
+            ("ninja", "ninja -n"),
+            ("ninja", "ninja -C out -t targets"),
+            ("gradle", "gradle --dry-run test"),
+            ("gradlew", "./gradlew -m build"),
+            ("vitest", "npx vitest watch"),
+            ("webpack", "webpack serve"),
+            ("tsc", "tsc -w"),
+            ("npm run", "npm run test:watch"),
+            ("make", "make test-watch"),
+            ("turbo", "turbo run dev"),
+            ("nx", "nx run-many --target=serve"),
+        ] {
+            cfg.extra_heavy = vec![program.to_owned()];
+            assert_eq!(classify_command(cmd, &cfg), Classification::Light, "{cmd}");
+        }
+        cfg.extra_heavy = vec!["npm run".to_owned()];
+        let custom = "npm run e2e -- --profile dev";
+        assert_eq!(classify_command(custom, &cfg), Classification::Heavy);
     }
 
     #[test]
