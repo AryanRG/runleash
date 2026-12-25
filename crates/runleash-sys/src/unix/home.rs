@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{Access, AtFlags, CWD, accessat};
 
 use crate::unix::spawn::set_nonblocking;
 
@@ -397,6 +398,24 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Check directory write and search access without creating a probe file.
+/// Let the OS apply effective credentials, supplementary groups, ACLs and mount flags.
+pub fn check_dir_write_access(path: &Path) -> io::Result<()> {
+    check_dir_access_with(path, |dir, access, flags| {
+        accessat(CWD, dir, access, flags).map_err(io::Error::from)
+    })
+}
+
+fn check_dir_access_with(
+    path: &Path,
+    probe: impl FnOnce(&Path, Access, AtFlags) -> io::Result<()>,
+) -> io::Result<()> {
+    if !path.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    probe(path, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS)
+}
+
 /// Looks up the home directory for `uid` using `getpwuid_r(3)`.
 #[must_use]
 pub fn lookup_passwd_uid(uid: u32) -> Option<PathBuf> {
@@ -623,6 +642,28 @@ mod tests {
         dir.push(format!("runleash-home-test-{label}-{pid}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn directory_access_uses_effective_group_permissions() -> io::Result<()> {
+        let dir = unique_temp_dir("group-access");
+        for (mode, allowed) in [(0o770, true), (0o757, false), (0o555, false)] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
+            // Model a non-owner in the directory's group without changing process
+            // credentials. The kernel selects the group bits even if others get more.
+            let result = check_dir_access_with(&dir, |path, access, flags| {
+                assert_eq!(flags, AtFlags::EACCESS);
+                assert_eq!(access, Access::WRITE_OK | Access::EXEC_OK);
+                let mode = fs::metadata(path)?.permissions().mode();
+                if mode & 0o030 == 0o030 {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            });
+            assert_eq!(result.is_ok(), allowed, "mode {mode:o}");
+        }
+        fs::remove_dir(dir)
     }
 
     #[test]

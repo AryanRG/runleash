@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::classify::{Classification, classify_command};
-use crate::lexer::shell_quote_single;
+use crate::lexer::{shell_quote_if_needed, shell_quote_single};
 
 /// Maximum accepted stdin payload size for `runleash hook pre-tool-use` (1 MiB, section 3.8.2).
 pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
@@ -42,6 +42,32 @@ impl HookAgent {
 pub struct PreToolUseBashEvent {
     pub command: String,
     pub cwd: Option<String>,
+}
+
+/// Global configuration flags to preserve in the suggested `runleash run` command.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WrapperOptions<'a> {
+    pub config: Option<&'a str>,
+    pub no_global_config: bool,
+    pub no_project_config: bool,
+}
+
+impl WrapperOptions<'_> {
+    fn wrap(self, command: &str) -> String {
+        let mut wrapper = String::from("runleash");
+        if let Some(path) = self.config {
+            wrapper.push_str(" --config=");
+            wrapper.push_str(&shell_quote_if_needed(path));
+        } else if self.no_global_config {
+            wrapper.push_str(" --no-global-config");
+        }
+        if self.no_project_config {
+            wrapper.push_str(" --no-project-config");
+        }
+        wrapper.push_str(" run --shell -- ");
+        wrapper.push_str(&shell_quote_single(command));
+        wrapper
+    }
 }
 
 /// Evaluation outcome of a `PreToolUse` hook event.
@@ -178,9 +204,14 @@ pub fn parse_pre_tool_use_input(
 /// Never emits `allow` (invariant H1).
 #[must_use]
 pub fn format_steer_deny_json(command: &str) -> Vec<u8> {
-    let quoted = shell_quote_single(command);
+    steer_response(&WrapperOptions::default().wrap(command))
+}
+
+fn steer_response(wrapper: &str) -> Vec<u8> {
     let reason = format!(
-        "Heavy command. Run it through the shared queue instead: runleash run --shell -- {quoted}. It may wait for a slot, so use a long tool timeout or run it in the background. Do not start it twice."
+        "Heavy command. Run it through the shared queue instead: {wrapper}. \
+         It may wait for a slot, so use a long tool timeout or run it in the background. \
+         Do not start it twice."
     );
     let payload = SteerOutput {
         hook_specific_output: SteerSpecificOutput {
@@ -197,10 +228,11 @@ pub fn format_steer_deny_json(command: &str) -> Vec<u8> {
 /// Never emits a `permissionDecision`.
 #[must_use]
 pub fn format_claude_observe_json(command: &str) -> Vec<u8> {
-    let quoted = shell_quote_single(command);
-    let context = format!(
-        "runleash: this looks like a heavy command. Prefer: runleash run --shell -- {quoted}"
-    );
+    observe_response(&WrapperOptions::default().wrap(command))
+}
+
+fn observe_response(wrapper: &str) -> Vec<u8> {
+    let context = format!("runleash: this looks like a heavy command. Prefer: {wrapper}");
     let payload = ClaudeObserveOutput {
         hook_specific_output: ClaudeObserveSpecificOutput {
             hook_event_name: "PreToolUse",
@@ -227,6 +259,17 @@ pub fn evaluate_event(
     agent: HookAgent,
     config: &HookConfig,
 ) -> HookOutcome {
+    evaluate_event_with_options(event, agent, config, WrapperOptions::default())
+}
+
+/// Evaluates a hook event while retaining the caller's configuration selection.
+#[must_use]
+pub fn evaluate_event_with_options(
+    event: PreToolUseBashEvent,
+    agent: HookAgent,
+    config: &HookConfig,
+    options: WrapperOptions<'_>,
+) -> HookOutcome {
     if config.mode == HookMode::Off {
         return HookOutcome::Silent;
     }
@@ -238,7 +281,7 @@ pub fn evaluate_event(
     match config.mode {
         HookMode::Off => HookOutcome::Silent,
         HookMode::Steer => {
-            let response = format_steer_deny_json(&event.command);
+            let response = steer_response(&options.wrap(&event.command));
             HookOutcome::Deny {
                 command: event.command,
                 cwd: event.cwd,
@@ -247,7 +290,7 @@ pub fn evaluate_event(
         }
         HookMode::Observe => {
             let response = match agent {
-                HookAgent::Claude => Some(format_claude_observe_json(&event.command)),
+                HookAgent::Claude => Some(observe_response(&options.wrap(&event.command))),
                 HookAgent::Codex => None,
             };
             HookOutcome::Observe {

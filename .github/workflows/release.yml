@@ -17,9 +17,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
     outputs:
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
+      commit: ${{ steps.ci.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,6 +44,27 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful CI for the tagged commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          test "$commit" = "$(git rev-parse HEAD)"
+          # PR runs can test a synthetic merge. Check the latest push run for this commit.
+          runs=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+            -f event=push -f head_sha="$commit" -f per_page=1)
+          if ! jq -e --arg sha "$commit" '
+            .workflow_runs[0] | .head_sha == $sha and .event == "push"
+              and .status == "completed" and .conclusion == "success"
+          ' <<<"$runs" >/dev/null; then
+            echo "error: no successful push CI run for tagged commit ${commit}" >&2
+            exit 1
+          fi
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [verify-tag]
@@ -68,6 +91,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
           persist-credentials: false
 
       - name: Install musl-tools
@@ -206,6 +230,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -257,9 +282,15 @@ jobs:
           TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
           set -euo pipefail
+          tagged=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha')
+          if [ "$tagged" != "$(git rev-parse HEAD)" ]; then
+            echo "error: tag ${TAG} changed after CI verification" >&2
+            exit 1
+          fi
           gh release create "$TAG" \
             dist/runleash-*.tar.gz \
             dist/SHA256SUMS \
+            --verify-tag \
             --draft \
             --title "runleash ${TAG}" \
             --notes-file release-notes.md

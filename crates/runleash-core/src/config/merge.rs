@@ -124,8 +124,32 @@ pub fn merge_configs(
     Ok(resolved.config)
 }
 
+/// Resolve from the smallest memory scope. Keep half the scope undivided until
+/// the global slot count is known, even when the automatic cap loses a few bytes.
+pub fn resolve_config_for_ram(
+    ram_bytes: u64,
+    global: Option<(&Path, &RawGlobalConfig)>,
+    project: Option<(&Path, &RawProjectConfig)>,
+    env: &EnvOverrides,
+    flags: &FlagOverrides,
+    home_dir: Option<&Path>,
+) -> Result<ResolvedConfig, ConfigError> {
+    resolve_layers(
+        Config::defaults_for_ram_bytes(ram_bytes),
+        ram_bytes / 2,
+        global,
+        project,
+        env,
+        flags,
+        home_dir,
+    )
+}
+
 /// Resolves effective configuration across all five precedence layers with full provenance
 /// tracking, `~` expansion, project-env gating, and `[policy]` ceiling enforcement.
+///
+/// A caller supplying custom defaults provides an aggregate budget of slots times
+/// the per-slot cap. Use [`resolve_config_for_ram`] when the scope total is available.
 pub fn resolve_config(
     defaults: &Config,
     global: Option<(&Path, &RawGlobalConfig)>,
@@ -134,14 +158,37 @@ pub fn resolve_config(
     flags: &FlagOverrides,
     home_dir: Option<&Path>,
 ) -> Result<ResolvedConfig, ConfigError> {
-    let mut config = defaults.clone();
+    let budget = defaults
+        .run
+        .memory_bytes
+        .saturating_mul(defaults.slots.count as u64);
+    resolve_layers(
+        defaults.clone(),
+        budget,
+        global,
+        project,
+        env,
+        flags,
+        home_dir,
+    )
+}
+
+fn resolve_layers(
+    mut config: Config,
+    budget: u64,
+    global: Option<(&Path, &RawGlobalConfig)>,
+    project: Option<(&Path, &RawProjectConfig)>,
+    env: &EnvOverrides,
+    flags: &FlagOverrides,
+    home_dir: Option<&Path>,
+) -> Result<ResolvedConfig, ConfigError> {
     let mut sources = ConfigSources::default();
     let mut warnings = Vec::new();
 
     // Layer 2: Global config file.
     if let Some((path, raw)) = global {
         let src = ConfigSource::GlobalFile(path.to_path_buf());
-        apply_global_layer(&mut config, &mut sources, raw, &src, home_dir)?;
+        apply_global_layer(&mut config, &mut sources, raw, &src, home_dir, budget)?;
     }
 
     // Layer 3: Project config file.
@@ -183,6 +230,7 @@ fn apply_global_layer(
     raw: &RawGlobalConfig,
     src: &ConfigSource,
     home_dir: Option<&Path>,
+    budget: u64,
 ) -> Result<(), ConfigError> {
     if let Some(v) = raw.version {
         config.version = v;
@@ -191,6 +239,13 @@ fn apply_global_layer(
 
     if let Some(slots) = &raw.slots {
         if let Some(count) = slots.count {
+            let Some(memory_bytes) = budget.checked_div(count as u64) else {
+                return Err(ConfigError::InvalidValue {
+                    key: "slots.count".to_owned(),
+                    message: "slot count must be positive".to_owned(),
+                });
+            };
+            config.run.memory_bytes = memory_bytes;
             config.slots.count = count;
             sources.slots_count = src.clone();
         }
@@ -649,6 +704,34 @@ mod tests {
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn default_memory_splits_half_the_scope_across_configured_slots() {
+        let global = parse_global_toml("[slots]\ncount = 4").unwrap();
+        let resolved = resolve_config(
+            &Config::defaults_for_ram_bytes(8 * GIB),
+            Some((Path::new("global.toml"), &global)),
+            None,
+            &EnvOverrides::default(),
+            &FlagOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.config.run.memory_bytes, GIB);
+        assert_eq!(resolved.sources.run_memory, ConfigSource::Default);
+
+        // The automatic three-slot cap would lose a byte when multiplied back up.
+        let exact = resolve_config_for_ram(
+            20 * GIB,
+            Some((Path::new("global.toml"), &global)),
+            None,
+            &EnvOverrides::default(),
+            &FlagOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(exact.config.run.memory_bytes, 10 * GIB / 4);
+    }
 
     #[test]
     fn every_config_key_tracks_default_and_global_source() {

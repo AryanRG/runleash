@@ -183,7 +183,26 @@ pub fn lex_simple_commands(input: &str) -> Option<Vec<SimpleCommand>> {
             }
         }
 
-        let word = lex_word(input, &mut pos)?;
+        let mut word = lex_word(input, &mut pos)?;
+        // Bash array literals are a single assignment, even after `declare -a`.
+        // A separate `(` still starts a subshell.
+        if bytes.get(pos) == Some(&b'(')
+            && !word.any_quoted
+            && word
+                .text
+                .strip_suffix("+=")
+                .or_else(|| word.text.strip_suffix('='))
+                .is_some_and(is_valid_shell_var_name)
+        {
+            let start = pos;
+            pos += 1;
+            scan_balanced_parens(input, &mut pos, 0)?;
+            word.text.push_str(&input[start..pos]);
+            if current.words.is_empty() && expect_redir == RedirExpect::None {
+                current.assignments.push(word.text);
+                continue;
+            }
+        }
         push_lexed_word(word, &mut current, &mut expect_redir, &mut pending_heredocs)?;
     }
 }

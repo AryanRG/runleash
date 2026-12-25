@@ -13,7 +13,8 @@ use runleash_core::config::parse::{
     RawGlobalConfig, RawProjectConfig, parse_global_toml, parse_project_toml,
 };
 use runleash_core::config::{
-    Config, ConfigError, EnvOverrides, FlagOverrides, ResolvedConfig, TmpRoot, resolve_config,
+    Config, ConfigError, EnvOverrides, FlagOverrides, ResolvedConfig, TmpRoot,
+    resolve_config_for_ram,
 };
 use runleash_core::reason::{CheckVerdict, exit_code};
 use runleash_core::schema::check::CheckReport;
@@ -21,6 +22,7 @@ use runleash_core::traits::{
     CommandLine, MemoryScope, ProcInfo, ProcessTable, SlotProbe, SystemProbe,
 };
 use runleash_governor::live_runs::SlotReader;
+use runleash_governor::tmpdir::probe_tmp_root_for_disk;
 use runleash_sys::unix::home::{
     HOME_FROM_ENV_DEGRADED, PathResolveError, ResolvedHome, ResolvedPaths, StateDirSource,
     lookup_home, resolve_paths,
@@ -102,12 +104,11 @@ pub fn execute(cli: &Cli, args: &CheckArgs) -> i32 {
 
     emit_warnings(cli.quiet, &loaded.warnings);
 
-    let mut watch_paths = vec![loaded.cwd.clone()];
-    if let Some(ancestor) = nearest_existing_ancestor(&loaded.state_dir) {
-        if ancestor != loaded.cwd {
-            watch_paths.push(ancestor);
-        }
-    }
+    let watch_paths = watched_disk_paths(
+        &loaded.cwd,
+        &loaded.state_dir,
+        &loaded.resolved.config.run.tmp_root,
+    );
 
     let target = match args.target {
         CheckForArg::Agent => CheckFor::Agent,
@@ -560,6 +561,19 @@ fn extract_script_target(args: &[OsString], is_shell: bool) -> Option<&OsStr> {
     None
 }
 
+pub(super) fn watched_disk_paths(cwd: &Path, state: &Path, tmp_root: &TmpRoot) -> Vec<PathBuf> {
+    let mut paths = vec![cwd.to_path_buf()];
+    let tmp = probe_tmp_root_for_disk(tmp_root);
+    for path in std::iter::once(state).chain(tmp.as_deref()) {
+        if let Some(ancestor) = nearest_existing_ancestor(path) {
+            if !paths.contains(&ancestor) {
+                paths.push(ancestor);
+            }
+        }
+    }
+    paths
+}
+
 fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut current = Some(path);
     while let Some(dir) = current {
@@ -700,10 +714,9 @@ fn load_check_context(
         }
     };
     let ram_bytes = smallest_scope_total(&scopes).unwrap_or(FALLBACK_RAM_BYTES);
-    let defaults = Config::defaults_for_ram_bytes(ram_bytes);
 
-    let resolved = match resolve_config(
-        &defaults,
+    let resolved = match resolve_config_for_ram(
+        ram_bytes,
         raw_global.as_ref().map(|(p, c)| (p.as_path(), c)),
         raw_project.as_ref().map(|(p, c)| (p.as_path(), c)),
         &env_overrides,
@@ -1091,6 +1104,34 @@ mod tests {
                 .iter()
                 .any(|r| r.code == CheckReason::NoFreeSlot)
         );
+    }
+
+    #[test]
+    fn configured_temp_volume_can_hold_a_run_before_state_exists() {
+        let root = TempDir::new().unwrap();
+        let tmp = root.path().join("tmp");
+        fs::create_dir(&tmp).unwrap();
+        let mut config = Config::defaults_for_ram_bytes(16 * GIB);
+        config.run.tmp_root = TmpRoot::Path(tmp.clone());
+        let state = root.path().join("state");
+        let paths = watched_disk_paths(root.path(), &state, &config.run.tmp_root);
+        let mut system = FakeSystemProbe::new(vec![healthy_host_scope()], 100 * GIB);
+        let resolved_tmp = tmp.canonicalize().unwrap();
+        system.disk_free_by_path.insert(resolved_tmp, GIB);
+        let report = run_check_with_probes(
+            vec![healthy_host_scope()],
+            &system,
+            &ZeroSlotProbe,
+            &FakeProcessTable::new(),
+            &config,
+            CheckFor::Run,
+            &paths,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(report.verdict, CheckVerdict::Hold);
+        assert_eq!(report.readings.disk_free_bytes, Some(GIB));
+        assert!(!state.exists());
     }
 
     #[test]

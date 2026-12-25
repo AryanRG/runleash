@@ -67,7 +67,7 @@ fn exit_code_to_process(code: i32) -> ExitCode {
 /// - Takes the hook path iff `hook` is reached and the immediately following token
 ///   is NOT `print-config`, `--help`, or `-h`.
 pub(crate) fn is_hook_pre_tool_use_invocation<S: AsRef<OsStr>>(args: &[S]) -> bool {
-    let mut iter = args.iter().skip(1);
+    let mut iter = args.iter().skip(1).peekable();
     while let Some(arg) = iter.next() {
         let os = arg.as_ref();
         let bytes = os.as_encoded_bytes();
@@ -78,9 +78,19 @@ pub(crate) fn is_hook_pre_tool_use_invocation<S: AsRef<OsStr>>(args: &[S]) -> bo
 
         if bytes.len() > 1 && bytes[0] == b'-' {
             if bytes == b"--config" || bytes == b"--color" {
-                // Consume the global option's value so a filename like `hook` is not
-                // mistaken for a subcommand.
-                let _ = iter.next();
+                // A file named `hook` is valid in `--config hook check`. The pair
+                // `hook pre-tool-use` can only be a hook with a missing option value.
+                if let Some(value) = iter.next() {
+                    if value.as_ref() == OsStr::new("--") {
+                        return false;
+                    }
+                    let next: Option<&OsStr> = iter.peek().copied().map(AsRef::as_ref);
+                    if value.as_ref() == OsStr::new("hook")
+                        && next == Some(OsStr::new("pre-tool-use"))
+                    {
+                        return true;
+                    }
+                }
             }
             continue;
         }

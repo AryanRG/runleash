@@ -9,24 +9,19 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use runleash_core::config::parse::{parse_global_toml, parse_project_toml};
-use runleash_core::config::{
-    Config, EnvOverrides, FlagOverrides, HookConfig, TmpRoot, resolve_config,
-};
+use runleash_core::config::{FlagOverrides, TmpRoot};
 use runleash_core::reason::exit_code;
 use runleash_core::traits::FileId;
-use runleash_hook::{HookAgent, HookOutcome, MAX_HOOK_STDIN_BYTES};
-use runleash_sys::unix::home::{
-    PathResolveError, ResolvedHome, ResolvedPaths, effective_uid, lookup_home, resolve_paths,
+use runleash_hook::{
+    HookAgent, HookOutcome, MAX_HOOK_STDIN_BYTES, WrapperOptions, evaluate_event_with_options,
 };
+use runleash_sys::unix::home::{check_dir_write_access, effective_uid};
 use serde_json::json;
 
 use crate::cli::{Cli, Command, HookAgentArg, HookArgs, HookSubcommand};
-use crate::commands::config::discover_project_config;
+use crate::commands::config::validate_tmp_root_access;
+use crate::commands::run::{load_run_config, resolve_cwd, resolve_run_paths};
 use crate::render::hook::{PrintConfigInfo, format_print_config_json, format_print_config_notes};
-
-/// Fallback RAM size used when resolving `[hook]` / `run.tmp_root` config.
-const FALLBACK_RAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Maximum size of `<state>/hook/events.jsonl` before rotation (1 MiB, section 3.3.3).
 const OBSERVE_LOG_ROTATE_BYTES: u64 = 1024 * 1024;
@@ -54,10 +49,10 @@ pub fn run_pre_tool_use_raw(raw_args: &[OsString]) -> Result<Option<Vec<u8>>, St
 
     let parsed = Cli::try_parse_from(raw_args)
         .map_err(|err| sanitize_one_line(&format!("invalid arguments ({:?})", err.kind())))?;
-    let agent_arg = match parsed.command {
+    let agent_arg = match &parsed.command {
         Command::Hook(HookArgs {
             command: HookSubcommand::PreToolUse { agent },
-        }) => agent,
+        }) => *agent,
         _ => return Err("not a pre-tool-use invocation".to_owned()),
     };
 
@@ -80,32 +75,49 @@ pub fn run_pre_tool_use_raw(raw_args: &[OsString]) -> Result<Option<Vec<u8>>, St
         return Ok(None);
     };
 
-    let env_state_dir = std::env::var_os("RUNLEASH_STATE_DIR");
-    let env_config = std::env::var_os("RUNLEASH_CONFIG");
-
-    let paths = match resolve_paths(
-        parsed.config.as_deref(),
-        parsed.no_global_config,
-        env_state_dir.as_deref(),
-        env_config.as_deref(),
-        lookup_home_for_hook,
-    ) {
-        Ok(p) => p,
-        // Section 3.7.3 step 5: when home is unavailable, the hook stays silent and exits 0.
-        Err(PathResolveError::HomeUnavailable(_)) => return Ok(None),
-        Err(err) => return Err(sanitize_one_line(&err.to_string())),
+    let Ok(mut paths) = resolve_run_paths(&parsed) else {
+        return Ok(None);
+    };
+    let Ok(cwd) = resolve_cwd(event.cwd.as_deref().map(Path::new)) else {
+        return Ok(None);
     };
 
-    let hook_config = load_hook_config(&paths)?;
+    // The suggested wrapper starts in the event directory, which can differ
+    // from the hook process's own working directory.
+    if let Some(path) = &mut paths.global_config {
+        if path.is_relative() && !path.as_os_str().is_empty() {
+            *path = cwd.join(path.as_path());
+        }
+    }
+    let Ok(resolved) = load_run_config(&parsed, &paths, &cwd, &FlagOverrides::default()) else {
+        return Ok(None);
+    };
+    // The wrapper runs under the same config selection as this hook. Avoid
+    // suggesting a lossy path if an explicit filename cannot be quoted as UTF-8.
+    let config = parsed.config.as_deref().and_then(Path::to_str);
+    if parsed.config.is_some() && config.is_none() {
+        return Ok(None);
+    }
+    let options = WrapperOptions {
+        config,
+        no_global_config: parsed.no_global_config,
+        no_project_config: parsed.no_project_config,
+    };
     let agent = to_hook_agent(agent_arg);
-
-    let outcome = runleash_hook::evaluate_event(event, agent, &hook_config);
+    let outcome = evaluate_event_with_options(event, agent, &resolved.config.hook, options);
 
     match outcome {
         HookOutcome::Silent => Ok(None),
         HookOutcome::Deny { response, .. } => {
-            // Section 3.8.6: before denying, verify `state_dir` is usable without creating it.
+            // Preflight both directories without creating anything (section 3.8.6).
             if !can_use_state_dir(&paths.state_dir) {
+                return Ok(None);
+            }
+            let mut tmp_root = resolved.config.run.tmp_root;
+            if let TmpRoot::Path(path) = &mut tmp_root {
+                *path = cwd.join(path.as_path());
+            }
+            if validate_tmp_root_access(&tmp_root).is_err() {
                 return Ok(None);
             }
             Ok(Some(response))
@@ -122,24 +134,11 @@ pub fn run_pre_tool_use_raw(raw_args: &[OsString]) -> Result<Option<Vec<u8>>, St
 }
 
 fn execute_print_config(cli: &Cli, agent: HookAgentArg) -> i32 {
-    let env_state_dir = std::env::var_os("RUNLEASH_STATE_DIR");
-    let env_config = std::env::var_os("RUNLEASH_CONFIG");
-
-    let paths = match resolve_paths(
-        cli.config.as_deref(),
-        cli.no_global_config,
-        env_state_dir.as_deref(),
-        env_config.as_deref(),
-        lookup_home_for_hook,
-    ) {
-        Ok(p) => p,
+    let paths = match resolve_run_paths(cli) {
+        Ok(paths) => paths,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "runleash: {err}");
-            return match err {
-                PathResolveError::ConflictingConfigFlags
-                | PathResolveError::RelativeStateDir(_) => exit_code::USAGE,
-                PathResolveError::HomeUnavailable(_) => exit_code::INTERNAL,
-            };
+            let _ = writeln!(io::stderr(), "runleash: {}", err.message());
+            return err.exit_code();
         }
     };
 
@@ -154,15 +153,14 @@ fn execute_print_config(cli: &Cli, agent: HookAgentArg) -> i32 {
         }
     };
 
-    let effective_tmp_root = match load_effective_tmp_root(cli, &paths, &cwd) {
-        Ok(root) => root,
-        Err((code, msg)) => {
-            let _ = writeln!(io::stderr(), "runleash: {msg}");
-            return code;
+    let resolved = match load_run_config(cli, &paths, &cwd, &FlagOverrides::default()) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "runleash: {}", err.message());
+            return err.exit_code();
         }
     };
-
-    let resolved_tmp_root = resolve_sandbox_tmp_root(&effective_tmp_root);
+    let resolved_tmp_root = resolve_sandbox_tmp_root(&resolved.config.run.tmp_root);
 
     let current_exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -230,133 +228,6 @@ fn execute_print_config(cli: &Cli, agent: HookAgentArg) -> i32 {
     exit_code::OK
 }
 
-fn load_hook_config(paths: &ResolvedPaths) -> Result<HookConfig, String> {
-    let defaults = Config::defaults_for_ram_bytes(FALLBACK_RAM_BYTES);
-
-    let raw_global = match &paths.global_config {
-        Some(path) => match read_config_file(path, paths.global_config_source.is_explicit()) {
-            Ok(Some(content)) => {
-                let parsed = parse_global_toml(&content).map_err(|err| {
-                    sanitize_one_line(&format!("{}: {err}", path.to_string_lossy()))
-                })?;
-                Some((path.clone(), parsed))
-            }
-            Ok(None) => None,
-            Err((_, msg)) => return Err(sanitize_one_line(&msg)),
-        },
-        None => None,
-    };
-
-    let resolved = resolve_config(
-        &defaults,
-        raw_global.as_ref().map(|(p, c)| (p.as_path(), c)),
-        None,
-        &EnvOverrides::default(),
-        &FlagOverrides::default(),
-        paths.home.as_ref().map(|h| h.path.as_path()),
-    )
-    .map_err(|err| sanitize_one_line(&err.to_string()))?;
-
-    Ok(resolved.config.hook)
-}
-
-fn load_effective_tmp_root(
-    cli: &Cli,
-    paths: &ResolvedPaths,
-    cwd: &Path,
-) -> Result<TmpRoot, (i32, String)> {
-    let raw_global = match &paths.global_config {
-        Some(path) => match read_config_file(path, paths.global_config_source.is_explicit())? {
-            Some(content) => {
-                let parsed = parse_global_toml(&content).map_err(|err| {
-                    (
-                        exit_code::USAGE,
-                        format!("{}: {err}", path.to_string_lossy()),
-                    )
-                })?;
-                Some((path.clone(), parsed))
-            }
-            None => None,
-        },
-        None => None,
-    };
-
-    let project_path = if cli.no_project_config {
-        None
-    } else {
-        discover_project_config(cwd, paths.global_config.as_deref())
-    };
-
-    let raw_project = match &project_path {
-        Some(path) => match read_config_file(path, true)? {
-            Some(content) => {
-                let parsed = parse_project_toml(&content).map_err(|err| {
-                    (
-                        exit_code::USAGE,
-                        format!("{}: {err}", path.to_string_lossy()),
-                    )
-                })?;
-                Some((path.clone(), parsed))
-            }
-            None => None,
-        },
-        None => None,
-    };
-
-    let defaults = Config::defaults_for_ram_bytes(FALLBACK_RAM_BYTES);
-    let resolved = resolve_config(
-        &defaults,
-        raw_global.as_ref().map(|(p, c)| (p.as_path(), c)),
-        raw_project.as_ref().map(|(p, c)| (p.as_path(), c)),
-        &EnvOverrides::default(),
-        &FlagOverrides::default(),
-        paths.home.as_ref().map(|h| h.path.as_path()),
-    )
-    .map_err(|err| (exit_code::USAGE, err.to_string()))?;
-
-    Ok(resolved.config.run.tmp_root)
-}
-
-fn read_config_file(path: &Path, must_exist: bool) -> Result<Option<String>, (i32, String)> {
-    if path.as_os_str().is_empty() {
-        return Err((exit_code::USAGE, "config path must not be empty".to_owned()));
-    }
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if must_exist {
-                Err((
-                    exit_code::USAGE,
-                    format!("config file not found: {}", path.to_string_lossy()),
-                ))
-            } else {
-                Ok(None)
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => Err((
-            exit_code::USAGE,
-            format!(
-                "config file `{}` is not valid UTF-8",
-                path.to_string_lossy()
-            ),
-        )),
-        Err(err) if err.kind() == io::ErrorKind::IsADirectory || path.is_dir() => Err((
-            exit_code::USAGE,
-            format!(
-                "config path `{}` is a directory, expected a file",
-                path.to_string_lossy()
-            ),
-        )),
-        Err(err) => Err((
-            exit_code::INTERNAL,
-            format!(
-                "failed to read config file `{}`: {err}",
-                path.to_string_lossy()
-            ),
-        )),
-    }
-}
-
 /// Checks whether `runleash run` could use `state_dir` without creating any directories
 /// or files (section 3.8.6).
 ///
@@ -365,21 +236,19 @@ fn read_config_file(path: &Path, must_exist: bool) -> Result<Option<String>, (i3
 ///   writable directory.
 #[must_use]
 pub(crate) fn can_use_state_dir(state_dir: &Path) -> bool {
-    let euid = effective_uid();
-
     match fs::symlink_metadata(state_dir) {
-        Ok(_) => match fs::metadata(state_dir) {
-            Ok(meta) => meta.is_dir() && meta.uid() == euid && (meta.mode() & 0o300) == 0o300,
-            Err(_) => false,
-        },
+        Ok(meta) => {
+            let owned = meta.is_dir() && meta.uid() == effective_uid();
+            owned && check_dir_write_access(state_dir).is_ok()
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut cursor = state_dir.parent();
             while let Some(ancestor) = cursor {
                 if ancestor.as_os_str().is_empty() {
                     return false;
                 }
-                match fs::metadata(ancestor) {
-                    Ok(meta) => return is_dir_writable_by_euid(&meta, euid),
+                match check_dir_write_access(ancestor) {
+                    Ok(()) => return true,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         cursor = ancestor.parent();
                     }
@@ -389,21 +258,6 @@ pub(crate) fn can_use_state_dir(state_dir: &Path) -> bool {
             false
         }
         Err(_) => false,
-    }
-}
-
-#[must_use]
-fn is_dir_writable_by_euid(meta: &fs::Metadata, euid: u32) -> bool {
-    if !meta.is_dir() {
-        return false;
-    }
-    let mode = meta.mode();
-    if meta.uid() == euid {
-        (mode & 0o300) == 0o300
-    } else if euid == 0 {
-        true
-    } else {
-        (mode & 0o003) == 0o003
     }
 }
 
@@ -617,24 +471,20 @@ fn resolve_auto_tmp_root() -> PathBuf {
 
 #[cfg(not(target_os = "macos"))]
 fn resolve_auto_tmp_root() -> PathBuf {
-    let euid = effective_uid();
     let mounts = read_linux_mounts();
 
     for raw in [Path::new("/tmp"), Path::new("/var/tmp")] {
         let resolved = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-        if let Ok(meta) = fs::metadata(&resolved) {
-            if is_dir_writable_by_euid(&meta, euid) && !is_memory_backed_mount(&resolved, &mounts) {
-                return resolved;
-            }
+        let in_memory = is_memory_backed_mount(&resolved, &mounts);
+        if !in_memory && check_dir_write_access(&resolved).is_ok() {
+            return resolved;
         }
     }
 
     let fallback_tmp =
         fs::canonicalize(Path::new("/tmp")).unwrap_or_else(|_| PathBuf::from("/tmp"));
-    if let Ok(meta) = fs::metadata(&fallback_tmp) {
-        if is_dir_writable_by_euid(&meta, euid) {
-            return fallback_tmp;
-        }
+    if check_dir_write_access(&fallback_tmp).is_ok() {
+        return fallback_tmp;
     }
 
     let std_tmp = std::env::temp_dir();
@@ -703,36 +553,6 @@ fn is_memory_backed_mount(target: &Path, mounts: &[(PathBuf, String)]) -> bool {
     }
 
     matches!(best_fstype, Some("tmpfs" | "ramfs"))
-}
-
-fn lookup_home_for_hook() -> io::Result<ResolvedHome> {
-    #[cfg(feature = "test-hooks")]
-    {
-        if let Some(mode) = std::env::var_os("RUNLEASH_TEST_HOME_MODE") {
-            let mode_str = mode.to_string_lossy();
-            let env_home = std::env::var_os("HOME");
-            if mode_str == "fail" {
-                return runleash_sys::unix::home::lookup_home_with(
-                    999_999,
-                    |_| None,
-                    None,
-                    runleash_sys::unix::home::GETENT_TIMEOUT,
-                    None,
-                );
-            }
-            if mode_str == "env_only" {
-                return runleash_sys::unix::home::lookup_home_with(
-                    999_999,
-                    |_| None,
-                    None,
-                    runleash_sys::unix::home::GETENT_TIMEOUT,
-                    env_home.as_deref(),
-                );
-            }
-        }
-    }
-
-    lookup_home()
 }
 
 const fn to_hook_agent(agent: HookAgentArg) -> HookAgent {
@@ -843,6 +663,11 @@ mod tests {
         // Existing writable dir -> usable.
         fs::create_dir_all(&missing).unwrap();
         assert!(can_use_state_dir(&missing));
+
+        // The governor requires a real state directory even if a symlink's target is writable.
+        let link = tmp.path().join("state-link");
+        symlink(&missing, &link).unwrap();
+        assert!(!can_use_state_dir(&link));
 
         // Existing read-only dir -> unusable.
         fs::set_permissions(&missing, fs::Permissions::from_mode(0o500)).unwrap();
