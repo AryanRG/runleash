@@ -1404,3 +1404,69 @@ fn reaper_config_keep_protects_path_regardless_of_home_env() {
     assert_eq!(item.decision, PruneDecision::Keep);
     assert!(has_reason(item, PruneReason::Kept));
 }
+
+#[test]
+fn reaper_cli_git_inspector_verifies_subdir_and_scans_rewritten_refs() {
+    use runleash_core::traits::GitInspector;
+    use runleash_prune::git::CliGitInspector;
+    use runleash_sys::unix::flock::current_euid;
+    use runleash_sys::unix::safe_fs::UnixSafeFs;
+
+    let env = TestEnv::new().expect("create test env");
+    let (_, main_repo) = init_repo_with_origin(env.root_dir());
+    let subdir = main_repo.join("nested").join("pkg");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(subdir.join("tracked.txt"), b"tracked\n").unwrap();
+    git_cmd(&main_repo, &["add", "nested/pkg/tracked.txt"]);
+    git_cmd(&main_repo, &["commit", "-m", "add nested tracked file"]);
+
+    // Verify `CliGitInspector::verified_repo` works when given a subdirectory path directly
+    // (previously looked up `&resolved.path` instead of `&id.worktree_root`).
+    let inspector = CliGitInspector::new(UnixSafeFs, current_euid());
+    assert!(
+        inspector
+            .tracks_files_in(&subdir, &subdir)
+            .expect("tracks_files_in on subdir must succeed")
+    );
+
+    // Create a `refs/rewritten/demo` ref pointing at a commit not reachable from any branch/tag/remote,
+    // and verify `status` + `unprotected_tips` include it.
+    let wt_dir = env.root_dir().join("wt-rewritten");
+    git_cmd(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_dir.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::write(wt_dir.join("ephemeral.txt"), b"rewrite\n").unwrap();
+    git_cmd(&wt_dir, &["add", "ephemeral.txt"]);
+    git_cmd(&wt_dir, &["commit", "-m", "ephemeral commit"]);
+    let ephemeral_oid = git_cmd(&wt_dir, &["rev-parse", "HEAD"]).trim().to_owned();
+    git_cmd(
+        &wt_dir,
+        &["update-ref", "refs/rewritten/demo", &ephemeral_oid],
+    );
+    // Reset HEAD back to main so `ephemeral_oid` is only referenced by `refs/rewritten/demo` and reflog.
+    git_cmd(&wt_dir, &["reset", "--hard", "HEAD~1"]);
+
+    let status = inspector.status(&wt_dir).expect("status on worktree");
+    assert!(
+        status
+            .worktree_refs
+            .iter()
+            .any(|(name, oid)| name == "refs/rewritten/demo" && oid.as_str() == ephemeral_oid),
+        "expected refs/rewritten/demo in worktree_refs, got: {:?}",
+        status.worktree_refs
+    );
+    let unprotected = inspector
+        .unprotected_tips(&wt_dir)
+        .expect("unprotected_tips on worktree");
+    assert!(
+        unprotected.iter().any(|oid| oid.as_str() == ephemeral_oid),
+        "expected ephemeral commit in unprotected_tips: {unprotected:?}"
+    );
+}

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runleash_core::paths::{
     PathMatchOptions, chain_contains, components_inside, is_inside_for_deletion,
-    is_inside_for_protection, relative_components,
+    is_inside_for_protection, path_components_inside, relative_components,
 };
 use runleash_core::reason::{ArtifactKind, PruneDecision, PruneReason};
 use runleash_core::schema::PRUNE_SCHEMA_V1;
@@ -426,14 +426,21 @@ where
     // 3. First discovery pass over requested roots: find worktree roots, artifacts,
     //    custom Cargo target-dirs, and leftover `.runleash-trash-*` directories.
     let mut discovery = DiscoveryState::default();
+    let mut enclosing_repo_errors: HashMap<PathBuf, String> = HashMap::new();
     for (root_res, root_dir) in &open_roots {
         // Also check if this scan root sits inside an enclosing repository above it.
-        if let Ok(Some(enclosing)) =
-            find_and_verify_fs_identity(fs, &root_res.path, options.current_uid)
-        {
-            discovery
-                .enclosing_repo_roots
-                .insert(enclosing.worktree_root);
+        // Any identity verification failure (submodule, forged/symlink .git, wrong owner)
+        // must fail closed for all candidates under this root.
+        match find_and_verify_fs_identity(fs, &root_res.path, options.current_uid) {
+            Ok(Some(enclosing)) => {
+                discovery
+                    .enclosing_repo_roots
+                    .insert(enclosing.worktree_root);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                enclosing_repo_errors.insert(root_res.path.clone(), err.to_string());
+            }
         }
         discover_in_dir(
             fs,
@@ -488,6 +495,10 @@ where
                 repo_identities.insert(repo_root.clone(), Err(err.to_string()));
             }
         }
+    }
+
+    for (root_path, err_msg) in enclosing_repo_errors {
+        repo_identities.entry(root_path).or_insert(Err(err_msg));
     }
 
     // 5. Build and resolve the dependency graph across requested roots, registered worktrees,
@@ -545,17 +556,24 @@ where
                     ));
                 }
             }
-            let resolved_uses: Vec<ResolvedHandleUse> = report
-                .uses
-                .into_iter()
-                .map(|u| {
-                    let resolved = fs.resolve(&u.path).ok();
-                    ResolvedHandleUse {
-                        handle: u,
-                        resolved,
+            let mut resolved_uses = Vec::with_capacity(report.uses.len());
+            for u in report.uses {
+                let resolved = match fs.resolve(&u.path) {
+                    Ok(r) => Some(r),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        global_check_errors.push(format!(
+                            "failed to resolve open handle path `{}`: {err}",
+                            u.path.to_string_lossy()
+                        ));
+                        None
                     }
-                })
-                .collect();
+                };
+                resolved_uses.push(ResolvedHandleUse {
+                    handle: u,
+                    resolved,
+                });
+            }
             (resolved_uses, None, critical)
         }
         Err(err) => (
@@ -717,8 +735,18 @@ struct DiscoveryState {
     artifacts: Vec<DiscoveredArtifact>,
     /// Deduplication keys for workspace `node-modules` groups `(workspace_root, lockfile)`.
     seen_nm_groups: HashSet<(PathBuf, PathBuf)>,
+    /// Deduplication keys for refused workspace `node-modules` groups by workspace root.
+    seen_refused_nm_workspaces: HashSet<PathBuf>,
+    /// Member `node_modules` paths already accounted for by a discovered workspace group.
+    seen_nm_members: HashSet<PathBuf>,
     /// Deduplication keys for single-directory artifacts by resolved path.
     seen_artifact_paths: HashSet<PathBuf>,
+}
+
+enum ClassifyOutcome {
+    NotCandidate,
+    Classified(Box<DiscoveredArtifact>),
+    AlreadyAccountedFor,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,12 +778,19 @@ fn discover_in_dir<F: SafeFs>(
 
     // Check whether this directory itself is an artifact candidate (only when not the scan root,
     // or even when the user passed the artifact directory itself as a scan root!).
-    if let Some(cand) = try_classify_artifact_dir(fs, dir_path, dir, state) {
-        if state.seen_artifact_paths.insert(cand.primary_path.clone()) {
-            state.artifacts.push(cand);
+    match try_classify_artifact_dir(fs, dir_path, dir, state) {
+        ClassifyOutcome::Classified(cand) => {
+            if state.seen_artifact_paths.insert(cand.primary_path.clone()) {
+                state.artifacts.push(*cand);
+            }
+            // Do not descend inside a matched or refused artifact looking for nested artifacts.
+            return;
         }
-        // Do not descend inside a matched or refused artifact looking for nested artifacts.
-        return;
+        ClassifyOutcome::AlreadyAccountedFor => {
+            // Already represented by its workspace group; do not emit duplicate or descend.
+            return;
+        }
+        ClassifyOutcome::NotCandidate => {}
     }
 
     let _ = (scan_root, scan_root_dir, is_scan_root);
@@ -804,7 +839,7 @@ fn try_classify_artifact_dir<F: SafeFs>(
     dir_path: &Path,
     dir: &F::Dir,
     state: &mut DiscoveryState,
-) -> Option<DiscoveredArtifact> {
+) -> ClassifyOutcome {
     let dir_name = dir_path.file_name();
     let parent_path = dir_path.parent().map(Path::to_path_buf);
 
@@ -813,28 +848,34 @@ fn try_classify_artifact_dir<F: SafeFs>(
         match outcome {
             SignatureOutcome::NotCandidate => {}
             SignatureOutcome::Match(_) | SignatureOutcome::Refused(_) => {
-                return Some(DiscoveredArtifact {
+                return ClassifyOutcome::Classified(Box::new(DiscoveredArtifact {
                     kind: ArtifactKind::Venv,
                     primary_path: dir_path.to_path_buf(),
                     member_dirs: vec![dir_path.to_path_buf()],
                     owning_project: parent_path,
                     signature: outcome,
                     workspace_root: None,
-                });
+                }));
             }
         }
     }
 
     // 2. `node_modules` (standalone or grouped workspace).
     if dir_name == Some(OsStr::new("node_modules")) {
+        if state.seen_nm_members.contains(dir_path) {
+            return ClassifyOutcome::AlreadyAccountedFor;
+        }
         match inspect_node_modules(fs, dir_path, dir) {
             Ok(NodeModulesOutcome::NotCandidate) => {}
             Ok(NodeModulesOutcome::Match(group)) => {
+                for m in &group.member_dirs {
+                    state.seen_nm_members.insert(m.clone());
+                }
                 let key = (group.workspace_root.clone(), group.lockfile.clone());
                 if !state.seen_nm_groups.insert(key) {
-                    // Already recorded as part of the workspace group.
-                    return None;
+                    return ClassifyOutcome::AlreadyAccountedFor;
                 }
+                remove_standalone_nm_members(state, &group.member_dirs);
                 let root_nm = group.workspace_root.join("node_modules");
                 let primary_path = if group.member_dirs.contains(&root_nm) {
                     root_nm
@@ -845,26 +886,72 @@ fn try_classify_artifact_dir<F: SafeFs>(
                         .cloned()
                         .unwrap_or_else(|| dir_path.to_path_buf())
                 };
-                return Some(DiscoveredArtifact {
+                return ClassifyOutcome::Classified(Box::new(DiscoveredArtifact {
                     kind: ArtifactKind::NodeModules,
                     primary_path,
                     member_dirs: group.member_dirs,
                     owning_project: Some(group.workspace_root.clone()),
                     signature: SignatureOutcome::Match(group.signature),
                     workspace_root: Some(group.workspace_root),
-                });
+                }));
+            }
+            Ok(NodeModulesOutcome::RefusedWorkspace {
+                workspace_root,
+                member_dirs,
+                reason,
+            }) => {
+                for m in &member_dirs {
+                    state.seen_nm_members.insert(m.clone());
+                }
+                if !state
+                    .seen_refused_nm_workspaces
+                    .insert(workspace_root.clone())
+                {
+                    return ClassifyOutcome::AlreadyAccountedFor;
+                }
+                remove_standalone_nm_members(state, &member_dirs);
+                let root_nm = workspace_root.join("node_modules");
+                let primary_path = if member_dirs.contains(&root_nm) {
+                    root_nm
+                } else {
+                    member_dirs
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| dir_path.to_path_buf())
+                };
+                return ClassifyOutcome::Classified(Box::new(DiscoveredArtifact {
+                    kind: ArtifactKind::NodeModules,
+                    primary_path,
+                    member_dirs,
+                    owning_project: Some(workspace_root.clone()),
+                    signature: SignatureOutcome::Refused(reason),
+                    workspace_root: Some(workspace_root),
+                }));
             }
             Ok(NodeModulesOutcome::Refused(reason)) => {
-                return Some(DiscoveredArtifact {
+                state.seen_nm_members.insert(dir_path.to_path_buf());
+                return ClassifyOutcome::Classified(Box::new(DiscoveredArtifact {
                     kind: ArtifactKind::NodeModules,
                     primary_path: dir_path.to_path_buf(),
                     member_dirs: vec![dir_path.to_path_buf()],
                     owning_project: parent_path,
                     signature: SignatureOutcome::Refused(reason),
                     workspace_root: None,
-                });
+                }));
             }
-            Err(_) => {}
+            Err(err) => {
+                state.seen_nm_members.insert(dir_path.to_path_buf());
+                return ClassifyOutcome::Classified(Box::new(DiscoveredArtifact {
+                    kind: ArtifactKind::NodeModules,
+                    primary_path: dir_path.to_path_buf(),
+                    member_dirs: vec![dir_path.to_path_buf()],
+                    owning_project: parent_path,
+                    signature: SignatureOutcome::Refused(format!(
+                        "failed to inspect node_modules: {err}"
+                    )),
+                    workspace_root: None,
+                }));
+            }
         }
     }
 
@@ -874,14 +961,14 @@ fn try_classify_artifact_dir<F: SafeFs>(
             match outcome {
                 SignatureOutcome::NotCandidate => {}
                 SignatureOutcome::Match(_) | SignatureOutcome::Refused(_) => {
-                    return Some(DiscoveredArtifact {
+                    return ClassifyOutcome::Classified(Box::new(DiscoveredArtifact {
                         kind: ArtifactKind::Cache,
                         primary_path: dir_path.to_path_buf(),
                         member_dirs: vec![dir_path.to_path_buf()],
                         owning_project: parent_path,
                         signature: outcome,
                         workspace_root: None,
-                    });
+                    }));
                 }
             }
         }
@@ -915,19 +1002,35 @@ fn try_classify_artifact_dir<F: SafeFs>(
         match outcome {
             SignatureOutcome::NotCandidate => {}
             SignatureOutcome::Match(_) | SignatureOutcome::Refused(_) => {
-                return Some(DiscoveredArtifact {
+                return ClassifyOutcome::Classified(Box::new(DiscoveredArtifact {
                     kind: ArtifactKind::CargoTarget,
                     primary_path: dir_path.to_path_buf(),
                     member_dirs: vec![dir_path.to_path_buf()],
                     owning_project: parent_path,
                     signature: outcome,
                     workspace_root: None,
-                });
+                }));
             }
         }
     }
 
-    None
+    ClassifyOutcome::NotCandidate
+}
+
+fn remove_standalone_nm_members(state: &mut DiscoveryState, member_dirs: &[PathBuf]) {
+    let mut removed_paths = Vec::new();
+    state.artifacts.retain(|existing| {
+        let should_drop = existing.kind == ArtifactKind::NodeModules
+            && existing.workspace_root.is_none()
+            && member_dirs.contains(&existing.primary_path);
+        if should_drop {
+            removed_paths.push(existing.primary_path.clone());
+        }
+        !should_drop
+    });
+    for p in removed_paths {
+        state.seen_artifact_paths.remove(&p);
+    }
 }
 
 /// Ensures custom `build.target-dir` directories referenced by `.cargo/config.toml`
@@ -1229,69 +1332,99 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     // 3. `--keep` protection (protects path, everything below it, and everything above it).
     check_keep_protection(&dir_resolved, ctx.keep_resolved, ctx.opts, &mut reasons);
 
-    // 4. Enclosing Git repository check (`TRACKED_FILES`, repository identity, git activity mtimes).
-    let enclosing_repo = find_enclosing_repo_root(fs, &cand.primary_path, ctx);
+    // 4. Enclosing Git repository check (`TRACKED_FILES`, repository identity, git activity mtimes)
+    //    across every member directory of this candidate.
     let mut repo_doc: Option<PruneRepoDoc> = None;
     let mut enclosing_worktree_resolved: Option<ResolvedPath> = None;
+    let mut seen_ok_repos: HashMap<PathBuf, Option<ResolvedPath>> = HashMap::new();
+    let mut seen_err_repos: HashSet<PathBuf> = HashSet::new();
+    let mut any_tracked = false;
 
-    if let Some((repo_root_path, repo_result)) = enclosing_repo {
+    for d in &dir_resolved {
+        let Some((repo_root_path, repo_result)) = find_enclosing_repo_root(fs, &d.path, ctx) else {
+            continue;
+        };
         match repo_result {
             Ok(identity) => {
-                enclosing_worktree_resolved = fs.resolve(&identity.worktree_root).ok();
-                // Update last-activity from enclosing worktree's HEAD, index, logs/HEAD.
-                if let Some(git_mtime) = git_worktree_activity_mtime(fs, &identity.git_dir) {
-                    newest_activity_ns = max_mtime(newest_activity_ns, git_mtime);
+                if !seen_ok_repos.contains_key(&identity.worktree_root) {
+                    // Update last-activity from this enclosing worktree's HEAD, index, logs/HEAD.
+                    if let Some(git_mtime) = git_worktree_activity_mtime(fs, &identity.git_dir) {
+                        newest_activity_ns = max_mtime(newest_activity_ns, git_mtime);
+                    }
+                    let wt_res = match fs.resolve(&identity.worktree_root) {
+                        Ok(r) => Some(r),
+                        Err(err) => {
+                            push_reason(
+                                &mut reasons,
+                                PruneReason::CheckFailed,
+                                format!(
+                                    "failed to resolve enclosing repository `{}`: {err}",
+                                    identity.worktree_root.to_string_lossy()
+                                ),
+                            );
+                            None
+                        }
+                    };
+                    seen_ok_repos.insert(identity.worktree_root.clone(), wt_res);
                 }
 
-                // Check tracked files inside every member directory of this item.
-                let mut any_tracked = false;
-                for d in &dir_resolved {
-                    if let Some(wt_res) = &enclosing_worktree_resolved {
-                        if is_inside_for_protection(d, wt_res, ctx.opts) {
-                            match git.tracks_files_in(&identity.worktree_root, &d.path) {
-                                Ok(true) => any_tracked = true,
-                                Ok(false) => {}
-                                Err(err) => {
-                                    push_reason(
-                                        &mut reasons,
-                                        PruneReason::CheckFailed,
-                                        format!("failed to check tracked files: {err}"),
-                                    );
-                                }
+                if repo_doc.is_none() || d.path == cand.primary_path {
+                    if let Some(Some(wt_res)) = seen_ok_repos.get(&identity.worktree_root) {
+                        enclosing_worktree_resolved = Some(wt_res.clone());
+                    }
+                    let (wt_branch, wt_head) = lookup_worktree_branch_head(
+                        fs,
+                        ctx,
+                        &identity.common_dir,
+                        &identity.worktree_root,
+                    );
+                    let (root_str, root_b64) = encode_path_doc(&identity.worktree_root);
+                    repo_doc = Some(PruneRepoDoc {
+                        root: root_str,
+                        root_b64,
+                        branch: wt_branch,
+                        head: wt_head,
+                        rescue_refs: Vec::new(),
+                    });
+                }
+
+                if let Some(Some(wt_res)) = seen_ok_repos.get(&identity.worktree_root) {
+                    if is_inside_for_protection(d, wt_res, ctx.opts) {
+                        match git.tracks_files_in(&identity.worktree_root, &d.path) {
+                            Ok(true) => any_tracked = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                push_reason(
+                                    &mut reasons,
+                                    PruneReason::CheckFailed,
+                                    format!("failed to check tracked files: {err}"),
+                                );
                             }
                         }
                     }
                 }
-                if any_tracked {
-                    push_reason(
-                        &mut reasons,
-                        PruneReason::TrackedFiles,
-                        "enclosing Git repository tracks files inside this directory".to_owned(),
-                    );
-                }
-
-                let (wt_branch, wt_head) =
-                    lookup_worktree_branch_head(ctx, &identity.common_dir, &identity.worktree_root);
-                let (root_str, root_b64) = encode_path_doc(&identity.worktree_root);
-                repo_doc = Some(PruneRepoDoc {
-                    root: root_str,
-                    root_b64,
-                    branch: wt_branch,
-                    head: wt_head,
-                    rescue_refs: Vec::new(),
-                });
             }
             Err(err_msg) => {
-                push_reason(
-                    &mut reasons,
-                    PruneReason::CheckFailed,
-                    format!(
-                        "enclosing repository `{}` failed check: {err_msg}",
-                        repo_root_path.to_string_lossy()
-                    ),
-                );
+                if seen_err_repos.insert(repo_root_path.clone()) {
+                    push_reason(
+                        &mut reasons,
+                        PruneReason::CheckFailed,
+                        format!(
+                            "enclosing repository `{}` failed check: {err_msg}",
+                            repo_root_path.to_string_lossy()
+                        ),
+                    );
+                }
             }
         }
+    }
+
+    if any_tracked {
+        push_reason(
+            &mut reasons,
+            PruneReason::TrackedFiles,
+            "enclosing Git repository tracks files inside this directory".to_owned(),
+        );
     }
 
     // 5. Owning project resolution + manifest/lockfile mtimes for `last_activity` & `RECENT`.
@@ -1556,13 +1689,20 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
     // 3. Git repository identity & section 3.5.5 worktree rules.
     let mut repo_doc: Option<PruneRepoDoc> = None;
 
-    let identity_result = ctx
+    let identity_result: Result<RepoIdentity, String> = match ctx
         .repo_identities
         .get(&resolved.path)
-        .or_else(|| ctx.repo_identities.get(wt_path));
+        .or_else(|| ctx.repo_identities.get(wt_path))
+    {
+        Some(Ok(id)) => Ok(id.clone()),
+        Some(Err(err_msg)) => Err(err_msg.clone()),
+        None => git
+            .verify_identity(&resolved.path)
+            .map_err(|err| err.to_string()),
+    };
 
     match identity_result {
-        Some(Ok(identity)) => {
+        Ok(identity) => {
             if !identity.is_linked_worktree {
                 push_reason(
                     &mut reasons,
@@ -1786,23 +1926,13 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
                 rescue_refs: Vec::new(),
             });
         }
-        Some(Err(err_msg)) => {
+        Err(err_msg) => {
             push_reason(
                 &mut reasons,
                 PruneReason::CheckFailed,
                 format!("repository check failed: {err_msg}"),
             );
         }
-        None => match git.verify_identity(&resolved.path) {
-            Ok(_) => {}
-            Err(err) => {
-                push_reason(
-                    &mut reasons,
-                    PruneReason::CheckFailed,
-                    format!("repository identity check failed: {err}"),
-                );
-            }
-        },
     }
 
     // 4. Age threshold (`RECENT`).
@@ -1849,6 +1979,38 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
     EvaluatedWorktree { doc, resolved }
 }
 
+/// Checks whether a symlink at `rel` beneath `worktree_root` lies inside an eligible artifact
+/// using ONLY the symlink's own location (resolved parent + entry name), never following its target.
+fn is_symlink_location_covered<F: SafeFs>(
+    fs: &F,
+    worktree_root: &Path,
+    rel: &Path,
+    link_id: FileId,
+    eligible_dirs: &[&ResolvedPath],
+    opts: PathMatchOptions,
+) -> bool {
+    let Some(entry_name) = rel.file_name() else {
+        return false;
+    };
+    let parent_full = match rel.parent() {
+        Some(p) if !p.as_os_str().is_empty() => worktree_root.join(p),
+        _ => worktree_root.to_path_buf(),
+    };
+    let Ok(resolved_parent) = fs.resolve(&parent_full) else {
+        return false;
+    };
+    let mut ids = Vec::with_capacity(resolved_parent.ids.len() + 1);
+    ids.push(link_id);
+    ids.extend_from_slice(&resolved_parent.ids);
+    let own_location = ResolvedPath {
+        path: resolved_parent.path.join(entry_name),
+        ids,
+    };
+    eligible_dirs
+        .iter()
+        .any(|art_dir| is_inside_for_protection(&own_location, art_dir, opts))
+}
+
 /// Checks whether every ignored path reported by `git status --ignored=matching` is covered
 /// by an eligible artifact inside `worktree_root` (section 3.5.5).
 fn find_uncovered_ignored_files<F: SafeFs>(
@@ -1878,6 +2040,25 @@ fn find_uncovered_ignored_files<F: SafeFs>(
             continue;
         }
         let rel = PathBuf::from(trimmed);
+
+        let Some(root_d) = wt_dir.as_ref() else {
+            uncovered.push(rel);
+            continue;
+        };
+
+        // Always inspect via `lstat` FIRST so symlinks are never followed into an eligible artifact.
+        let Ok(st) = lstat_relative(fs, root_d, &rel) else {
+            uncovered.push(rel);
+            continue;
+        };
+
+        if st.kind == FileKind::Symlink {
+            if !is_symlink_location_covered(fs, worktree_root, &rel, st.id, &eligible_dirs, opts) {
+                uncovered.push(rel);
+            }
+            continue;
+        }
+
         let full = worktree_root.join(&rel);
         let Ok(resolved_ign) = fs.resolve(&full) else {
             uncovered.push(rel);
@@ -1894,25 +2075,18 @@ fn find_uncovered_ignored_files<F: SafeFs>(
 
         // If it is a directory (e.g. an ignored parent dir containing only eligible artifacts),
         // walk it via SafeFs without following symlinks to check if any entry inside is uncovered.
-        let is_dir = wt_dir
-            .as_ref()
-            .and_then(|root_d| lstat_relative(fs, root_d, &rel).ok())
-            .is_some_and(|st| st.kind == FileKind::Directory);
-
-        if is_dir {
-            if let Some(root_d) = wt_dir.as_ref() {
-                if let Ok(sub_d) = fs.open_dir_beneath(root_d, &rel) {
-                    collect_uncovered_in_dir(
-                        fs,
-                        worktree_root,
-                        &rel,
-                        &sub_d,
-                        &eligible_dirs,
-                        opts,
-                        &mut uncovered,
-                    );
-                    continue;
-                }
+        if st.kind == FileKind::Directory {
+            if let Ok(sub_d) = fs.open_dir_beneath(root_d, &rel) {
+                collect_uncovered_in_dir(
+                    fs,
+                    worktree_root,
+                    &rel,
+                    &sub_d,
+                    &eligible_dirs,
+                    opts,
+                    &mut uncovered,
+                );
+                continue;
             }
         }
 
@@ -1945,6 +2119,27 @@ fn collect_uncovered_in_dir<F: SafeFs>(
             return;
         }
         let child_rel = rel_dir.join(&name);
+
+        // Inspect with `lstat_at` FIRST so symlinks are checked by their own location.
+        let Ok(st) = fs.lstat_at(dir, &name) else {
+            uncovered.push(child_rel);
+            continue;
+        };
+
+        if st.kind == FileKind::Symlink {
+            if !is_symlink_location_covered(
+                fs,
+                worktree_root,
+                &child_rel,
+                st.id,
+                eligible_dirs,
+                opts,
+            ) {
+                uncovered.push(child_rel);
+            }
+            continue;
+        }
+
         let child_full = worktree_root.join(&child_rel);
         if let Ok(child_res) = fs.resolve(&child_full) {
             if eligible_dirs
@@ -1954,25 +2149,23 @@ fn collect_uncovered_in_dir<F: SafeFs>(
                 continue;
             }
         }
-        match fs.lstat_at(dir, &name) {
-            Ok(st) if st.kind == FileKind::Directory => {
-                if let Ok(sub) = fs.open_dir_beneath(dir, Path::new(&name)) {
-                    collect_uncovered_in_dir(
-                        fs,
-                        worktree_root,
-                        &child_rel,
-                        &sub,
-                        eligible_dirs,
-                        opts,
-                        uncovered,
-                    );
-                } else {
-                    uncovered.push(child_rel);
-                }
-            }
-            Ok(_) | Err(_) => {
+
+        if st.kind == FileKind::Directory {
+            if let Ok(sub) = fs.open_dir_beneath(dir, Path::new(&name)) {
+                collect_uncovered_in_dir(
+                    fs,
+                    worktree_root,
+                    &child_rel,
+                    &sub,
+                    eligible_dirs,
+                    opts,
+                    uncovered,
+                );
+            } else {
                 uncovered.push(child_rel);
             }
+        } else {
+            uncovered.push(child_rel);
         }
     }
 }
@@ -2130,6 +2323,8 @@ fn handle_matches_dir(
         if is_inside_for_protection(res, dir, opts) {
             return true;
         }
+    } else if path_components_inside(&use_entry.handle.path, &dir.path, opts) {
+        return true;
     }
     if let Some(fid) = use_entry.handle.file_id {
         if dir.ids.first() == Some(&fid) {
@@ -2394,7 +2589,8 @@ fn find_enclosing_repo_root<'a, F: SafeFs>(
     best.map(|(_, p, r)| (p, r))
 }
 
-fn lookup_worktree_branch_head(
+fn lookup_worktree_branch_head<F: SafeFs>(
+    fs: &F,
     ctx: &EvalContext<'_>,
     common_dir: &Path,
     worktree_root: &Path,
@@ -2402,8 +2598,15 @@ fn lookup_worktree_branch_head(
     let Some(Ok(wts)) = ctx.repo_worktrees.get(common_dir) else {
         return (None, None);
     };
+    let Ok(target_res) = fs.resolve(worktree_root) else {
+        return (None, None);
+    };
     for wt in wts {
-        if wt.path == worktree_root {
+        let matched = fs.resolve(&wt.path).is_ok_and(|wt_res| {
+            components_inside(&wt_res, &target_res, ctx.opts)
+                && components_inside(&target_res, &wt_res, ctx.opts)
+        });
+        if matched {
             return (wt.branch.clone(), wt.head.as_ref().map(|h| h.0.clone()));
         }
     }
@@ -3087,5 +3290,740 @@ mod tests {
             zombie: false,
         };
         assert!(!is_critical_unreadable_proc(&benign, &agents, &empty));
+    }
+
+    #[test]
+    fn scanning_subdir_inside_submodule_or_forged_git_fails_closed() {
+        // 1. Submodule layout: `/code/super/submod/.git` is a regular file pointing to
+        //    `../.git/modules/submod`, and we scan the nested subdir `/code/super/submod/app`.
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/code"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/super"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/super/.git"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/super/.git/modules"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/super/.git/modules/submod"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/super/submod"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/code/super/submod/.git"),
+            1,
+            1000,
+            100,
+            b"gitdir: ../.git/modules/submod\n".to_vec(),
+        );
+        fs.add_dir(Path::new("/code/super/submod/app"), 1, 1000, 100);
+        make_old_venv(&fs, Path::new("/code/super/submod/app/.venv"), 1000, 100);
+
+        let report = scan_roots_with_options(
+            &fs,
+            &FakeHandleProbe::default(),
+            &FakeGitInspector::new(),
+            &FakeLiveRuns::default(),
+            &[PathBuf::from("/code/super/submod/app")],
+            &old_options(1000),
+        )
+        .unwrap();
+        assert_eq!(report.totals.candidate_count, 1);
+        assert_eq!(report.totals.remove_count, 0);
+        assert_eq!(report.items[0].decision, PruneDecision::Keep);
+        assert!(
+            report.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::CheckFailed),
+            "expected CHECK_FAILED inside submodule subdir, got: {:?}",
+            report.items[0].reasons
+        );
+
+        // 2. Forged `.git` file pointing to a nonexistent directory, scanning a subdir beneath it.
+        let fs2 = FakeSafeFs::new();
+        fs2.add_dir(Path::new("/code"), 1, 1000, 100);
+        fs2.add_dir(Path::new("/code/forged"), 1, 1000, 100);
+        fs2.add_file(
+            Path::new("/code/forged/.git"),
+            1,
+            1000,
+            100,
+            b"gitdir: /nonexistent/evil\n".to_vec(),
+        );
+        fs2.add_dir(Path::new("/code/forged/nested"), 1, 1000, 100);
+        make_old_venv(&fs2, Path::new("/code/forged/nested/.venv"), 1000, 100);
+
+        let report2 = scan_roots_with_options(
+            &fs2,
+            &FakeHandleProbe::default(),
+            &FakeGitInspector::new(),
+            &FakeLiveRuns::default(),
+            &[PathBuf::from("/code/forged/nested")],
+            &old_options(1000),
+        )
+        .unwrap();
+        assert_eq!(report2.totals.candidate_count, 1);
+        assert_eq!(report2.totals.remove_count, 0);
+        assert_eq!(report2.items[0].decision, PruneDecision::Keep);
+        assert!(
+            report2.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::CheckFailed),
+            "expected CHECK_FAILED inside forged-git subdir, got: {:?}",
+            report2.items[0].reasons
+        );
+    }
+
+    #[test]
+    fn workspace_member_pnpm_patches_emits_single_keep_item_without_conflicting_remove() {
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/mono"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/mono/package.json"),
+            1,
+            1000,
+            100,
+            br#"{"name": "mono"}"#.to_vec(),
+        );
+        fs.add_file(
+            Path::new("/mono/pnpm-workspace.yaml"),
+            1,
+            1000,
+            100,
+            b"packages:\n  - 'packages/*'\n".to_vec(),
+        );
+        fs.add_file(
+            Path::new("/mono/pnpm-lock.yaml"),
+            1,
+            1000,
+            100,
+            b"lockfileVersion: '9.0'\n".to_vec(),
+        );
+        fs.add_dir(Path::new("/mono/node_modules"), 1, 1000, 100);
+        fs.add_dir(Path::new("/mono/packages"), 1, 1000, 100);
+        fs.add_dir(Path::new("/mono/packages/a"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/mono/packages/a/package.json"),
+            1,
+            1000,
+            100,
+            br#"{"name": "@org/a"}"#.to_vec(),
+        );
+        fs.add_dir(Path::new("/mono/packages/a/node_modules"), 1, 1000, 100);
+        fs.add_dir(Path::new("/mono/packages/b"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/mono/packages/b/package.json"),
+            1,
+            1000,
+            100,
+            br#"{"name": "@org/b"}"#.to_vec(),
+        );
+        fs.add_dir(Path::new("/mono/packages/b/node_modules"), 1, 1000, 100);
+        fs.add_dir(Path::new("/mono/packages/b/.pnpm_patches"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/mono/packages/b/.pnpm_patches/dep@1.0.0.patch"),
+            1,
+            1000,
+            100,
+            b"diff".to_vec(),
+        );
+
+        let report = scan_roots_with_options(
+            &fs,
+            &FakeHandleProbe::default(),
+            &FakeGitInspector::new(),
+            &FakeLiveRuns::default(),
+            &[PathBuf::from("/mono")],
+            &old_options(1000),
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.items.len(),
+            1,
+            "expected exactly one workspace item without duplicates, got: {:?}",
+            report.items
+        );
+        assert_eq!(report.totals.remove_count, 0);
+        assert_eq!(report.items[0].decision, PruneDecision::Keep);
+        assert!(
+            report.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::Signature && r.message.contains(".pnpm_patches")),
+            "expected SIGNATURE reason naming .pnpm_patches, got: {:?}",
+            report.items[0].reasons
+        );
+    }
+
+    #[test]
+    fn multi_dir_workspace_checks_enclosing_repo_and_tracked_files_for_every_member() {
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/mono"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/mono/package.json"),
+            1,
+            1000,
+            100,
+            br#"{"name": "mono"}"#.to_vec(),
+        );
+        fs.add_file(
+            Path::new("/mono/pnpm-workspace.yaml"),
+            1,
+            1000,
+            100,
+            b"packages:\n  - 'packages/*'\n".to_vec(),
+        );
+        fs.add_file(
+            Path::new("/mono/pnpm-lock.yaml"),
+            1,
+            1000,
+            100,
+            b"lockfileVersion: '9.0'\n".to_vec(),
+        );
+        // Primary `node_modules` at `/mono/node_modules` is NOT inside any git repository.
+        fs.add_dir(Path::new("/mono/node_modules"), 1, 1000, 100);
+        fs.add_dir(Path::new("/mono/packages"), 1, 1000, 100);
+
+        // Member `packages/subrepo` IS its own git repository tracking files inside its `node_modules`.
+        let subrepo = Path::new("/mono/packages/subrepo");
+        let subrepo_id = fs.add_dir(subrepo, 1, 1000, 100);
+        let sub_git_id = fs.add_dir(&subrepo.join(".git"), 1, 1000, 100);
+        fs.add_file(
+            &subrepo.join("package.json"),
+            1,
+            1000,
+            100,
+            br#"{"name": "@org/subrepo"}"#.to_vec(),
+        );
+        let sub_nm = subrepo.join("node_modules");
+        fs.add_dir(&sub_nm, 1, 1000, 100);
+
+        let mut git = FakeGitInspector::new();
+        git.identities.insert(
+            subrepo.to_path_buf(),
+            Ok(RepoIdentity {
+                worktree_root: subrepo.to_path_buf(),
+                worktree_id: subrepo_id,
+                git_dir: subrepo.join(".git"),
+                git_dir_id: sub_git_id,
+                common_dir: subrepo.join(".git"),
+                common_dir_id: sub_git_id,
+                is_linked_worktree: false,
+                is_partial_clone: false,
+            }),
+        );
+        git.worktrees.insert(subrepo.to_path_buf(), Ok(Vec::new()));
+        git.tracked_dirs
+            .insert((subrepo.to_path_buf(), sub_nm.clone()), Ok(true));
+
+        let report = scan_roots_with_options(
+            &fs,
+            &FakeHandleProbe::default(),
+            &git,
+            &FakeLiveRuns::default(),
+            &[PathBuf::from("/mono")],
+            &old_options(1000),
+        )
+        .unwrap();
+
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.totals.remove_count, 0);
+        assert_eq!(report.items[0].decision, PruneDecision::Keep);
+        assert!(
+            report.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::TrackedFiles),
+            "expected TRACKED_FILES from member enclosing repo, got: {:?}",
+            report.items[0].reasons
+        );
+
+        // Now mark `sub_nm` untracked, but give `subrepo/.git/HEAD` a recent mtime -> RECENT.
+        git.tracked_dirs
+            .insert((subrepo.to_path_buf(), sub_nm), Ok(false));
+        let now_ns = old_options(1000).now_utc_ns;
+        fs.add_file(
+            &subrepo.join(".git/HEAD"),
+            1,
+            1000,
+            now_ns,
+            b"ref: refs/heads/main\n".to_vec(),
+        );
+        let report_recent = scan_roots_with_options(
+            &fs,
+            &FakeHandleProbe::default(),
+            &git,
+            &FakeLiveRuns::default(),
+            &[PathBuf::from("/mono")],
+            &old_options(1000),
+        )
+        .unwrap();
+        assert_eq!(report_recent.totals.remove_count, 0);
+        assert!(
+            report_recent.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::Recent),
+            "expected RECENT from member enclosing repo git activity, got: {:?}",
+            report_recent.items[0].reasons
+        );
+    }
+
+    #[test]
+    fn ignored_symlink_pointing_into_eligible_artifact_is_still_uncovered() {
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/code"), 1, 1000, 100);
+        let main_repo = Path::new("/code/main");
+        fs.add_dir(main_repo, 1, 1000, 100);
+        let common_id = fs.add_dir(&main_repo.join(".git"), 1, 1000, 100);
+        fs.add_dir(&main_repo.join(".git/worktrees"), 1, 1000, 100);
+        let admin_id = fs.add_dir(&main_repo.join(".git/worktrees/wt1"), 1, 1000, 100);
+
+        let wt1 = Path::new("/code/wt1");
+        let wt1_id = fs.add_dir(wt1, 1, 1000, 100);
+        fs.add_file(
+            &wt1.join(".git"),
+            1,
+            1000,
+            100,
+            b"gitdir: /code/main/.git/worktrees/wt1\n".to_vec(),
+        );
+        // Eligible Cargo target artifact inside `wt1`.
+        fs.add_file(
+            &wt1.join("Cargo.toml"),
+            1,
+            1000,
+            100,
+            b"[package]\nname = \"demo\"\n".to_vec(),
+        );
+        fs.add_dir(&wt1.join("target"), 1, 1000, 100);
+        fs.add_file(
+            &wt1.join("target/.rustc_info.json"),
+            1,
+            1000,
+            100,
+            b"{}".to_vec(),
+        );
+        fs.add_file(
+            &wt1.join("target/CACHEDIR.TAG"),
+            1,
+            1000,
+            100,
+            b"Signature: 8a477f597d28d172789f06886806bc55\n".to_vec(),
+        );
+        fs.add_dir(&wt1.join("target/debug"), 1, 1000, 100);
+        fs.add_dir(&wt1.join("target/debug/.fingerprint"), 1, 1000, 100);
+        fs.add_file(&wt1.join("target/debug/foo"), 1, 1000, 100, b"bin".to_vec());
+
+        // Ignored symlink `.env` outside `target/` pointing INTO `target/debug/foo`.
+        fs.add_symlink(
+            &wt1.join(".env"),
+            1,
+            1000,
+            100,
+            PathBuf::from("target/debug/foo"),
+        );
+        // Ignored directory `scratch/` containing a symlink pointing INTO `target/debug/foo`.
+        fs.add_dir(&wt1.join("scratch"), 1, 1000, 100);
+        fs.add_symlink(
+            &wt1.join("scratch/link"),
+            1,
+            1000,
+            100,
+            PathBuf::from("../target/debug/foo"),
+        );
+        // Symlink INSIDE eligible `target/debug/` pointing outside: must still be covered by `target/`.
+        fs.add_symlink(
+            &wt1.join("target/debug/inner_link"),
+            1,
+            1000,
+            100,
+            PathBuf::from("/code/outside"),
+        );
+
+        let mut git = FakeGitInspector::new();
+        git.identities.insert(
+            wt1.to_path_buf(),
+            Ok(RepoIdentity {
+                worktree_root: wt1.to_path_buf(),
+                worktree_id: wt1_id,
+                git_dir: main_repo.join(".git/worktrees/wt1"),
+                git_dir_id: admin_id,
+                common_dir: main_repo.join(".git"),
+                common_dir_id: common_id,
+                is_linked_worktree: true,
+                is_partial_clone: false,
+            }),
+        );
+        let oid = ObjectId("0123456789abcdef0123456789abcdef01234567".to_owned());
+        git.worktrees.insert(
+            wt1.to_path_buf(),
+            Ok(vec![WorktreeInfo {
+                path: wt1.to_path_buf(),
+                git_dir: Some(main_repo.join(".git/worktrees/wt1")),
+                head: Some(oid.clone()),
+                branch: Some("feat".to_owned()),
+                is_main: false,
+                is_bare: false,
+                is_detached: false,
+                is_locked: false,
+                lock_reason: None,
+                is_prunable: false,
+            }]),
+        );
+        git.tracked_dirs
+            .insert((wt1.to_path_buf(), wt1.join("target")), Ok(false));
+        git.statuses.insert(
+            wt1.to_path_buf(),
+            Ok(StatusReport {
+                head: Some(oid),
+                branch: Some("feat".to_owned()),
+                ignored_paths: vec![
+                    PathBuf::from(".env"),
+                    PathBuf::from("scratch/"),
+                    PathBuf::from("target/debug/inner_link"),
+                ],
+                ..StatusReport::default()
+            }),
+        );
+        git.pushed.insert(wt1.to_path_buf(), Ok(true));
+
+        let mut opts = old_options(1000);
+        opts.kinds = vec![ArtifactKind::Worktree, ArtifactKind::CargoTarget];
+
+        let report = scan_roots_with_options(
+            &fs,
+            &FakeHandleProbe::default(),
+            &git,
+            &FakeLiveRuns::default(),
+            &[wt1.to_path_buf()],
+            &opts,
+        )
+        .unwrap();
+
+        let target_item = report
+            .items
+            .iter()
+            .find(|i| i.kind == ArtifactKind::CargoTarget)
+            .expect("cargo target item present");
+        assert_eq!(
+            target_item.decision,
+            PruneDecision::Remove,
+            "target/ must be eligible for this test: {:?}",
+            target_item.reasons
+        );
+
+        let wt_item = report
+            .items
+            .iter()
+            .find(|i| i.kind == ArtifactKind::Worktree)
+            .expect("worktree item present");
+        assert_eq!(wt_item.decision, PruneDecision::Keep);
+        let ign_reason = wt_item
+            .reasons
+            .iter()
+            .find(|r| r.code == PruneReason::IgnoredFiles)
+            .expect("expected IGNORED_FILES reason");
+        assert!(
+            ign_reason.message.contains(".env"),
+            "expected .env in ignored files message: {}",
+            ign_reason.message
+        );
+        assert!(
+            ign_reason.message.contains("scratch/link"),
+            "expected scratch/link in ignored files message: {}",
+            ign_reason.message
+        );
+        assert!(
+            !ign_reason.message.contains("inner_link"),
+            "symlink inside eligible target/debug/ should be covered: {}",
+            ign_reason.message
+        );
+    }
+
+    #[test]
+    fn evaluate_worktree_without_cached_identity_still_enforces_worktree_rules() {
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/code"), 1, 1000, 100);
+        let wt = Path::new("/code/main");
+        let wt_id = fs.add_dir(wt, 1, 1000, 100);
+        let git_id = fs.add_dir(&wt.join(".git"), 1, 1000, 100);
+
+        let mut git = FakeGitInspector::new();
+        git.identities.insert(
+            wt.to_path_buf(),
+            Ok(RepoIdentity {
+                worktree_root: wt.to_path_buf(),
+                worktree_id: wt_id,
+                git_dir: wt.join(".git"),
+                git_dir_id: git_id,
+                common_dir: wt.join(".git"),
+                common_dir_id: git_id,
+                is_linked_worktree: false,
+                is_partial_clone: false,
+            }),
+        );
+        git.statuses
+            .insert(wt.to_path_buf(), Ok(StatusReport::default()));
+
+        let root_res = fs.resolve(Path::new("/code")).unwrap();
+        let resolved_roots = vec![root_res];
+        let resolved_graph = ResolvedDependencyGraph::default();
+        let empty_identities = HashMap::new();
+        let empty_worktrees = HashMap::new();
+        let options = old_options(1000);
+        let ctx = EvalContext {
+            resolved_roots: &resolved_roots,
+            keep_resolved: &[],
+            resolved_graph: &resolved_graph,
+            repo_identities: &empty_identities,
+            repo_worktrees: &empty_worktrees,
+            handle_uses: &[],
+            handle_error: None,
+            critical_unreadable: &[],
+            live_run_cwds: &[],
+            live_runs_error: None,
+            global_check_errors: &[],
+            options: &options,
+            opts: PathMatchOptions::platform_default(),
+        };
+
+        let eval = evaluate_worktree(&fs, &git, wt, &[], &ctx);
+        assert_eq!(eval.doc.decision, PruneDecision::Keep);
+        assert!(
+            eval.doc
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::MainWorktree),
+            "expected MAIN_WORKTREE even when repo_identities cache had no entry: {:?}",
+            eval.doc.reasons
+        );
+    }
+
+    #[test]
+    fn handle_path_fallback_and_non_notfound_resolve_error_fail_closed() {
+        use std::ops::ControlFlow;
+
+        struct ResolveDeniedFs {
+            inner: FakeSafeFs,
+            deny_path: PathBuf,
+        }
+
+        impl SafeFs for ResolveDeniedFs {
+            type Dir = <FakeSafeFs as SafeFs>::Dir;
+
+            fn open_root(&self, path: &Path) -> io::Result<Self::Dir> {
+                self.inner.open_root(path)
+            }
+            fn open_dir_beneath(&self, root: &Self::Dir, relative: &Path) -> io::Result<Self::Dir> {
+                self.inner.open_dir_beneath(root, relative)
+            }
+            fn identity(&self, dir: &Self::Dir) -> io::Result<FileId> {
+                self.inner.identity(dir)
+            }
+            fn read_dir(
+                &self,
+                dir: &Self::Dir,
+                visit: &mut dyn FnMut(&OsStr) -> ControlFlow<()>,
+            ) -> io::Result<()> {
+                self.inner.read_dir(dir, visit)
+            }
+            fn lstat_at(
+                &self,
+                dir: &Self::Dir,
+                name: &OsStr,
+            ) -> io::Result<runleash_core::traits::EntryStat> {
+                self.inner.lstat_at(dir, name)
+            }
+            fn read_link_at(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<PathBuf> {
+                self.inner.read_link_at(dir, name)
+            }
+            fn read_regular_file_capped(
+                &self,
+                dir: &Self::Dir,
+                name: &OsStr,
+                max_bytes: usize,
+            ) -> Result<Vec<u8>, runleash_core::traits::ReadError> {
+                self.inner.read_regular_file_capped(dir, name, max_bytes)
+            }
+            fn resolve(&self, path: &Path) -> io::Result<ResolvedPath> {
+                if path == self.deny_path {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "permission denied",
+                    ));
+                }
+                self.inner.resolve(path)
+            }
+            fn mounts_beneath(&self, dir: &Self::Dir) -> io::Result<Vec<PathBuf>> {
+                self.inner.mounts_beneath(dir)
+            }
+            fn sync_dir(&self, dir: &Self::Dir) -> io::Result<()> {
+                self.inner.sync_dir(dir)
+            }
+            fn rename_exclusive(
+                &self,
+                parent: &Self::Dir,
+                from: &OsStr,
+                to: &OsStr,
+            ) -> io::Result<()> {
+                self.inner.rename_exclusive(parent, from, to)
+            }
+            fn remove_tree(
+                &self,
+                parent: &Self::Dir,
+                name: &OsStr,
+                expected: FileId,
+            ) -> io::Result<()> {
+                self.inner.remove_tree(parent, name, expected)
+            }
+        }
+
+        // 1. Unlinked handle (`NotFound` on resolve) inside `.venv` falls back to component match -> IN_USE.
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/code"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/app"), 1, 1000, 100);
+        make_old_venv(&fs, Path::new("/code/app/.venv"), 1000, 100);
+
+        let handles_unlinked = FakeHandleProbe::new(HandleReport {
+            uses: vec![HandleUse {
+                proc: ProcInfo {
+                    id: ProcId {
+                        pid: 42,
+                        start: Some(1),
+                    },
+                    ppid: 1,
+                    pgid: 42,
+                    sid: 42,
+                    uid: 1000,
+                    name: OsString::from("python3"),
+                    zombie: false,
+                },
+                kind: HandleKind::OpenFd,
+                path: PathBuf::from("/code/app/.venv/lib/unlinked.so"),
+                file_id: None,
+            }],
+            unreadable: Vec::new(),
+        });
+
+        let report = scan_roots_with_options(
+            &fs,
+            &handles_unlinked,
+            &FakeGitInspector::new(),
+            &FakeLiveRuns::default(),
+            &[PathBuf::from("/code")],
+            &old_options(1000),
+        )
+        .unwrap();
+        assert_eq!(report.totals.remove_count, 0);
+        assert!(
+            report.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::InUse),
+            "expected IN_USE via path_components_inside fallback, got: {:?}",
+            report.items[0].reasons
+        );
+
+        // 2. Non-NotFound resolve error on an open handle path -> CHECK_FAILED.
+        let deny_fs = ResolveDeniedFs {
+            inner: fs,
+            deny_path: PathBuf::from("/other/unreadable/file"),
+        };
+        let handles_denied = FakeHandleProbe::new(HandleReport {
+            uses: vec![HandleUse {
+                proc: ProcInfo {
+                    id: ProcId {
+                        pid: 99,
+                        start: Some(1),
+                    },
+                    ppid: 1,
+                    pgid: 99,
+                    sid: 99,
+                    uid: 1000,
+                    name: OsString::from("python3"),
+                    zombie: false,
+                },
+                kind: HandleKind::OpenFd,
+                path: PathBuf::from("/other/unreadable/file"),
+                file_id: None,
+            }],
+            unreadable: Vec::new(),
+        });
+        let report_denied = scan_roots_with_options(
+            &deny_fs,
+            &handles_denied,
+            &FakeGitInspector::new(),
+            &FakeLiveRuns::default(),
+            &[PathBuf::from("/code")],
+            &old_options(1000),
+        )
+        .unwrap();
+        assert_eq!(report_denied.totals.remove_count, 0);
+        assert!(
+            report_denied.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::CheckFailed),
+            "expected CHECK_FAILED on non-NotFound handle resolve error, got: {:?}",
+            report_denied.items[0].reasons
+        );
+    }
+
+    #[test]
+    fn lookup_worktree_branch_head_matches_through_symlinks_and_case_folding() {
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/private"), 1, 1000, 100);
+        fs.add_dir(Path::new("/private/var"), 1, 1000, 100);
+        fs.add_dir(Path::new("/private/var/WorkTree"), 1, 1000, 100);
+        fs.add_symlink(
+            Path::new("/var"),
+            1,
+            1000,
+            100,
+            PathBuf::from("/private/var"),
+        );
+
+        let common_dir = PathBuf::from("/private/var/repo/.git");
+        let oid = ObjectId("0123456789abcdef0123456789abcdef01234567".to_owned());
+        let mut repo_worktrees = HashMap::new();
+        repo_worktrees.insert(
+            common_dir.clone(),
+            Ok(vec![WorktreeInfo {
+                path: PathBuf::from("/var/WorkTree"),
+                git_dir: None,
+                head: Some(oid.clone()),
+                branch: Some("feat-branch".to_owned()),
+                is_main: false,
+                is_bare: false,
+                is_detached: false,
+                is_locked: false,
+                lock_reason: None,
+                is_prunable: false,
+            }]),
+        );
+
+        let empty_identities = HashMap::new();
+        let resolved_graph = ResolvedDependencyGraph::default();
+        let options = old_options(1000);
+        let ctx = EvalContext {
+            resolved_roots: &[],
+            keep_resolved: &[],
+            resolved_graph: &resolved_graph,
+            repo_identities: &empty_identities,
+            repo_worktrees: &repo_worktrees,
+            handle_uses: &[],
+            handle_error: None,
+            critical_unreadable: &[],
+            live_run_cwds: &[],
+            live_runs_error: None,
+            global_check_errors: &[],
+            options: &options,
+            opts: PathMatchOptions {
+                case_insensitive: true,
+            },
+        };
+
+        let (branch, head) =
+            lookup_worktree_branch_head(&fs, &ctx, &common_dir, Path::new("/private/var/WorkTree"));
+        assert_eq!(branch.as_deref(), Some("feat-branch"));
+        assert_eq!(head.as_deref(), Some(oid.as_str()));
     }
 }

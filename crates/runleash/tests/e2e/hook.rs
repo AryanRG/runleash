@@ -119,8 +119,8 @@ fn h1_normal_commands_containing_hook_word_do_not_take_hook_path() {
         .expect("run prune hook");
     assert_eq!(
         prune_out.status.code(),
-        Some(125),
-        "expected normal `prune` stub exit 125, not hook path exit 0"
+        Some(2),
+        "expected normal `prune` usage exit 2 for nonexistent root `hook`, not hook path exit 0"
     );
 }
 

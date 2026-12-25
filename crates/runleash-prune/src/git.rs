@@ -56,6 +56,9 @@ impl std::fmt::Display for GitVersion {
     }
 }
 
+/// Reflog tips and per-worktree refs returned by `CliGitInspector::read_worktree_tips`.
+type WorktreeTips = (Vec<ObjectId>, Vec<(String, ObjectId)>);
+
 /// Cached verified metadata for one worktree root.
 #[derive(Clone, Debug)]
 struct VerifiedRepo {
@@ -151,12 +154,12 @@ impl<F: SafeFs> CliGitInspector<F> {
                 return Ok(entry.clone());
             }
         }
-        let _ = self.verify_identity(&resolved.path)?;
+        let id = self.verify_identity(&resolved.path)?;
         let guard = self
             .verified
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(&resolved.path).cloned().ok_or_else(|| {
+        guard.get(&id.worktree_root).cloned().ok_or_else(|| {
             GitError::IdentityCheckFailed(format!(
                 "repository `{}` was not verified",
                 resolved.path.to_string_lossy()
@@ -316,7 +319,7 @@ impl<F: SafeFs> CliGitInspector<F> {
         let root_dir = self.fs.open_root(worktree_root).map_err(GitError::Io)?;
         let mut initialized = Vec::new();
         for sub_rel in gitlinks {
-            if is_submodule_initialized(&self.fs, &root_dir, &sub_rel) {
+            if is_submodule_initialized(&self.fs, &root_dir, &sub_rel)? {
                 initialized.push(sub_rel);
             }
         }
@@ -345,7 +348,7 @@ impl<F: SafeFs> CliGitInspector<F> {
             }
             if (tag == b'S' || tag == b's')
                 && (!sparse_checkout_enabled
-                    || entry_exists_beneath(&self.fs, &root_dir, &rel_path))
+                    || entry_exists_beneath(&self.fs, &root_dir, &rel_path)?)
             {
                 skip_worktree_present.push(rel_path);
             }
@@ -354,10 +357,10 @@ impl<F: SafeFs> CliGitInspector<F> {
     }
 
     /// Reads worktree `HEAD` reflog tips and per-worktree refs (for rescue-ref accounting).
-    fn read_worktree_tips(&self, worktree_root: &Path) -> (Vec<ObjectId>, Vec<(String, ObjectId)>) {
+    fn read_worktree_tips(&self, worktree_root: &Path) -> Result<WorktreeTips, GitError> {
         let mut reflog_tips = Vec::new();
         let mut seen = HashSet::new();
-        if let Ok(out) = self.run_git_hardened(
+        match self.run_git_hardened(
             worktree_root,
             &[
                 OsStr::new("reflog"),
@@ -367,40 +370,45 @@ impl<F: SafeFs> CliGitInspector<F> {
             ],
             Some(self.timeout),
         ) {
-            for line in String::from_utf8_lossy(&out).lines() {
-                let oid = line.trim();
-                if is_hex_oid(oid) && seen.insert(oid.to_owned()) {
-                    reflog_tips.push(ObjectId(oid.to_owned()));
+            Ok(out) => {
+                for line in String::from_utf8_lossy(&out).lines() {
+                    let oid = line.trim();
+                    if is_hex_oid(oid) && seen.insert(oid.to_owned()) {
+                        reflog_tips.push(ObjectId(oid.to_owned()));
+                    }
                 }
             }
+            Err(GitError::CommandFailed { ref stderr, .. })
+                if is_missing_or_unborn_head_reflog(stderr) => {}
+            Err(err) => return Err(err),
         }
 
         let mut worktree_refs = Vec::new();
-        if let Ok(out) = self.run_git_hardened(
+        let out = self.run_git_hardened(
             worktree_root,
             &[
                 OsStr::new("for-each-ref"),
                 OsStr::new("--format=%(refname)%00%(objectname)"),
                 OsStr::new("refs/worktree"),
                 OsStr::new("refs/bisect"),
+                OsStr::new("refs/rewritten"),
             ],
             Some(self.timeout),
-        ) {
-            for line in out.split(|&b| b == b'\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                if let Some(nul) = line.iter().position(|&b| b == 0) {
-                    let name = String::from_utf8_lossy(&line[..nul]).into_owned();
-                    let oid = String::from_utf8_lossy(&line[nul + 1..]).trim().to_owned();
-                    if !name.is_empty() && is_hex_oid(&oid) {
-                        worktree_refs.push((name, ObjectId(oid)));
-                    }
+        )?;
+        for line in out.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(nul) = line.iter().position(|&b| b == 0) {
+                let name = String::from_utf8_lossy(&line[..nul]).into_owned();
+                let oid = String::from_utf8_lossy(&line[nul + 1..]).trim().to_owned();
+                if !name.is_empty() && is_hex_oid(&oid) {
+                    worktree_refs.push((name, ObjectId(oid)));
                 }
             }
         }
 
-        (reflog_tips, worktree_refs)
+        Ok((reflog_tips, worktree_refs))
     }
 
     /// Counts commits in `HEAD` not reachable from any local remote-tracking ref.
@@ -571,7 +579,7 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
         report.initialized_submodules = initialized_submodules;
         report.operation_in_progress = operation_in_progress;
 
-        let (reflog_tips, worktree_refs) = self.read_worktree_tips(wt_root);
+        let (reflog_tips, worktree_refs) = self.read_worktree_tips(wt_root)?;
         report.reflog_tips = reflog_tips;
         report.worktree_refs = worktree_refs;
 
@@ -648,7 +656,7 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
     fn unprotected_tips(&self, worktree: &Path) -> Result<Vec<ObjectId>, GitError> {
         let verified = self.verified_repo(worktree)?;
         let wt_root = &verified.identity.worktree_root;
-        let (reflog_tips, worktree_refs) = self.read_worktree_tips(wt_root);
+        let (reflog_tips, worktree_refs) = self.read_worktree_tips(wt_root)?;
 
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
@@ -1121,39 +1129,75 @@ fn detect_operation_in_progress<F: SafeFs>(fs: &F, git_dir: &Path) -> Option<Str
     None
 }
 
-fn is_submodule_initialized<F: SafeFs>(fs: &F, root_dir: &F::Dir, sub_rel: &Path) -> bool {
-    let Ok(sub_dir) = fs.open_dir_beneath(root_dir, sub_rel) else {
-        return false;
-    };
-    if fs.lstat_at(&sub_dir, OsStr::new(".git")).is_ok() {
-        return true;
-    }
-    read_dir_sorted(fs, &sub_dir)
-        .map(|entries| !entries.is_empty())
-        .unwrap_or(true)
+fn is_missing_or_unborn_head_reflog(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unknown revision or path not in the working tree")
+        || lower.contains("does not have any commits yet")
+        || lower.contains("bad revision 'head'")
+        || lower.contains("not a valid ref")
+        || lower.contains("does not have a reflog")
 }
 
-fn entry_exists_beneath<F: SafeFs>(fs: &F, root_dir: &F::Dir, rel_path: &Path) -> bool {
-    let comps: Vec<&OsStr> = rel_path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s),
-            _ => None,
-        })
-        .collect();
+fn is_submodule_initialized<F: SafeFs>(
+    fs: &F,
+    root_dir: &F::Dir,
+    sub_rel: &Path,
+) -> Result<bool, GitError> {
+    let sub_dir = match fs.open_dir_beneath(root_dir, sub_rel) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(GitError::Io(err)),
+    };
+    match fs.lstat_at(&sub_dir, OsStr::new(".git")) {
+        Ok(_) => return Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(GitError::Io(err)),
+    }
+    let entries = read_dir_sorted(fs, &sub_dir).map_err(GitError::Io)?;
+    Ok(!entries.is_empty())
+}
+
+fn entry_exists_beneath<F: SafeFs>(
+    fs: &F,
+    root_dir: &F::Dir,
+    rel_path: &Path,
+) -> Result<bool, GitError> {
+    let mut comps: Vec<&OsStr> = Vec::new();
+    for c in rel_path.components() {
+        match c {
+            Component::Normal(s) => comps.push(s),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(GitError::ParseError(format!(
+                    "unexpected non-relative path from git ls-files: `{}`",
+                    rel_path.to_string_lossy()
+                )));
+            }
+        }
+    }
     let Some((last, parents)) = comps.split_last() else {
-        return false;
+        return Ok(false);
     };
     if parents.is_empty() {
-        return fs.lstat_at(root_dir, last).is_ok();
+        return match fs.lstat_at(root_dir, last) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(GitError::Io(err)),
+        };
     }
     let mut parent_rel = PathBuf::new();
     for p in parents {
         parent_rel.push(p);
     }
-    match fs.open_dir_beneath(root_dir, &parent_rel) {
-        Ok(parent_dir) => fs.lstat_at(&parent_dir, last).is_ok(),
-        Err(_) => false,
+    let parent_dir = match fs.open_dir_beneath(root_dir, &parent_rel) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(GitError::Io(err)),
+    };
+    match fs.lstat_at(&parent_dir, last) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(GitError::Io(err)),
     }
 }
 
@@ -1343,5 +1387,72 @@ mod tests {
             st.ignored_paths,
             vec![PathBuf::from(".env"), PathBuf::from("target/")]
         );
+    }
+
+    #[test]
+    fn submodule_and_skip_worktree_helpers_fail_closed_on_non_notfound_errors() {
+        use runleash_testkit::fs::FakeSafeFs;
+
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/repo"), 1, 1000, 100);
+        fs.add_dir(Path::new("/repo/empty-sub"), 1, 1000, 100);
+        fs.add_dir(Path::new("/repo/init-sub"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/repo/init-sub/.git"),
+            1,
+            1000,
+            100,
+            b"gitdir: ../.git/modules/init-sub\n".to_vec(),
+        );
+        fs.add_symlink(
+            Path::new("/repo/symlink-sub"),
+            1,
+            1000,
+            100,
+            PathBuf::from("/repo/empty-sub"),
+        );
+        fs.add_file(Path::new("/repo/present.txt"), 1, 1000, 100, b"hi".to_vec());
+        fs.add_symlink(
+            Path::new("/repo/symlink-dir"),
+            1,
+            1000,
+            100,
+            PathBuf::from("/repo/empty-sub"),
+        );
+
+        let root_dir = fs.open_root(Path::new("/repo")).unwrap();
+
+        // Uninitialized / missing submodule -> Ok(false)
+        assert!(!is_submodule_initialized(&fs, &root_dir, Path::new("missing-sub")).unwrap());
+        assert!(!is_submodule_initialized(&fs, &root_dir, Path::new("empty-sub")).unwrap());
+        // Initialized submodule -> Ok(true)
+        assert!(is_submodule_initialized(&fs, &root_dir, Path::new("init-sub")).unwrap());
+        // Symlink where submodule directory should be -> Err (fail closed, not Ok(false))
+        assert!(is_submodule_initialized(&fs, &root_dir, Path::new("symlink-sub")).is_err());
+
+        // Present file -> Ok(true); missing file or missing parent -> Ok(false)
+        assert!(entry_exists_beneath(&fs, &root_dir, Path::new("present.txt")).unwrap());
+        assert!(!entry_exists_beneath(&fs, &root_dir, Path::new("absent.txt")).unwrap());
+        assert!(!entry_exists_beneath(&fs, &root_dir, Path::new("no-such-dir/file.txt")).unwrap());
+        // Symlink parent directory -> Err (fail closed)
+        assert!(entry_exists_beneath(&fs, &root_dir, Path::new("symlink-dir/file.txt")).is_err());
+        // Parent traversal path -> Err (fail closed)
+        assert!(entry_exists_beneath(&fs, &root_dir, Path::new("../outside")).is_err());
+    }
+
+    #[test]
+    fn reflog_error_classifier_tolerates_only_missing_or_unborn_head() {
+        assert!(is_missing_or_unborn_head_reflog(
+            "fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree."
+        ));
+        assert!(is_missing_or_unborn_head_reflog(
+            "fatal: your current branch 'main' does not have any commits yet"
+        ));
+        assert!(!is_missing_or_unborn_head_reflog(
+            "fatal: not a git repository (or any of the parent directories): .git"
+        ));
+        assert!(!is_missing_or_unborn_head_reflog(
+            "fatal: unable to read tree: permission denied"
+        ));
     }
 }

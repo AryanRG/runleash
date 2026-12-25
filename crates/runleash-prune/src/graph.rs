@@ -65,7 +65,6 @@ impl DependencyGraph {
     pub fn build<F: SafeFs>(fs: &F, roots: &[PathBuf]) -> io::Result<Self> {
         let mut graph = Self::default();
         let mut visited_dirs: HashSet<FileId> = HashSet::new();
-        let mut visited_alternates: HashSet<FileId> = HashSet::new();
 
         for root in roots {
             let Ok(resolved_root) = fs.resolve(root) else {
@@ -83,7 +82,6 @@ impl DependencyGraph {
                 &root_dir,
                 root_id,
                 &mut visited_dirs,
-                &mut visited_alternates,
                 &mut graph,
             );
         }
@@ -182,7 +180,6 @@ fn walk_for_dependencies<F: SafeFs>(
     dir: &F::Dir,
     dir_id: FileId,
     visited_dirs: &mut HashSet<FileId>,
-    visited_alternates: &mut HashSet<FileId>,
     graph: &mut DependencyGraph,
 ) {
     if !visited_dirs.insert(dir_id) {
@@ -195,7 +192,7 @@ fn walk_for_dependencies<F: SafeFs>(
 
     // 1. Check `.git` (linked worktree, main repo worktrees, and `objects/info/alternates`).
     if entries.iter().any(|e| e.as_os_str() == OsStr::new(".git")) {
-        collect_git_edges(fs, dir_path, dir, visited_alternates, graph);
+        collect_git_edges(fs, dir_path, dir, graph);
     }
 
     // 2. Check `pyvenv.cfg` (interpreter deps, `bin/python` symlinks, `*.pth`, `direct_url.json`).
@@ -280,15 +277,7 @@ fn walk_for_dependencies<F: SafeFs>(
             continue;
         }
 
-        walk_for_dependencies(
-            fs,
-            &child_path,
-            &child_dir,
-            child_id,
-            visited_dirs,
-            visited_alternates,
-            graph,
-        );
+        walk_for_dependencies(fs, &child_path, &child_dir, child_id, visited_dirs, graph);
     }
 }
 
@@ -297,7 +286,6 @@ fn collect_git_edges<F: SafeFs>(
     fs: &F,
     repo_root: &Path,
     repo_dir: &F::Dir,
-    visited_alternates: &mut HashSet<FileId>,
     graph: &mut DependencyGraph,
 ) {
     let Ok(git_stat) = fs.lstat_at(repo_dir, OsStr::new(".git")) else {
@@ -352,15 +340,19 @@ fn collect_git_edges<F: SafeFs>(
                 }
             }
 
-            // Follow `objects/info/alternates` recursively.
+            // Follow `objects/info/alternates` recursively with a per-consumer cycle set.
             let objects_path = git_dir_path.join("objects");
             if let Ok(objects_dir) = fs.open_dir_beneath(&git_dir, Path::new("objects")) {
+                let mut visited_alternates: HashSet<FileId> = HashSet::new();
+                if let Ok(obj_id) = fs.identity(&objects_dir) {
+                    visited_alternates.insert(obj_id);
+                }
                 collect_alternates_recursive(
                     fs,
                     repo_root,
                     &objects_path,
                     &objects_dir,
-                    visited_alternates,
+                    &mut visited_alternates,
                     graph,
                 );
             }
@@ -407,12 +399,17 @@ fn collect_git_edges<F: SafeFs>(
                                 if let Ok(resolved_common) = fs.resolve(&common) {
                                     let objects_path = resolved_common.path.join("objects");
                                     if let Ok(objects_dir) = fs.open_root(&objects_path) {
+                                        let mut visited_alternates: HashSet<FileId> =
+                                            HashSet::new();
+                                        if let Ok(obj_id) = fs.identity(&objects_dir) {
+                                            visited_alternates.insert(obj_id);
+                                        }
                                         collect_alternates_recursive(
                                             fs,
                                             repo_root,
                                             &objects_path,
                                             &objects_dir,
-                                            visited_alternates,
+                                            &mut visited_alternates,
                                             graph,
                                         );
                                     }
@@ -1029,6 +1026,80 @@ mod tests {
             !resolved
                 .external_dependents(ArtifactKind::NodeModules, &[nm_b_res], None, opts)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn shared_intermediate_alternate_preserves_transitive_edges_for_all_consumers() {
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/code"), 1, 1000, 100);
+
+        // Base object store depended on transitively through `/code/mid`.
+        fs.add_dir(Path::new("/code/base"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/base/.git"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/base/.git/objects"), 1, 1000, 100);
+
+        // Intermediate alternate repo pointing to `/code/base/.git/objects`.
+        fs.add_dir(Path::new("/code/mid"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/mid/.git"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/mid/.git/objects"), 1, 1000, 100);
+        fs.add_dir(Path::new("/code/mid/.git/objects/info"), 1, 1000, 100);
+        fs.add_file(
+            Path::new("/code/mid/.git/objects/info/alternates"),
+            1,
+            1000,
+            100,
+            b"/code/base/.git/objects\n".to_vec(),
+        );
+
+        // Two distinct consumer repos both pointing to `/code/mid/.git/objects`.
+        for name in ["consumer-a", "consumer-b"] {
+            let repo = PathBuf::from("/code").join(name);
+            fs.add_dir(&repo, 1, 1000, 100);
+            fs.add_dir(&repo.join(".git"), 1, 1000, 100);
+            fs.add_dir(&repo.join(".git/objects"), 1, 1000, 100);
+            fs.add_dir(&repo.join(".git/objects/info"), 1, 1000, 100);
+            fs.add_file(
+                &repo.join(".git/objects/info/alternates"),
+                1,
+                1000,
+                100,
+                b"/code/mid/.git/objects\n".to_vec(),
+            );
+        }
+
+        // Also add a cycle between cyc-a and cyc-b to verify termination.
+        for (name, target) in [
+            ("cyc-a", "/code/cyc-b/.git/objects\n"),
+            ("cyc-b", "/code/cyc-a/.git/objects\n"),
+        ] {
+            let repo = PathBuf::from("/code").join(name);
+            fs.add_dir(&repo, 1, 1000, 100);
+            fs.add_dir(&repo.join(".git"), 1, 1000, 100);
+            fs.add_dir(&repo.join(".git/objects"), 1, 1000, 100);
+            fs.add_dir(&repo.join(".git/objects/info"), 1, 1000, 100);
+            fs.add_file(
+                &repo.join(".git/objects/info/alternates"),
+                1,
+                1000,
+                100,
+                target.as_bytes().to_vec(),
+            );
+        }
+
+        let graph = DependencyGraph::build(&fs, &[PathBuf::from("/code")]).unwrap();
+        let resolved = graph.resolve(&fs);
+        let opts = PathMatchOptions::platform_default();
+        let base_res = fs.resolve(Path::new("/code/base")).unwrap();
+        let deps = resolved.external_dependents(ArtifactKind::Worktree, &[base_res], None, opts);
+
+        assert!(
+            deps.iter().any(|d| d.contains("/code/consumer-a")),
+            "consumer-a should have transitive edge to base: {deps:?}"
+        );
+        assert!(
+            deps.iter().any(|d| d.contains("/code/consumer-b")),
+            "consumer-b should have transitive edge to base: {deps:?}"
         );
     }
 }
