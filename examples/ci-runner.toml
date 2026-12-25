@@ -1,0 +1,23 @@
+# Use with --config on an ephemeral runner.
+version = 1
+
+[slots]
+count = 1
+
+[run]
+queue_timeout = "30s"
+timeout = "10m"
+disk_floor = "5GiB"
+# Keep workload output in output.log and retain the tail on truncation.
+output = "log"
+log_cap = "8MiB"
+on_log_cap = "truncate"
+
+[policy]
+max_timeout = "10m"
+
+[receipts]
+keep_runs = 4
+keep_days = 1
+max_total_logs = "32MiB"
+record_args = false

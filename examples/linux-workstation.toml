@@ -1,0 +1,20 @@
+# Global config for a 32 to 64 GB Linux workstation.
+version = 1
+
+# Leave slots.count and run.memory unset to split half the machine's RAM
+# across four slots (4 GiB each at 32 GiB, 8 GiB each at 64 GiB).
+# A smaller cgroup v2 limit takes precedence. For example, a systemd
+# scope with MemoryMax=16G gets two slots of 4 GiB each.
+[run]
+timeout = "1h"
+queue_timeout = "15m"
+disk_floor = "20GiB"
+# Divide available CPUs among slots for supported build tools.
+threads = "auto"
+
+[policy]
+max_timeout = "1h30m"
+min_disk_floor = "15GiB"
+
+[check]
+max_swap = "4GiB"

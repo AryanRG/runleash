@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Trait contract tests that require `leash-fixture` (section 6.2 and 6.4).
+//! Shipped examples and trait contracts (sections 6.2 and 6.4).
 
+mod examples;
 mod files;
 mod process;

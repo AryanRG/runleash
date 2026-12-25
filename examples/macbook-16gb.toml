@@ -1,0 +1,26 @@
+# Global config for two to four coding agents on a 16 GB Mac.
+version = 1
+
+[slots]
+count = 2
+
+[run]
+# Each cap covers the entire process tree of one run.
+memory = "3GiB"
+disk_floor = "20GiB"
+
+[policy]
+# Keep project overrides within the same memory and disk budget.
+max_memory = "3GiB"
+min_disk_floor = "20GiB"
+
+[check]
+max_agents = 4
+# Hold at warning pressure if swap usage reaches 2 GiB.
+max_swap = "2GiB"
+
+[prune]
+older_than = "14d"
+min_size = "64MiB"
+# Set this to an existing source tree. Consumer roots are read only.
+consumer_roots = ["~/code"]

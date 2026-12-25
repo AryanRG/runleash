@@ -1528,6 +1528,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_unwrapped_stages_make_a_pipeline_heavy() {
+        let cfg = default_hook_config();
+        let heavy = "cat app.js | eslint --stdin 2>&1 | tee 'lint | report'";
+        let wrapped = "cat app.js | runleash run -- eslint --stdin 2>&1 | tee 'lint | report'";
+        assert_eq!(classify_command(heavy, &cfg), Classification::Heavy);
+        assert_eq!(classify_command(wrapped, &cfg), Classification::Light);
+    }
+
+    #[test]
+    fn quoted_search_terms_do_not_start_commands() {
+        let cfg = default_hook_config();
+        let cmd = r#"git log --grep='fix | pytest' | grep -F "npm test && make""#;
+        assert_eq!(classify_command(cmd, &cfg), Classification::Light);
+    }
+
+    #[test]
+    fn env_prefix_preserves_quoted_script_names_and_watch_exclusions() {
+        let cfg = default_hook_config();
+        let prefix = r#"CI=1 /usr/bin/env -u DEBUG -C "web app" NOTE='idle | pytest'"#;
+        let build = format!("{prefix} npm run 'build:prod'");
+        let watch = format!("{prefix} npm run 'build:watch'");
+        assert_eq!(classify_command(&build, &cfg), Classification::Heavy);
+        assert_eq!(classify_command(&watch, &cfg), Classification::Light);
+    }
+
+    #[test]
+    fn nested_subshells_are_checked_but_command_substitutions_stay_opaque() {
+        let cfg = default_hook_config();
+        let grouped = "(cd api && (cd tests && pytest -k 'a or b'))";
+        let captured = r#"printf '%s\n' "$(cd api && (cd tests && pytest -k 'a or b'))""#;
+        assert_eq!(classify_command(grouped, &cfg), Classification::Heavy);
+        assert_eq!(classify_command(captured, &cfg), Classification::Light);
+    }
+
+    #[test]
+    fn malformed_pipeline_tail_fails_open_even_after_a_heavy_stage() {
+        let cfg = default_hook_config();
+        let cmd = "pytest -q | tee 'unfinished";
+        assert_eq!(classify_command(cmd, &cfg), Classification::Light);
+    }
+
     /// Section 7.2: Corpus of at least 200 commands labelled heavy or light.
     /// Zero light commands may be denied (100% precision), and at least 95% of
     /// heavy commands must be detected.
