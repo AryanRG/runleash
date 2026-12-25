@@ -930,6 +930,7 @@ dependencies = [
 name = "runleash-prune"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "runleash-core",
  "runleash-testkit",
  "serde",

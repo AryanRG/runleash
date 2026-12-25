@@ -70,8 +70,8 @@ use crate::state::{
     run_retention_if_due, transition_phase,
 };
 use crate::tmpdir::{
-    TmpDirError, create_run_tmp_dir, probe_tmp_root_for_disk, remove_run_tmp_dir,
-    validate_configured_tmp_root,
+    TmpDirError, create_run_tmp_dir, is_write_blocked_error, probe_tmp_root_for_disk,
+    remove_run_tmp_dir, validate_configured_tmp_root,
 };
 
 /// Timeout waiting for the guardian's 1-byte readiness signal (section 4.6: 5 s).
@@ -412,7 +412,13 @@ fn run_supervisor_with_probes(
     if let Err(err) = validate_configured_tmp_root(&req.config.run.tmp_root) {
         return match err {
             TmpDirError::Config(msg) => Err(SupervisorError::Usage(msg)),
-            TmpDirError::Io(io_err) => Err(SupervisorError::Internal(io_err.to_string())),
+            TmpDirError::Io { path, source } => {
+                Err(SupervisorError::Internal(format_write_blocked_message(
+                    &format!("failed to access temp root `{}`", path.display()),
+                    &path,
+                    &source,
+                )))
+            }
         };
     }
 
@@ -654,8 +660,26 @@ fn run_supervisor_with_probes(
                 Vec::new(),
             ));
         }
-        Err(QueueError::FlockUnsupported { source, .. } | QueueError::Io { source, .. }) => {
+        Err(QueueError::FlockUnsupported { source, .. }) => {
             let _ = writeln!(io::stderr(), "runleash: {source}");
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::Internal,
+                exit_code::INTERNAL,
+                queued_at,
+                u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+        Err(QueueError::Io { context, source }) => {
+            let _ = writeln!(
+                io::stderr(),
+                "runleash: {}",
+                format_write_blocked_message(&context, &req.state_dir, &source)
+            );
             return Ok(finish_not_started(
                 &req,
                 run_id,
@@ -731,7 +755,25 @@ fn run_supervisor_with_probes(
         Err(err) => {
             remove_reserve(&run_dir);
             discard_unstarted_run_dir(&layout, &run_id, slot_lease);
-            let _ = writeln!(io::stderr(), "runleash: {err}");
+            match &err {
+                TmpDirError::Io { path, source } => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "runleash: {}",
+                        format_write_blocked_message(
+                            &format!(
+                                "failed to create private temp directory under `{}`",
+                                path.display()
+                            ),
+                            path,
+                            source,
+                        )
+                    );
+                }
+                TmpDirError::Config(_) => {
+                    let _ = writeln!(io::stderr(), "runleash: {err}");
+                }
+            }
             return Ok(finish_not_started(
                 &req,
                 run_id,
@@ -2441,6 +2483,17 @@ fn abort_setup_after_run_dir(
     }
 }
 
+fn format_write_blocked_message(context: &str, blocked_path: &Path, source: &io::Error) -> String {
+    if is_write_blocked_error(source) {
+        format!(
+            "{context}: {source}\nrunleash: hint: if running inside a sandbox, allow writes to `{}` or set `hook.mode = \"observe\"` in your global config.",
+            blocked_path.display()
+        )
+    } else {
+        format!("{context}: {source}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_not_started(
     req: &SupervisorRequest,
@@ -2930,5 +2983,25 @@ mod tests {
             survivor_entries[0].pid,
             900 + i32::try_from(MAX_EXTRA_ESCAPEE_PASSES).unwrap()
         );
+    }
+
+    #[test]
+    fn write_blocked_diagnostic_adds_sandbox_hint_only_for_permission_or_readonly_errors() {
+        let path = Path::new("/blocked/state");
+
+        let perm = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let msg_perm = format_write_blocked_message("failed to init", path, &perm);
+        assert!(msg_perm.contains("/blocked/state"));
+        assert!(msg_perm.contains("hook.mode = \"observe\""));
+
+        let ro = io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "read-only");
+        let msg_ro = format_write_blocked_message("failed to init", path, &ro);
+        assert!(msg_ro.contains("/blocked/state"));
+        assert!(msg_ro.contains("hook.mode = \"observe\""));
+
+        let other = io::Error::new(io::ErrorKind::NotFound, "missing");
+        let msg_other = format_write_blocked_message("failed to init", path, &other);
+        assert!(msg_other.contains("failed to init"));
+        assert!(!msg_other.contains("hook.mode = \"observe\""));
     }
 }

@@ -346,4 +346,176 @@ mod tests {
         assert_eq!(errs[0].0, 2);
         assert_eq!(index.unfinished(), vec![rec]);
     }
+
+    use proptest::prelude::*;
+
+    fn arb_kind() -> impl Strategy<Value = JournalRecordKind> {
+        prop_oneof![
+            Just(JournalRecordKind::Renaming),
+            Just(JournalRecordKind::Deleting),
+            Just(JournalRecordKind::Worktree),
+            Just(JournalRecordKind::Done),
+            Just(JournalRecordKind::Aborted),
+            Just(JournalRecordKind::Restored),
+            Just(JournalRecordKind::RestoreBlocked),
+            Just(JournalRecordKind::Failed),
+        ]
+    }
+
+    fn arb_dir_entry() -> impl Strategy<Value = JournalDirEntry> {
+        (0u64..8, any::<bool>()).prop_map(|(ino, has_trash)| JournalDirEntry {
+            original_path: PathBuf::from(format!("/code/pkg-{ino}/node_modules")),
+            trash_path: has_trash
+                .then(|| PathBuf::from(format!("/code/pkg-{ino}/.runleash-trash-{ino}"))),
+            id: FileId {
+                device: 1,
+                inode: ino,
+            },
+        })
+    }
+
+    fn arb_record() -> impl Strategy<Value = JournalRecord> {
+        (
+            prop::sample::select(vec!["apply-1", "apply-2", "apply-3"]),
+            prop::sample::select(vec!["item-a", "item-b", "item-c"]),
+            arb_kind(),
+            prop::collection::vec(arb_dir_entry(), 0..4),
+        )
+            .prop_map(|(apply_id, item_id, kind, dirs)| make_record(apply_id, item_id, kind, dirs))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_journal_fold_is_deterministic_and_preserves_final_record_invariants(
+            records in prop::collection::vec(arb_record(), 0..40)
+        ) {
+            let mut idx_a = JournalIndex::new();
+            let mut idx_b = JournalIndex::new();
+            for rec in &records {
+                idx_a.insert(rec.clone());
+                idx_b.insert(rec.clone());
+            }
+
+            // Deterministic folding across identical runs.
+            prop_assert_eq!(idx_a.latest_records(), idx_b.latest_records());
+            prop_assert_eq!(idx_a.unfinished(), idx_b.unfinished());
+
+            // Check per-key invariants against the input sequence.
+            let mut keys: std::collections::BTreeSet<(String, String)> =
+                std::collections::BTreeSet::new();
+            for rec in &records {
+                keys.insert((rec.apply_id.clone(), rec.item_id.clone()));
+            }
+
+            for key in keys {
+                let per_key: Vec<&JournalRecord> = records
+                    .iter()
+                    .filter(|r| r.apply_id == key.0 && r.item_id == key.1)
+                    .collect();
+                let folded = idx_a
+                    .latest_records()
+                    .get(&key)
+                    .expect("seen key must exist in index");
+
+                if let Some(first_final) = per_key.iter().find(|r| r.kind.is_final()) {
+                    // Once closed with a final record, no subsequent record may reopen
+                    // or replace it, and it must never appear in `unfinished()`.
+                    prop_assert!(folded.kind.is_final());
+                    prop_assert_eq!(folded, *first_final);
+                    prop_assert!(
+                        !idx_a
+                            .unfinished()
+                            .iter()
+                            .any(|u| u.apply_id == key.0 && u.item_id == key.1)
+                    );
+                    let expected_leftover = matches!(
+                        first_final.kind,
+                        JournalRecordKind::RestoreBlocked | JournalRecordKind::Failed
+                    );
+                    prop_assert_eq!(
+                        idx_a
+                            .leftover_trash_records()
+                            .iter()
+                            .any(|r| r.apply_id == key.0 && r.item_id == key.1),
+                        expected_leftover
+                    );
+                } else {
+                    // Without a final record, the key remains unfinished.
+                    prop_assert!(!folded.kind.is_final());
+                    prop_assert!(
+                        idx_a
+                            .unfinished()
+                            .iter()
+                            .any(|u| u.apply_id == key.0 && u.item_id == key.1)
+                    );
+                    let saw_del_or_wt = per_key.iter().any(|r| {
+                        matches!(
+                            r.kind,
+                            JournalRecordKind::Deleting | JournalRecordKind::Worktree
+                        )
+                    });
+                    if saw_del_or_wt {
+                        // Renaming can never regress Deleting or Worktree.
+                        prop_assert_ne!(folded.kind, JournalRecordKind::Renaming);
+                    } else {
+                        // Only Renaming records: cumulative directory count is non-decreasing.
+                        let max_dirs = per_key
+                            .iter()
+                            .map(|r| r.directories.len())
+                            .max()
+                            .unwrap_or(0);
+                        prop_assert_eq!(folded.kind, JournalRecordKind::Renaming);
+                        prop_assert_eq!(folded.directories.len(), max_dirs);
+                    }
+                }
+            }
+
+            // Round-tripping through JSONL with interleaved corrupt lines must yield
+            // the exact same folded state without panicking.
+            let mut jsonl = String::new();
+            for (i, rec) in records.iter().enumerate() {
+                let line = encode_record(rec).expect("encode record");
+                jsonl.push_str(&line);
+                jsonl.push('\n');
+                if i % 5 == 0 {
+                    jsonl.push_str("{corrupt json line\n\n");
+                }
+            }
+            let mut from_jsonl = JournalIndex::new();
+            let _errs = from_jsonl.ingest_jsonl(&jsonl);
+            prop_assert_eq!(from_jsonl.latest_records(), idx_a.latest_records());
+        }
+
+        #[test]
+        fn prop_ingest_jsonl_never_panics_on_arbitrary_utf8(text in "\\PC{0,300}") {
+            let mut idx = JournalIndex::new();
+            let _ = idx.ingest_jsonl(&text);
+            let _ = idx.unfinished();
+            let _ = idx.leftover_trash_records();
+        }
+
+        #[test]
+        fn prop_most_severe_recovery_kind_is_order_independent(
+            kinds in prop::collection::vec(
+                prop_oneof![
+                    Just(JournalRecordKind::Aborted),
+                    Just(JournalRecordKind::Restored),
+                    Just(JournalRecordKind::RestoreBlocked),
+                    Just(JournalRecordKind::Failed),
+                ],
+                1..20
+            )
+        ) {
+            let mut reversed = kinds.clone();
+            reversed.reverse();
+            let forward_res = most_severe_recovery_kind(&kinds);
+            let reverse_res = most_severe_recovery_kind(&reversed);
+            prop_assert_eq!(forward_res, reverse_res);
+            for k in &kinds {
+                prop_assert!(recovery_severity_rank(forward_res) >= recovery_severity_rank(*k));
+            }
+        }
+    }
 }
