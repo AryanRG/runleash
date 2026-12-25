@@ -19,8 +19,8 @@ use runleash_sys::unix::flock::{
 };
 
 use crate::state::{
-    RunPhase, RunRecord, StateLayout, TicketRecord, parse_slot_filename, read_phase_in_dir,
-    read_run_record, read_ticket_record, sort_ticket_entries,
+    RunPhase, RunRecord, StateLayout, TicketRecord, is_valid_run_id, parse_slot_filename,
+    read_phase_in_dir, read_run_record, read_ticket_record, sort_ticket_entries,
 };
 
 /// Maximum time a read-only observer polls for `LOCK_SH` on `admission.lock`.
@@ -106,13 +106,24 @@ impl StateLiveRuns {
     }
 
     /// Returns `true` if `run_id` is currently alive per section 3.3.3:
-    /// its `run.lock` is held AND its forward-read phase is `RunPhase::Running`.
+    /// `run_id` is a valid single path component, its `runs/<run_id>` directory is
+    /// a real directory, its `run.lock` is held, and its forward-read phase is
+    /// `RunPhase::Running`.
     pub fn is_run_alive(&self, run_id: &str) -> io::Result<bool> {
+        if !is_valid_run_id(run_id) {
+            return Ok(false);
+        }
         let layout = StateLayout::new(self.state_dir.clone());
+        let (Some(run_dir), Some(run_lock)) =
+            (layout.try_run_dir(run_id), layout.try_run_lock_path(run_id))
+        else {
+            return Ok(false);
+        };
         let _shared = acquire_shared_admission_lock(&layout)?;
 
-        let run_dir = layout.run_dir(run_id);
-        let run_lock = layout.run_lock_path(run_id);
+        if !dir_exists(&run_dir)? {
+            return Ok(false);
+        }
         if !is_locked_by_other(&run_lock)? {
             return Ok(false);
         }
@@ -143,7 +154,7 @@ impl StateLiveRuns {
             });
         }
 
-        let _shared = acquire_shared_admission_lock(&layout)?;
+        let _shared = acquire_shared_admission_lock_if_initialized(&layout)?;
         let mut warnings = Vec::new();
 
         let active_slots = count_locked_slots(&layout)?;
@@ -196,7 +207,7 @@ impl SlotProbe for StateLiveRuns {
             });
         }
 
-        let _shared = acquire_shared_admission_lock(&layout)?;
+        let _shared = acquire_shared_admission_lock_if_initialized(&layout)?;
         let active = count_locked_slots(&layout)?;
         let waiting = count_locked_waiters(&layout)?;
 
@@ -206,6 +217,23 @@ impl SlotProbe for StateLiveRuns {
             waiting,
         })
     }
+}
+
+/// Acquires `LOCK_SH` on `admission.lock`, retrying once if `admission.lock` was
+/// initially absent while `ensure_private_dirs` concurrently initialized `slots/`,
+/// `queue/`, or `runs/` after creating `admission.lock`.
+fn acquire_shared_admission_lock_if_initialized(
+    layout: &StateLayout,
+) -> io::Result<Option<FileLock>> {
+    let shared = acquire_shared_admission_lock(layout)?;
+    if shared.is_none()
+        && (dir_exists(&layout.slots_dir())?
+            || dir_exists(&layout.queue_dir())?
+            || dir_exists(&layout.runs_dir())?)
+    {
+        return acquire_shared_admission_lock(layout);
+    }
+    Ok(shared)
 }
 
 /// Acquires `LOCK_SH` on `admission.lock` if it exists, polling non-blockingly up
@@ -228,6 +256,9 @@ fn acquire_shared_admission_lock(layout: &StateLayout) -> io::Result<Option<File
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) if is_flock_unsupported(&err) => {
+                if err.kind() == io::ErrorKind::Unsupported && err.raw_os_error().is_none() {
+                    return Err(err);
+                }
                 return Err(format_flock_unsupported(&layout.root, &err));
             }
             Err(err) => return Err(err),
@@ -464,7 +495,7 @@ mod tests {
         layout.ensure_private_dirs().unwrap();
 
         // 1. Stale run: run.json + phase.running + unlocked run.lock -> must be IGNORED.
-        let stale_dir = layout.run_dir("run-stale");
+        let stale_dir = layout.try_run_dir("run-stale").unwrap();
         fs::create_dir(&stale_dir).unwrap();
         write_initial_phase(&stale_dir).unwrap();
         layout
@@ -486,7 +517,7 @@ mod tests {
         }
 
         // 2. Finished run: run.lock still momentarily held, but phase.finished -> IGNORED.
-        let finished_dir = layout.run_dir("run-finished");
+        let finished_dir = layout.try_run_dir("run-finished").unwrap();
         fs::create_dir(&finished_dir).unwrap();
         fs::write(finished_dir.join(RunPhase::Finished.file_name()), b"").unwrap();
         layout
@@ -505,7 +536,7 @@ mod tests {
             .unwrap();
 
         // 3. Active run: run.lock held + phase.running -> REPORTED.
-        let active_dir = layout.run_dir("run-active");
+        let active_dir = layout.try_run_dir("run-active").unwrap();
         fs::create_dir(&active_dir).unwrap();
         write_initial_phase(&active_dir).unwrap();
         layout
@@ -525,7 +556,6 @@ mod tests {
 
         // 4. Queued waiter: locked ticket -> REPORTED; unlocked stale ticket -> IGNORED.
         let live_ticket_path = layout.ticket_path(1);
-        let live_ticket_lock = FileLock::try_lock_exclusive_create_new(&live_ticket_path).unwrap();
         let live_ticket_json = serde_json::to_vec(&TicketRecord::new(
             1,
             "waiter-1".to_owned(),
@@ -535,9 +565,8 @@ mod tests {
             0,
         ))
         .unwrap();
-        live_ticket_lock
-            .write_all_and_sync(&live_ticket_json)
-            .unwrap();
+        let live_ticket_lock =
+            FileLock::create_locked_atomic(&live_ticket_path, &live_ticket_json).unwrap();
 
         let stale_ticket_path = layout.ticket_path(2);
         fs::write(
@@ -596,6 +625,147 @@ mod tests {
 
         assert!(!probe.is_run_alive("run-active").unwrap());
         assert!(probe.working_directories().unwrap().is_empty());
+        assert_eq!(
+            probe.slot_counts(2).unwrap(),
+            SlotCounts {
+                active: 0,
+                total: 2,
+                waiting: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn is_run_alive_rejects_invalid_and_traversal_run_ids() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        // Place a real locked run inside a sibling directory (`state/other`) and in an
+        // outside attacker directory to prove traversal cannot reach them.
+        let sibling_dir = state_dir.join("other");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        write_initial_phase(&sibling_dir).unwrap();
+        let _sibling_lock = FileLock::try_lock_exclusive(&sibling_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+
+        let attacker_dir = tmp.path().join("attacker");
+        fs::create_dir_all(&attacker_dir).unwrap();
+        write_initial_phase(&attacker_dir).unwrap();
+        let _attacker_lock = FileLock::try_lock_exclusive(&attacker_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+
+        let attacker_abs = attacker_dir.to_string_lossy().into_owned();
+        let probe = StateLiveRuns::new(state_dir);
+
+        for bad_id in [
+            "/tmp/attacker",
+            attacker_abs.as_str(),
+            "../other",
+            ".",
+            "..",
+            "",
+            "a/b",
+            "a\0b",
+        ] {
+            assert!(
+                !probe.is_run_alive(bad_id).unwrap(),
+                "expected is_run_alive({bad_id:?}) to return Ok(false)"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_and_truncated_run_json_records_warnings_without_failing_check_or_prune() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        // 1. Valid active run (locked + valid run.json).
+        let valid_dir = layout.try_run_dir("run-valid").unwrap();
+        fs::create_dir(&valid_dir).unwrap();
+        write_initial_phase(&valid_dir).unwrap();
+        layout
+            .write_run_record(
+                &valid_dir,
+                &RunRecord::new(
+                    "run-valid".to_owned(),
+                    "cargo test".to_owned(),
+                    Path::new("/work/valid"),
+                    Some(0),
+                ),
+            )
+            .unwrap();
+        let _valid_lock = FileLock::try_lock_exclusive(&valid_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+
+        // 2. Locked run with corrupt JSON.
+        let corrupt_locked_dir = layout.try_run_dir("run-corrupt-locked").unwrap();
+        fs::create_dir(&corrupt_locked_dir).unwrap();
+        write_initial_phase(&corrupt_locked_dir).unwrap();
+        fs::write(corrupt_locked_dir.join("run.json"), "{\"run_id\": \"broken").unwrap();
+        let _corrupt_lock = FileLock::try_lock_exclusive(&corrupt_locked_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+
+        // 3. Locked run with 0-byte truncated run.json.
+        let truncated_locked_dir = layout.try_run_dir("run-truncated-locked").unwrap();
+        fs::create_dir(&truncated_locked_dir).unwrap();
+        write_initial_phase(&truncated_locked_dir).unwrap();
+        fs::write(truncated_locked_dir.join("run.json"), b"").unwrap();
+        let _truncated_lock = FileLock::try_lock_exclusive(&truncated_locked_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+
+        // 4. Unlocked run with corrupt/truncated run.json (stale crashed run).
+        let corrupt_unlocked_dir = layout.try_run_dir("run-corrupt-unlocked").unwrap();
+        fs::create_dir(&corrupt_unlocked_dir).unwrap();
+        write_initial_phase(&corrupt_unlocked_dir).unwrap();
+        fs::write(corrupt_unlocked_dir.join("run.lock"), b"").unwrap();
+        fs::write(corrupt_unlocked_dir.join("run.json"), "not valid json").unwrap();
+
+        let probe = StateLiveRuns::new(state_dir);
+
+        // inspect succeeds, keeps the valid run, records warnings for the two locked corrupt
+        // records, and ignores the unlocked corrupt record cleanly.
+        let snapshot = probe.inspect(2).unwrap();
+        assert_eq!(snapshot.active_runs.len(), 1);
+        assert_eq!(snapshot.active_runs[0].run_id, "run-valid");
+        assert_eq!(
+            snapshot.warnings.len(),
+            2,
+            "expected 2 warnings for locked corrupt/truncated run.json, got {:?}",
+            snapshot.warnings
+        );
+        assert!(
+            snapshot
+                .warnings
+                .iter()
+                .any(|w| w.contains("run-corrupt-locked"))
+        );
+        assert!(
+            snapshot
+                .warnings
+                .iter()
+                .any(|w| w.contains("run-truncated-locked"))
+        );
+        assert!(
+            !snapshot
+                .warnings
+                .iter()
+                .any(|w| w.contains("run-corrupt-unlocked"))
+        );
+
+        // `prune` (working_directories) and `check` (slot_counts) both succeed without failing.
+        assert_eq!(
+            probe.working_directories().unwrap(),
+            vec![PathBuf::from("/work/valid")]
+        );
         assert_eq!(
             probe.slot_counts(2).unwrap(),
             SlotCounts {

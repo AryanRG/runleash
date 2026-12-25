@@ -6,15 +6,18 @@
 //! descriptor without calling `LOCK_UN`, so a duplicated descriptor held by a
 //! guardian process keeps the lock alive until both processes close it.
 
+use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
-use runleash_core::traits::FileId;
+use runleash_core::traits::{FileId, FileKind};
 use rustix::fs::{self as rfs, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::unix::safe_fs::{mode_from_u32, stat_id};
+use crate::unix::safe_fs::{mode_from_u32, stat_id, stat_kind, stat_mode};
 
 /// Degraded tag emitted when the state directory resides on a known network filesystem.
 pub const NETWORK_FS_DEGRADED: &str = "state_dir_network_fs";
@@ -24,6 +27,12 @@ pub const FLOCK_UNSUPPORTED_DEGRADED: &str = "flock_unsupported";
 
 /// Maximum retries when a lock file's inode changes concurrently between `open` and `flock`.
 const MAX_INODE_VERIFY_RETRIES: usize = 16;
+
+/// Maximum retries when picking a unique sibling temp filename for atomic locked creation.
+const MAX_ATOMIC_CREATE_RETRIES: usize = 16;
+
+/// Private directory mode enforced on state directories (`0o700`).
+const PRIVATE_DIR_MODE: u32 = 0o700;
 
 /// Private file mode used when creating lock files (`0o600`).
 const LOCK_FILE_MODE: u32 = 0o600;
@@ -182,6 +191,88 @@ impl FileLock {
         }
     }
 
+    /// Atomically publishes a newly created, exclusively locked, and `fsync`ed file
+    /// at `target` containing `bytes`.
+    ///
+    /// Creates a unique sibling temporary file `.tmp.<stem>.<rand>` with
+    /// `O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` (mode `0o600`), acquires
+    /// `LOCK_EX | LOCK_NB` on its descriptor, writes and `fsync`s `bytes`, and then
+    /// renames it to `target` (preserving the `flock` on the inode). No observer can
+    /// contend with creation or read an empty file.
+    pub fn create_locked_atomic(target: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let parent = target.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("lock target `{}` has no parent directory", target.display()),
+            )
+        })?;
+        let stem = target
+            .file_stem()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| "lock".into());
+
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mode = mode_from_u32(LOCK_FILE_MODE);
+
+        let mut tmp_path = None;
+        let mut fd = None;
+        for _ in 0..MAX_ATOMIC_CREATE_RETRIES {
+            let suffix = random_hex_suffix()?;
+            let candidate = parent.join(format!(".tmp.{stem}.{suffix}"));
+            match rfs::open(&candidate, flags, mode) {
+                Ok(opened) => {
+                    tmp_path = Some(candidate);
+                    fd = Some(opened);
+                    break;
+                }
+                Err(Errno::EXIST) => continue,
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+
+        let (Some(tmp_path), Some(fd)) = (tmp_path, fd) else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create unique temp lock file for `{}`",
+                    target.display()
+                ),
+            ));
+        };
+
+        match try_flock_nonblocking(&fd, FlockOperation::NonBlockingLockExclusive, target) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "newly created temp lock file `{}` was unexpectedly contended",
+                        tmp_path.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+
+        let lock = Self { fd };
+        if let Err(err) = lock.write_all_and_sync(bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        Ok(lock)
+    }
+
     /// Attempts to acquire a non-blocking shared `flock` on an existing file at
     /// `path`, opening it read-only (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`).
     ///
@@ -261,6 +352,153 @@ impl FileLock {
     }
 }
 
+/// Opens an existing directory without following symlinks (`O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`), verifies via `fstat` that it is a real directory owned
+/// by `expected_uid`, and sets mode `0o700` via `fchmod` if `(st_mode & 0o7777) != 0o700`.
+///
+/// Trailing slashes on `dir` (except `"/"`) are stripped first so a trailing slash
+/// cannot bypass `O_NOFOLLOW` on symlinked paths.
+pub fn verify_and_chmod_private_dir(dir: &Path, expected_uid: u32) -> io::Result<()> {
+    let clean = strip_trailing_slashes_path(dir);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match rfs::open(clean.as_path(), flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "state path `{}` exists and is not a directory",
+                    clean.display()
+                ),
+            ));
+        }
+        Err(err) => return Err(io::Error::from(err)),
+    };
+
+    let st = rfs::fstat(&fd).map_err(io::Error::from)?;
+    if stat_kind(&st) != FileKind::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "state path `{}` exists and is not a directory",
+                clean.display()
+            ),
+        ));
+    }
+    if st.st_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "state directory `{}` is owned by uid {}, expected {}",
+                clean.display(),
+                st.st_uid,
+                expected_uid
+            ),
+        ));
+    }
+    if (stat_mode(&st) & 0o7777) != PRIVATE_DIR_MODE {
+        rfs::fchmod(&fd, mode_from_u32(PRIVATE_DIR_MODE)).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+/// Ensures a private regular file (`0o600`) exists at `path` without following
+/// symlinks and with `O_CLOEXEC` set.
+///
+/// Verifies via `fstat` that the descriptor refers to a regular file owned by
+/// `expected_uid` and tightens its mode via `fchmod` if `(st_mode & 0o7777) != 0o600`.
+pub fn ensure_private_file(path: &Path, expected_uid: u32) -> io::Result<()> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = mode_from_u32(LOCK_FILE_MODE);
+    let fd = match rfs::open(path, flags, mode) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("state file `{}` is a symlink", path.display()),
+            ));
+        }
+        Err(err) => return Err(io::Error::from(err)),
+    };
+
+    let st = rfs::fstat(&fd).map_err(io::Error::from)?;
+    if stat_kind(&st) != FileKind::Regular {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("state file `{}` is not a regular file", path.display()),
+        ));
+    }
+    if st.st_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "state file `{}` is owned by uid {}, expected {}",
+                path.display(),
+                st.st_uid,
+                expected_uid
+            ),
+        ));
+    }
+    if (stat_mode(&st) & 0o7777) != LOCK_FILE_MODE {
+        rfs::fchmod(&fd, mode).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+/// Opens `path` read-only with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY`,
+/// verifies via `fstat` that the descriptor refers to a regular file, and returns it
+/// as a [`File`].
+///
+/// Rejects symlinks, directories, FIFOs, devices, and sockets with `InvalidData`
+/// without blocking on FIFOs.
+pub fn open_regular_readonly(path: &Path) -> io::Result<File> {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let fd = match rfs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("`{}` is a symlink, not a regular file", path.display()),
+            ));
+        }
+        Err(err) => return Err(io::Error::from(err)),
+    };
+    let st = rfs::fstat(&fd).map_err(io::Error::from)?;
+    if stat_kind(&st) != FileKind::Regular {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("`{}` is not a regular file", path.display()),
+        ));
+    }
+    Ok(File::from(fd))
+}
+
+fn strip_trailing_slashes_path(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == bytes.len() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(OsString::from_vec(bytes[..end].to_vec()))
+    }
+}
+
+fn random_hex_suffix() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| io::Error::other(format!("getrandom failed: {err}")))?;
+    let mut hex = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 /// Probes whether another open file description currently holds an exclusive
 /// `flock` on `path` without creating the file.
 ///
@@ -294,8 +532,14 @@ pub fn is_flock_unsupported(err: &io::Error) -> bool {
 
 /// Wraps an unsupported-`flock` error with an actionable message naming `RUNLEASH_STATE_DIR`
 /// (section 3.7.3).
+///
+/// If `err` is already a formatted `Unsupported` error (no raw OS errno), passes it
+/// through without double-wrapping.
 #[must_use]
 pub fn format_flock_unsupported(path: &Path, err: &io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::Unsupported && err.raw_os_error().is_none() {
+        return io::Error::new(io::ErrorKind::Unsupported, err.to_string());
+    }
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
@@ -691,6 +935,144 @@ mod tests {
         // Local temp dir should not report a network filesystem.
         let net = detect_network_fs(&dir).unwrap();
         assert!(net.is_none(), "unexpected network fs on temp dir: {net:?}");
+
+        // Formatting an already-formatted Unsupported error does not double-wrap.
+        let formatted_once = format_flock_unsupported(&dir, &eop);
+        let formatted_twice = format_flock_unsupported(&dir, &formatted_once);
+        assert_eq!(formatted_twice.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(formatted_twice.to_string(), formatted_once.to_string());
+        assert_eq!(
+            formatted_twice
+                .to_string()
+                .matches("does not support flock")
+                .count(),
+            1
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn create_locked_atomic_publishes_locked_populated_file_with_cloexec() {
+        let dir = temp_dir("atomic-lock");
+        let target = dir.join("00000000000000000007.json");
+        let payload = b"{\"ticket\":7,\"run_id\":\"r7\"}\n";
+
+        let lock = FileLock::create_locked_atomic(&target, payload).unwrap();
+
+        let fd_flags = rustix::io::fcntl_getfd(lock.as_fd()).unwrap();
+        assert!(fd_flags.contains(FdFlags::CLOEXEC));
+
+        let meta = fs::symlink_metadata(&target).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(is_locked_by_other(&target).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), payload);
+
+        // No leftover sibling .tmp.* files.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "00000000000000000007.json");
+
+        drop(lock);
+        assert!(!is_locked_by_other(&target).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_and_chmod_private_dir_tightens_mode_and_rejects_trailing_slash_symlink() {
+        let dir = temp_dir("priv-dir");
+        let euid = current_euid();
+
+        let real_dir = dir.join("real");
+        fs::create_dir(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        verify_and_chmod_private_dir(&real_dir, euid).unwrap();
+        let mode = fs::symlink_metadata(&real_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o700);
+
+        // Symlink and symlink with trailing slash(es) must both fail closed.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+        for candidate in [
+            link.clone(),
+            PathBuf::from(format!("{}/", link.display())),
+            PathBuf::from(format!("{}///", link.display())),
+        ] {
+            let err = verify_and_chmod_private_dir(&candidate, euid).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {}, got {err:?}",
+                candidate.display()
+            );
+        }
+
+        // Regular file must be rejected as non-directory.
+        let file = dir.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        let err = verify_and_chmod_private_dir(&file, euid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Private file helper creates 0o600, tightens 0o644, and rejects symlinks.
+        let priv_file = dir.join("admission.lock");
+        ensure_private_file(&priv_file, euid).unwrap();
+        fs::set_permissions(&priv_file, fs::Permissions::from_mode(0o644)).unwrap();
+        ensure_private_file(&priv_file, euid).unwrap();
+        let fmode = fs::symlink_metadata(&priv_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(fmode, 0o600);
+
+        let file_link = dir.join("file-link");
+        std::os::unix::fs::symlink(&priv_file, &file_link).unwrap();
+        let link_err = ensure_private_file(&file_link, euid).unwrap_err();
+        assert_eq!(link_err.kind(), io::ErrorKind::InvalidInput);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_regular_readonly_rejects_symlinks_dirs_and_fifos() {
+        use std::io::Read;
+
+        let dir = temp_dir("open-reg");
+        let reg = dir.join("data.json");
+        fs::write(&reg, b"{\"ok\":true}\n").unwrap();
+
+        let mut f = open_regular_readonly(&reg).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "{\"ok\":true}\n");
+
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        let link_err = open_regular_readonly(&link).unwrap_err();
+        assert_eq!(link_err.kind(), io::ErrorKind::InvalidData);
+
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let dir_err = open_regular_readonly(&subdir).unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidData);
+
+        let fifo = dir.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo should succeed");
+        let fifo_err = open_regular_readonly(&fifo).unwrap_err();
+        assert_eq!(fifo_err.kind(), io::ErrorKind::InvalidData);
 
         fs::remove_dir_all(&dir).unwrap();
     }

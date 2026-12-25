@@ -4,10 +4,12 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use runleash_sys::unix::flock::current_euid;
+use runleash_sys::unix::flock::{
+    current_euid, ensure_private_file, open_regular_readonly, verify_and_chmod_private_dir,
+};
 use serde::{Deserialize, Serialize};
 
 /// Exact number of zero-padded decimal digits in a ticket filename (`u64` max is 20 digits).
@@ -24,6 +26,9 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 
 /// Private file permission mode (`0o600`).
 const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Maximum retry attempts when creating/verifying a private state directory concurrently.
+const MAX_ENSURE_DIR_ATTEMPTS: usize = 8;
 
 /// Phase of a run record. Phases move forward only: `Running -> Reaping -> Finished`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -357,17 +362,34 @@ pub fn quarantine_corrupt(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-/// Reads a regular file up to `max_bytes`, rejecting symlinks, non-regular files,
-/// and oversized files.
-pub fn read_regular_capped(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("`{}` is not a regular file", path.display()),
-        ));
+/// Returns `true` if `run_id` is a safe single path component (non-empty, not `.` or `..`,
+/// and containing no `/` or NUL byte).
+#[must_use]
+pub fn is_valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id != "."
+        && run_id != ".."
+        && !run_id.bytes().any(|b| b == b'/' || b == 0)
+}
+
+/// Strips trailing `/` bytes from `path` while preserving `"/"`.
+fn strip_trailing_slashes(path: PathBuf) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
     }
-    let file = File::open(path)?;
+    if end == bytes.len() {
+        path
+    } else {
+        PathBuf::from(OsString::from_vec(bytes[..end].to_vec()))
+    }
+}
+
+/// Reads a regular file up to `max_bytes`, rejecting symlinks, non-regular files,
+/// and oversized files without following symlinks or blocking on FIFOs.
+pub fn read_regular_capped(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = open_regular_readonly(path)?;
     let mut buf = Vec::new();
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
@@ -473,9 +495,13 @@ pub struct StateLayout {
 }
 
 impl StateLayout {
+    /// Creates a [`StateLayout`], stripping any trailing slashes from `root`
+    /// (preserving `"/"`) so symlinked paths cannot bypass `O_NOFOLLOW` or `lstat`.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root: strip_trailing_slashes(root),
+        }
     }
 
     #[must_use]
@@ -513,24 +539,33 @@ impl StateLayout {
         self.queue_dir().join(format_ticket_filename(ticket))
     }
 
+    /// Returns `runs/<run_id>` if `run_id` is a valid single path component,
+    /// or `None` if `run_id` is empty, `.`, `..`, or contains `/` or NUL.
     #[must_use]
-    pub fn run_dir(&self, run_id: &str) -> PathBuf {
-        self.runs_dir().join(run_id)
+    pub fn try_run_dir(&self, run_id: &str) -> Option<PathBuf> {
+        is_valid_run_id(run_id).then(|| self.runs_dir().join(run_id))
     }
 
+    /// Returns `runs/<run_id>/run.lock` if `run_id` is valid, or `None`.
     #[must_use]
-    pub fn run_lock_path(&self, run_id: &str) -> PathBuf {
-        self.run_dir(run_id).join("run.lock")
+    pub fn try_run_lock_path(&self, run_id: &str) -> Option<PathBuf> {
+        self.try_run_dir(run_id).map(|dir| dir.join("run.lock"))
     }
 
+    /// Returns `runs/<run_id>/run.json` if `run_id` is valid, or `None`.
     #[must_use]
-    pub fn run_record_path(&self, run_id: &str) -> PathBuf {
-        self.run_dir(run_id).join("run.json")
+    pub fn try_run_record_path(&self, run_id: &str) -> Option<PathBuf> {
+        self.try_run_dir(run_id).map(|dir| dir.join("run.json"))
     }
 
-    /// Creates `<root>`, `slots/`, `queue/`, and `runs/` with mode `0o700`,
-    /// verifying that each directory is a real directory (not a symlink) owned by
-    /// the current effective user ID (sections 3.7.3 and 5.9).
+    /// Creates `<root>`, `admission.lock`, `slots/`, `queue/`, and `runs/` with
+    /// private modes (`0o700` for directories, `0o600` for `admission.lock`),
+    /// verifying via descriptors that each entry is real (not a symlink) and
+    /// owned by the current effective user ID (sections 3.7.3 and 5.9).
+    ///
+    /// `admission.lock` is created before `slots/`, `queue/`, and `runs/` so
+    /// read-only observers serialize against `admission.lock` as soon as any
+    /// queue or slot directory exists on disk.
     pub fn ensure_private_dirs(&self) -> io::Result<()> {
         if let Some(parent) = self.root.parent() {
             if !parent.as_os_str().is_empty() {
@@ -538,12 +573,9 @@ impl StateLayout {
             }
         }
         let euid = current_euid();
-        for dir in [
-            self.root.clone(),
-            self.slots_dir(),
-            self.queue_dir(),
-            self.runs_dir(),
-        ] {
+        ensure_private_dir(&self.root, euid)?;
+        ensure_private_file(&self.admission_lock_path(), euid)?;
+        for dir in [self.slots_dir(), self.queue_dir(), self.runs_dir()] {
             ensure_private_dir(&dir, euid)?;
         }
         Ok(())
@@ -555,34 +587,14 @@ impl StateLayout {
     /// and returns a warning describing the quarantine (section 3.3.3).
     pub fn read_ticket_counter(&self) -> io::Result<(u64, Vec<String>)> {
         let path = self.ticket_counter_path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((0, Vec::new())),
-            Err(err) => return Err(err),
-        };
-
-        if !meta.file_type().is_file() {
-            let mut warnings = Vec::new();
-            if let Ok(Some(quarantined)) = quarantine_corrupt(&path) {
-                warnings.push(format!(
-                    "corrupt ticket counter quarantined to `{}`",
-                    quarantined.display()
-                ));
-            } else {
-                warnings.push(format!(
-                    "ignoring non-regular ticket counter at `{}`",
-                    path.display()
-                ));
-            }
-            return Ok((0, warnings));
-        }
-
         let bytes = match read_regular_capped(&path, MAX_TICKET_COUNTER_BYTES) {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                 let warnings = quarantine_counter_with_warning(&path);
                 return Ok((0, warnings));
             }
+            Err(err) => return Err(err),
         };
 
         let parsed = std::str::from_utf8(&bytes).ok().and_then(|text| {
@@ -637,53 +649,41 @@ fn quarantine_counter_with_warning(path: &Path) -> Vec<String> {
 }
 
 fn ensure_private_dir(dir: &Path, expected_uid: u32) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "state path `{}` exists and is not a directory",
-                        dir.display()
-                    ),
-                ));
-            }
-            if meta.uid() != expected_uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "state directory `{}` is owned by uid {}, expected {}",
-                        dir.display(),
-                        meta.uid(),
-                        expected_uid
-                    ),
-                ));
-            }
-            if (meta.mode() & 0o777) != PRIVATE_DIR_MODE {
-                fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(dir) {
-                Ok(()) => {}
-                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                    // Concurrent creation race: verify ownership and type.
-                    return ensure_private_dir(dir, expected_uid);
+    for _ in 0..MAX_ENSURE_DIR_ATTEMPTS {
+        match verify_and_chmod_private_dir(dir, expected_uid) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(dir) {
+                    Ok(()) => {
+                        // Verify via descriptor and enforce 0o700 regardless of process umask
+                        // or inherited setgid bits, avoiding path-based chmod TOCTOU.
+                        match verify_and_chmod_private_dir(dir, expected_uid) {
+                            Ok(()) => return Ok(()),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                        // Concurrent creation race: loop to verify ownership and type.
+                        continue;
+                    }
+                    Err(create_err) => return Err(create_err),
                 }
-                Err(create_err) => return Err(create_err),
             }
-            // Explicitly apply mode 0o700 regardless of process umask.
-            fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
-            Ok(())
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
+
+    Err(io::Error::other(format!(
+        "state directory `{}` kept changing during initialization",
+        dir.display()
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
@@ -709,12 +709,121 @@ mod tests {
             assert_eq!(meta.mode() & 0o777, 0o700);
         }
 
+        // admission.lock must be created eagerly with mode 0o600.
+        let lock_meta = fs::symlink_metadata(layout.admission_lock_path()).unwrap();
+        assert!(lock_meta.file_type().is_file());
+        assert_eq!(lock_meta.mode() & 0o777, 0o600);
+
+        // Loose permissions on an existing directory must be tightened back to 0o700.
+        fs::set_permissions(layout.queue_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+        layout.ensure_private_dirs().unwrap();
+        let tightened = fs::symlink_metadata(layout.queue_dir()).unwrap();
+        assert_eq!(tightened.mode() & 0o7777, 0o700);
+
         // Replacing queue with a symlink must be refused.
         let outside = TempDir::new().unwrap();
         fs::remove_dir(layout.queue_dir()).unwrap();
         std::os::unix::fs::symlink(outside.path(), layout.queue_dir()).unwrap();
         let err = layout.ensure_private_dirs().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn trailing_slash_symlink_state_dir_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        let real_target = tmp.path().join("real-target");
+        fs::create_dir(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link = tmp.path().join("symlink-state");
+        std::os::unix::fs::symlink(&real_target, &link).unwrap();
+
+        // Trailing slashes must be stripped while preserving "/".
+        assert_eq!(StateLayout::new(PathBuf::from("/")).root, Path::new("/"));
+        assert_eq!(StateLayout::new(PathBuf::from("///")).root, Path::new("/"));
+
+        for raw in [
+            PathBuf::from(format!("{}/", link.display())),
+            PathBuf::from(format!("{}///", link.display())),
+        ] {
+            let layout = StateLayout::new(raw);
+            assert_eq!(layout.root, link);
+            let err = layout.ensure_private_dirs().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // Symlink target's permissions must remain untouched (no chmod through symlink).
+        let target_mode = fs::symlink_metadata(&real_target).unwrap().mode() & 0o777;
+        assert_eq!(target_mode, 0o755);
+        assert!(!real_target.join("slots").exists());
+        assert!(!real_target.join("admission.lock").exists());
+    }
+
+    #[test]
+    fn run_id_validation_rejects_traversal_and_special_names() {
+        let tmp = TempDir::new().unwrap();
+        let layout = StateLayout::new(tmp.path().join("state"));
+
+        for invalid in [
+            "/tmp/attacker",
+            "../other",
+            ".",
+            "..",
+            "",
+            "a/b",
+            "a\0b",
+            "/",
+        ] {
+            assert!(
+                !is_valid_run_id(invalid),
+                "expected invalid run_id `{invalid:?}`"
+            );
+            assert!(layout.try_run_dir(invalid).is_none());
+            assert!(layout.try_run_lock_path(invalid).is_none());
+            assert!(layout.try_run_record_path(invalid).is_none());
+        }
+
+        for valid in ["run-01", "abc_123.xyz", "..."] {
+            assert!(is_valid_run_id(valid), "expected valid run_id `{valid:?}`");
+            assert_eq!(
+                layout.try_run_dir(valid),
+                Some(layout.runs_dir().join(valid))
+            );
+            assert_eq!(
+                layout.try_run_lock_path(valid),
+                Some(layout.runs_dir().join(valid).join("run.lock"))
+            );
+            assert_eq!(
+                layout.try_run_record_path(valid),
+                Some(layout.runs_dir().join(valid).join("run.json"))
+            );
+        }
+    }
+
+    #[test]
+    fn read_regular_capped_rejects_symlinks_dirs_and_oversized_files() {
+        let tmp = TempDir::new().unwrap();
+        let reg = tmp.path().join("ok.txt");
+        fs::write(&reg, b"12345").unwrap();
+        assert_eq!(read_regular_capped(&reg, 5).unwrap(), b"12345");
+        assert_eq!(
+            read_regular_capped(&reg, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert_eq!(
+            read_regular_capped(&link, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let dir = tmp.path().join("subdir");
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(
+            read_regular_capped(&dir, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -751,7 +860,7 @@ mod tests {
         let layout = StateLayout::new(tmp.path().join("state"));
         layout.ensure_private_dirs().unwrap();
 
-        let run_dir = layout.run_dir("run-phase-basic");
+        let run_dir = layout.try_run_dir("run-phase-basic").unwrap();
         fs::create_dir(&run_dir).unwrap();
         assert_eq!(layout.read_phase(&run_dir).unwrap(), None);
 
@@ -808,7 +917,7 @@ mod tests {
         // Directories are kept alive until `reader.join()` so the reader races
         // purely against forward `rename(2)` transitions and never against deletion.
         for i in 0..(rounds / 2) {
-            let dir = layout.run_dir(&format!("r-{i}"));
+            let dir = layout.try_run_dir(&format!("r-{i}")).unwrap();
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join(RunPhase::Running.file_name()), b"").unwrap();
             *active_dir.lock().unwrap() = Some(dir.clone());

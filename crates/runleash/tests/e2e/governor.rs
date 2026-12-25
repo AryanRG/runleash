@@ -1226,7 +1226,7 @@ fn child_helper_m6_worker() {
         let cwd = PathBuf::from(std::env::var_os("RUNLEASH_E2E_M6_CWD").unwrap());
         let layout = StateLayout::new(state_dir);
         layout.ensure_private_dirs().unwrap();
-        let run_dir = layout.run_dir(&run_id);
+        let run_dir = layout.try_run_dir(&run_id).expect("valid e2e run_id");
         fs::create_dir_all(&run_dir).unwrap();
         let _run_lock = FileLock::try_lock_exclusive(&run_dir.join("run.lock"))
             .unwrap()
@@ -1414,7 +1414,7 @@ fn live_runs_reports_locked_child_run_and_ignores_stale_unlocked_record_e2e() {
     let release_file = sync_dir.path().join("run.release");
 
     // Write a stale unlocked run record (no process holds run.lock).
-    let stale_dir = layout.run_dir("stale-run-001");
+    let stale_dir = layout.try_run_dir("stale-run-001").expect("valid run_id");
     fs::create_dir_all(&stale_dir).unwrap();
     fs::write(stale_dir.join("run.lock"), b"").unwrap();
     write_initial_phase(&stale_dir).unwrap();

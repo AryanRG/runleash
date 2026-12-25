@@ -21,4 +21,4 @@ pub use queue::{
     CapacityDecision, QueueError, QueueRequest, QueueWaitReason, QueueWaitUpdate, SlotLease,
     acquire_slot, acquire_slot_simple,
 };
-pub use state::{RunPhase, RunRecord, StateLayout, TicketRecord};
+pub use state::{RunPhase, RunRecord, StateLayout, TicketRecord, is_valid_run_id};

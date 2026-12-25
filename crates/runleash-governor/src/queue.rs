@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -309,7 +309,7 @@ where
         deadline
     };
 
-    let mut ticket_guard = {
+    let (mut ticket_guard, mut last_wait) = {
         let _admission = acquire_admission_lock(
             &layout,
             admission_deadline,
@@ -321,7 +321,7 @@ where
         let mut guard = issue_ticket(&layout, request, &mut warnings, &mut reported_ignored)?;
 
         // Fast path: try once right away inside the same admission.lock critical section.
-        match try_promote_at_head(
+        let initial_wait = match try_promote_at_head(
             &layout,
             request.max_slots,
             guard.ticket,
@@ -347,8 +347,8 @@ where
                 return Err(QueueError::DiskFloor { message });
             }
             PromoteOutcome::Waiting(status) => {
-                // Release admission.lock before sleeping or returning on zero timeout.
-                drop(_admission);
+                // Unlink the ticket while admission.lock is still held so a cancelled
+                // or zero-timeout waiter never briefly appears live to observers.
                 if is_cancelled() {
                     guard.remove_now();
                     return Err(QueueError::Cancelled);
@@ -357,18 +357,21 @@ where
                     guard.remove_now();
                     return Err(timeout_error_from_wait(start.elapsed(), status));
                 }
-                on_wait(QueueWaitUpdate {
+                let update = QueueWaitUpdate {
                     ticket: guard.ticket,
                     position: status.position,
                     active_slots: status.active_slots,
                     total_slots: request.max_slots,
                     waited: start.elapsed(),
-                    reason: status.reason,
-                });
+                    reason: status.reason.clone(),
+                };
+                drop(_admission);
+                on_wait(update);
+                status
             }
-        }
+        };
 
-        guard
+        (guard, initial_wait)
     };
 
     // Step 2 & 3: Poll every `poll_interval + jitter` until we reach head of queue
@@ -388,6 +391,10 @@ where
             start,
         ) {
             Ok(lock) => lock,
+            Err(QueueError::QueueTimeout { .. }) => {
+                ticket_guard.remove_now();
+                return Err(timeout_error_from_wait(start.elapsed(), last_wait));
+            }
             Err(err) => {
                 ticket_guard.remove_now();
                 return Err(err);
@@ -420,7 +427,7 @@ where
                 return Err(QueueError::DiskFloor { message });
             }
             Ok(PromoteOutcome::Waiting(status)) => {
-                drop(_admission);
+                // Unlink the ticket before releasing admission.lock on cancel/timeout.
                 if is_cancelled() {
                     ticket_guard.remove_now();
                     return Err(QueueError::Cancelled);
@@ -429,14 +436,17 @@ where
                     ticket_guard.remove_now();
                     return Err(timeout_error_from_wait(start.elapsed(), status));
                 }
-                on_wait(QueueWaitUpdate {
+                let update = QueueWaitUpdate {
                     ticket: ticket_guard.ticket,
                     position: status.position,
                     active_slots: status.active_slots,
                     total_slots: request.max_slots,
                     waited: start.elapsed(),
-                    reason: status.reason,
-                });
+                    reason: status.reason.clone(),
+                };
+                last_wait = status;
+                drop(_admission);
+                on_wait(update);
             }
             Err(err) => {
                 ticket_guard.remove_now();
@@ -475,6 +485,18 @@ fn timeout_error_from_wait(waited: Duration, status: WaitStatus) -> QueueError {
     }
 }
 
+fn map_flock_unsupported(root: &Path, err: io::Error) -> QueueError {
+    let source = if err.kind() == io::ErrorKind::Unsupported && err.raw_os_error().is_none() {
+        err
+    } else {
+        format_flock_unsupported(root, &err)
+    };
+    QueueError::FlockUnsupported {
+        path: root.to_path_buf(),
+        source,
+    }
+}
+
 fn acquire_admission_lock<Cancel>(
     layout: &StateLayout,
     deadline: Instant,
@@ -507,10 +529,7 @@ where
                 thread::sleep(step.min(remaining));
             }
             Err(err) if is_flock_unsupported(&err) => {
-                return Err(QueueError::FlockUnsupported {
-                    path: layout.root.clone(),
-                    source: format_flock_unsupported(&layout.root, &err),
-                });
+                return Err(map_flock_unsupported(&layout.root, err));
             }
             Err(source) => {
                 return Err(QueueError::Io {
@@ -562,21 +581,6 @@ fn issue_ticket(
             source,
         })?;
 
-    let ticket_path = layout.ticket_path(next_ticket);
-    let ticket_lock = FileLock::try_lock_exclusive_create_new(&ticket_path).map_err(|err| {
-        if is_flock_unsupported(&err) {
-            QueueError::FlockUnsupported {
-                path: layout.root.clone(),
-                source: format_flock_unsupported(&layout.root, &err),
-            }
-        } else {
-            QueueError::Io {
-                context: format!("failed to create ticket file `{}`", ticket_path.display()),
-                source: err,
-            }
-        }
-    })?;
-
     let queued_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -596,13 +600,17 @@ fn issue_ticket(
     })?;
     payload.push(b'\n');
 
-    if let Err(source) = ticket_lock.write_all_and_sync(&payload) {
-        let _ = fs::remove_file(&ticket_path);
-        return Err(QueueError::Io {
-            context: format!("failed to write ticket file `{}`", ticket_path.display()),
-            source,
-        });
-    }
+    let ticket_path = layout.ticket_path(next_ticket);
+    let ticket_lock = FileLock::create_locked_atomic(&ticket_path, &payload).map_err(|err| {
+        if is_flock_unsupported(&err) {
+            map_flock_unsupported(&layout.root, err)
+        } else {
+            QueueError::Io {
+                context: format!("failed to create ticket file `{}`", ticket_path.display()),
+                source: err,
+            }
+        }
+    })?;
 
     Ok(TicketGuard {
         ticket: next_ticket,
@@ -649,10 +657,7 @@ where
                 // Already removed concurrently.
             }
             Err(err) if is_flock_unsupported(&err) => {
-                return Err(QueueError::FlockUnsupported {
-                    path: layout.root.clone(),
-                    source: format_flock_unsupported(&layout.root, &err),
-                });
+                return Err(map_flock_unsupported(&layout.root, err));
             }
             Err(err) => {
                 // Conservatively treat an unreadable ticket ahead as live and report it.
@@ -713,10 +718,7 @@ where
             }
             Ok(None) => continue,
             Err(err) if is_flock_unsupported(&err) => {
-                return Err(QueueError::FlockUnsupported {
-                    path: layout.root.clone(),
-                    source: format_flock_unsupported(&layout.root, &err),
-                });
+                return Err(map_flock_unsupported(&layout.root, err));
             }
             Err(source) => {
                 return Err(QueueError::Io {
@@ -821,10 +823,7 @@ fn count_held_slots(layout: &StateLayout) -> Result<(usize, HashSet<usize>), Que
             }
             Ok(false) => {}
             Err(err) if is_flock_unsupported(&err) => {
-                return Err(QueueError::FlockUnsupported {
-                    path: layout.root.clone(),
-                    source: format_flock_unsupported(&layout.root, &err),
-                });
+                return Err(map_flock_unsupported(&layout.root, err));
             }
             Err(source) => {
                 return Err(QueueError::Io {
@@ -1402,5 +1401,96 @@ mod tests {
             "dead ticket 3 must be cleaned up"
         );
         assert_eq!(fs::read_dir(layout.queue_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn capacity_hold_preserved_when_admission_lock_contended_at_deadline() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        let saw_hold = Arc::new(AtomicBool::new(false));
+        let saw_hold_cb = Arc::clone(&saw_hold);
+
+        let mut req = fast_request(
+            state_dir.clone(),
+            1,
+            Duration::from_millis(400),
+            "hold-contended",
+        );
+        req.poll_interval = Duration::from_millis(30);
+        req.poll_jitter_max = Duration::ZERO;
+
+        let handle = thread::spawn(move || {
+            acquire_slot(
+                &req,
+                || false,
+                || CapacityDecision::Hold("memory pressure critical".to_owned()),
+                |update| {
+                    if matches!(update.reason, QueueWaitReason::CapacityHold { .. }) {
+                        saw_hold_cb.store(true, Ordering::Release);
+                    }
+                },
+            )
+        });
+
+        assert!(
+            wait_for_condition(Duration::from_secs(5), || {
+                saw_hold.load(Ordering::Acquire)
+            }),
+            "waiter did not report initial CapacityHold wait"
+        );
+
+        // Hold admission.lock past the waiter's deadline so the poll loop hits
+        // admission.lock timeout rather than running try_promote_at_head again.
+        let mut held_admission = None;
+        assert!(
+            wait_for_condition(Duration::from_secs(5), || {
+                if let Ok(Some(lock)) = FileLock::try_lock_exclusive(&layout.admission_lock_path())
+                {
+                    held_admission = Some(lock);
+                    true
+                } else {
+                    false
+                }
+            }),
+            "main thread should acquire admission.lock while waiter is sleeping"
+        );
+
+        let err = handle.join().unwrap().unwrap_err();
+        drop(held_admission);
+
+        assert!(
+            matches!(
+                &err,
+                QueueError::CapacityHoldTimeout { message, .. }
+                    if message == "memory pressure critical"
+            ),
+            "expected CapacityHoldTimeout preserving message, got {err:?}"
+        );
+        assert_eq!(err.run_reason(), RunReason::CapacityHold);
+        assert_eq!(err.exit_code(), exit_code::NOT_STARTED);
+        assert_eq!(fs::read_dir(layout.queue_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn acquire_slot_rejects_trailing_slash_symlink_state_dir() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("real-state");
+        fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("symlink-state");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let trailing_slash_link = PathBuf::from(format!("{}/", link.display()));
+        let req = fast_request(trailing_slash_link, 1, Duration::ZERO, "symlink-test");
+        let err = acquire_slot_simple(&req).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                QueueError::Io { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput
+            ),
+            "expected Io(InvalidInput) for trailing-slash symlink state_dir, got {err:?}"
+        );
     }
 }
