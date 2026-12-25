@@ -18,7 +18,7 @@ use runleash_core::traits::SystemProbe;
 use runleash_governor::{TmpDirError, validate_configured_tmp_root};
 use runleash_sys::unix::home::{
     HOME_FROM_ENV_DEGRADED, PathResolveError, ResolvedHome, ResolvedPaths, StateDirSource,
-    effective_uid, lookup_home, resolve_paths,
+    check_dir_write_access, lookup_home, resolve_paths,
 };
 
 use crate::cli::{Cli, ConfigArgs, ConfigSubcommand};
@@ -121,37 +121,20 @@ fn execute_show(cli: &Cli, json: bool) -> i32 {
     }
 }
 
-#[must_use]
-pub(super) fn is_dir_writable_by_euid(meta: &fs::Metadata, euid: u32) -> bool {
-    if !meta.is_dir() {
-        return false;
-    }
-    let mode = meta.mode();
-    if meta.uid() == euid {
-        (mode & 0o300) == 0o300
-    } else if euid == 0 {
-        true
-    } else {
-        (mode & 0o003) == 0o003
-    }
-}
-
 /// Check the configured directory without creating a probe file or a run directory.
 pub(super) fn validate_tmp_root_access(tmp_root: &TmpRoot) -> Result<(), TmpDirError> {
     let Some(path) = validate_configured_tmp_root(tmp_root)? else {
         return Ok(());
     };
-    let meta = fs::metadata(&path).map_err(|source| TmpDirError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    if !is_dir_writable_by_euid(&meta, effective_uid()) {
-        return Err(TmpDirError::Config(format!(
-            "run.tmp_root `{}` requires write and search permissions",
-            path.display()
-        )));
-    }
-    Ok(())
+    check_dir_write_access(&path).map_err(|source| match source.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            TmpDirError::Config(format!(
+                "run.tmp_root `{}` requires write and search permissions: {source}",
+                path.display()
+            ))
+        }
+        _ => TmpDirError::Io { path, source },
+    })
 }
 
 fn execute_validate(cli: &Cli, json: bool) -> i32 {

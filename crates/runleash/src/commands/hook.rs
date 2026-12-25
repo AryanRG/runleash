@@ -15,11 +15,11 @@ use runleash_core::traits::FileId;
 use runleash_hook::{
     HookAgent, HookOutcome, MAX_HOOK_STDIN_BYTES, WrapperOptions, evaluate_event_with_options,
 };
-use runleash_sys::unix::home::effective_uid;
+use runleash_sys::unix::home::{check_dir_write_access, effective_uid};
 use serde_json::json;
 
 use crate::cli::{Cli, Command, HookAgentArg, HookArgs, HookSubcommand};
-use crate::commands::config::{is_dir_writable_by_euid, validate_tmp_root_access};
+use crate::commands::config::validate_tmp_root_access;
 use crate::commands::run::{load_run_config, resolve_cwd, resolve_run_paths};
 use crate::render::hook::{PrintConfigInfo, format_print_config_json, format_print_config_notes};
 
@@ -236,21 +236,19 @@ fn execute_print_config(cli: &Cli, agent: HookAgentArg) -> i32 {
 ///   writable directory.
 #[must_use]
 pub(crate) fn can_use_state_dir(state_dir: &Path) -> bool {
-    let euid = effective_uid();
-
     match fs::symlink_metadata(state_dir) {
-        Ok(_) => match fs::metadata(state_dir) {
-            Ok(meta) => meta.is_dir() && meta.uid() == euid && (meta.mode() & 0o300) == 0o300,
-            Err(_) => false,
-        },
+        Ok(meta) => {
+            let owned = meta.is_dir() && meta.uid() == effective_uid();
+            owned && check_dir_write_access(state_dir).is_ok()
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut cursor = state_dir.parent();
             while let Some(ancestor) = cursor {
                 if ancestor.as_os_str().is_empty() {
                     return false;
                 }
-                match fs::metadata(ancestor) {
-                    Ok(meta) => return is_dir_writable_by_euid(&meta, euid),
+                match check_dir_write_access(ancestor) {
+                    Ok(()) => return true,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         cursor = ancestor.parent();
                     }
@@ -473,24 +471,20 @@ fn resolve_auto_tmp_root() -> PathBuf {
 
 #[cfg(not(target_os = "macos"))]
 fn resolve_auto_tmp_root() -> PathBuf {
-    let euid = effective_uid();
     let mounts = read_linux_mounts();
 
     for raw in [Path::new("/tmp"), Path::new("/var/tmp")] {
         let resolved = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-        if let Ok(meta) = fs::metadata(&resolved) {
-            if is_dir_writable_by_euid(&meta, euid) && !is_memory_backed_mount(&resolved, &mounts) {
-                return resolved;
-            }
+        let in_memory = is_memory_backed_mount(&resolved, &mounts);
+        if !in_memory && check_dir_write_access(&resolved).is_ok() {
+            return resolved;
         }
     }
 
     let fallback_tmp =
         fs::canonicalize(Path::new("/tmp")).unwrap_or_else(|_| PathBuf::from("/tmp"));
-    if let Ok(meta) = fs::metadata(&fallback_tmp) {
-        if is_dir_writable_by_euid(&meta, euid) {
-            return fallback_tmp;
-        }
+    if check_dir_write_access(&fallback_tmp).is_ok() {
+        return fallback_tmp;
     }
 
     let std_tmp = std::env::temp_dir();
@@ -669,6 +663,11 @@ mod tests {
         // Existing writable dir -> usable.
         fs::create_dir_all(&missing).unwrap();
         assert!(can_use_state_dir(&missing));
+
+        // The governor requires a real state directory even if a symlink's target is writable.
+        let link = tmp.path().join("state-link");
+        symlink(&missing, &link).unwrap();
+        assert!(!can_use_state_dir(&link));
 
         // Existing read-only dir -> unusable.
         fs::set_permissions(&missing, fs::Permissions::from_mode(0o500)).unwrap();
