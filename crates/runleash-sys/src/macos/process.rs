@@ -1,12 +1,13 @@
 //! macOS process enumeration, identity, pipe inspection, and verified signalling (section 4.3).
 
-use std::ffi::{OsString, c_void};
+use std::ffi::{CStr, OsString, c_void};
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::OnceLock;
 
 use runleash_core::traits::{
     CommandLine, PipeId, ProbeError, ProcId, ProcInfo, ProcessControl, ProcessTable, RunMarker,
@@ -72,6 +73,8 @@ unsafe impl Zeroable for libc::proc_bsdshortinfo {}
 unsafe impl Zeroable for libc::proc_fdinfo {}
 // SAFETY: `PipeFdInfo` contains only integer fields and `vinfo_stat` (all integers).
 unsafe impl Zeroable for PipeFdInfo {}
+// SAFETY: `timeval` contains only integer fields (`tv_sec` and `tv_usec`).
+unsafe impl Zeroable for libc::timeval {}
 
 fn zeroed<T: Zeroable>() -> T {
     // SAFETY: `T: Zeroable` guarantees all-zero bytes form a valid `T`.
@@ -97,6 +100,86 @@ fn c_chars_to_os_string(chars: &[libc::c_char]) -> OsString {
         .map(|&c| c as u8)
         .collect();
     OsString::from_vec(bytes)
+}
+
+fn read_sysctl_string(name: &CStr) -> io::Result<String> {
+    let mut len: libc::size_t = 0;
+    // SAFETY: `name` is a valid NUL-terminated C string; passing null `oldp` queries
+    // the required buffer length for this read-only sysctl.
+    let rc =
+        unsafe { libc::sysctlbyname(name.as_ptr(), ptr::null_mut(), &mut len, ptr::null_mut(), 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty sysctl string",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `name` is NUL-terminated and `buf` holds `len` writable bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(len);
+    if let Some(nul) = buf.iter().position(|&b| b == 0) {
+        buf.truncate(nul);
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 sysctl string"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty sysctl string",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn read_boottime_id() -> io::Result<String> {
+    let mut tv: libc::timeval = zeroed();
+    let mut len = size_of::<libc::timeval>();
+    let name = c"kern.boottime";
+    // SAFETY: `name` is NUL-terminated and `tv` is a writable `libc::timeval` of size `len`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut tv as *mut libc::timeval).cast::<c_void>(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len < size_of::<libc::timeval>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short kern.boottime sysctl result",
+        ));
+    }
+    Ok(format!("{}.{}", tv.tv_sec, tv.tv_usec))
+}
+
+/// Reads `kern.bootsessionuuid` (falling back to `kern.boottime`) for cross-boot
+/// state invalidation (sections 4.3 and 4.5).
+pub fn boot_id() -> io::Result<String> {
+    if let Ok(uuid) = read_sysctl_string(c"kern.bootsessionuuid") {
+        return Ok(uuid);
+    }
+    read_boottime_id()
 }
 
 /// Returns the kernel pipe identity (`pipe_handle`, with device 0) for an open pipe
@@ -126,6 +209,12 @@ pub fn pipe_id_for_fd<Fd: AsFd>(fd: Fd) -> io::Result<PipeId> {
         }
         return Err(err);
     }
+    if info.pipeinfo.pipe_handle == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned zero pipe_handle",
+        ));
+    }
     Ok(PipeId {
         device: 0,
         id: info.pipeinfo.pipe_handle,
@@ -133,10 +222,15 @@ pub fn pipe_id_for_fd<Fd: AsFd>(fd: Fd) -> io::Result<PipeId> {
 }
 
 fn list_all_pids() -> io::Result<Vec<libc::pid_t>> {
+    clear_errno();
     // SAFETY: Passing a null buffer with size 0 queries the required buffer size in bytes.
     let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, ptr::null_mut(), 0) };
-    if needed < 0 {
-        return Err(io::Error::last_os_error());
+    if needed <= 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(0) {
+            return Err(err);
+        }
+        return Ok(Vec::new());
     }
     let mut capacity = usize::try_from(needed).unwrap_or(0) / size_of::<libc::pid_t>() + 64;
     for _ in 0..MAX_BUFFER_RETRIES {
@@ -145,13 +239,18 @@ fn list_all_pids() -> io::Result<Vec<libc::pid_t>> {
             .checked_mul(size_of::<libc::pid_t>())
             .and_then(|b| libc::c_int::try_from(b).ok())
             .ok_or_else(|| io::Error::other("process list buffer size overflow"))?;
+        clear_errno();
         // SAFETY: `pids` holds `capacity` initialized `pid_t` elements and `bytes` is its
         // exact byte length, so the kernel writes only within the allocated buffer.
         let got = unsafe {
             libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr().cast::<c_void>(), bytes)
         };
-        if got < 0 {
-            return Err(io::Error::last_os_error());
+        if got <= 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(0) {
+                return Err(err);
+            }
+            return Ok(Vec::new());
         }
         if got >= bytes {
             capacity = capacity
@@ -306,28 +405,31 @@ fn read_proc_info(pid: i32) -> Result<ProcInfo, ProbeError> {
 }
 
 fn query_argmax() -> usize {
-    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
-    let mut argmax: libc::c_int = 0;
-    let mut len = size_of::<libc::c_int>();
-    // SAFETY: `mib` has 2 elements and `argmax` has size `len`; read-only `sysctl` query.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            (&mut argmax as *mut libc::c_int).cast::<c_void>(),
-            &mut len,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 {
-        usize::try_from(argmax)
-            .ok()
-            .filter(|&n| n >= 4096)
-            .unwrap_or(FALLBACK_ARGMAX)
-    } else {
-        FALLBACK_ARGMAX
-    }
+    static ARGMAX: OnceLock<usize> = OnceLock::new();
+    *ARGMAX.get_or_init(|| {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut argmax: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>();
+        // SAFETY: `mib` has 2 elements and `argmax` has size `len`; read-only `sysctl` query.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&mut argmax as *mut libc::c_int).cast::<c_void>(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            usize::try_from(argmax)
+                .ok()
+                .filter(|&n| n >= 4096)
+                .unwrap_or(FALLBACK_ARGMAX)
+        } else {
+            FALLBACK_ARGMAX
+        }
+    })
 }
 
 fn read_procargs2(pid: i32) -> Result<Vec<u8>, ProbeError> {
@@ -531,10 +633,10 @@ impl ProcessTable for MacOsProcessTable {
         let Ok(bytes) = read_procargs2(id.pid) else {
             return RunMarker::Unreadable;
         };
-        if let Ok(after) = self.lookup(id.pid) {
-            if after.id != id {
-                return RunMarker::Unreadable;
-            }
+        match self.lookup(id.pid) {
+            Ok(after) if after.id != id => return RunMarker::Unreadable,
+            Err(ProbeError::Denied) => return RunMarker::Unreadable,
+            _ => {}
         }
         let Some(parsed) = parse_procargs2(&bytes) else {
             return RunMarker::Unreadable;
@@ -567,7 +669,7 @@ impl ProcessTable for MacOsProcessTable {
                     c_size::<PipeFdInfo>(),
                 )
             };
-            if got >= c_size::<PipeFdInfo>() {
+            if got >= c_size::<PipeFdInfo>() && info.pipeinfo.pipe_handle != 0 {
                 let candidate = PipeId {
                     device: 0,
                     id: info.pipeinfo.pipe_handle,
@@ -579,10 +681,10 @@ impl ProcessTable for MacOsProcessTable {
             }
         }
 
-        if let Ok(after) = self.lookup(id.pid) {
-            if after.id != id {
-                return Err(ProbeError::Gone);
-            }
+        match self.lookup(id.pid) {
+            Ok(after) if after.id != id => return Err(ProbeError::Gone),
+            Err(ProbeError::Denied) => return Err(ProbeError::Gone),
+            _ => {}
         }
         Ok(matched)
     }
@@ -600,10 +702,10 @@ impl ProcessTable for MacOsProcessTable {
             exe = read_pid_path(id.pid);
         }
 
-        if let Ok(after) = self.lookup(id.pid) {
-            if after.id != id {
-                return None;
-            }
+        match self.lookup(id.pid) {
+            Ok(after) if after.id != id => return None,
+            Err(ProbeError::Denied) => return None,
+            _ => {}
         }
         if exe.is_none() && args.is_empty() {
             return None;
@@ -669,9 +771,18 @@ impl ProcessControl for MacOsProcessControl {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
 
     use super::*;
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     fn build_procargs2(exec: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -738,12 +849,14 @@ mod tests {
         let table = MacOsProcessTable;
         let ctl = MacOsProcessControl;
 
-        let mut child = Command::new("/bin/sleep")
-            .arg("30")
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn /bin/sleep");
-        let pid = i32::try_from(child.id()).unwrap();
+        let child = ChildGuard(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn /bin/sleep"),
+        );
+        let pid = i32::try_from(child.0.id()).unwrap();
 
         let info = table.lookup(pid).expect("lookup /bin/sleep");
         assert_eq!(info.id.pid, pid);
@@ -774,6 +887,12 @@ mod tests {
 
         ctl.signal_process(info.id, Signal::Kill)
             .expect("signal child");
-        let _ = child.wait();
+        drop(child);
+    }
+
+    #[test]
+    fn boot_id_reads_non_empty_string() {
+        let id = boot_id().expect("read boot_id");
+        assert!(!id.is_empty());
     }
 }

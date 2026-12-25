@@ -50,15 +50,18 @@ impl MemoryProbe for MacOsMemoryProbe {
             };
         }
 
-        if let Ok(after) = MacOsProcessTable.lookup(id.pid) {
-            if after.id != id {
-                return Err(ProbeError::Gone);
-            }
+        match MacOsProcessTable.lookup(id.pid) {
+            Ok(after) if after.id != id => return Err(ProbeError::Gone),
+            Err(ProbeError::Denied) => return Err(ProbeError::Gone),
+            _ => {}
         }
 
+        let physical_now = rusage.ri_phys_footprint;
+        let lifetime_peak = rusage.ri_lifetime_max_phys_footprint.max(physical_now);
+
         Ok(MemorySample {
-            physical_now: rusage.ri_phys_footprint,
-            lifetime_peak: Some(rusage.ri_lifetime_max_phys_footprint),
+            physical_now,
+            lifetime_peak: Some(lifetime_peak),
             degraded: false,
         })
     }
@@ -76,7 +79,11 @@ mod tests {
         let sample = probe.sample(info.id).unwrap();
         assert!(sample.physical_now > 0);
         let peak = sample.lifetime_peak.expect("macOS reports lifetime_peak");
-        assert!(peak >= sample.physical_now);
+        assert!(
+            peak >= sample.physical_now,
+            "expected lifetime_peak ({peak}) >= physical_now ({})",
+            sample.physical_now
+        );
         assert!(!sample.degraded);
 
         assert!(matches!(

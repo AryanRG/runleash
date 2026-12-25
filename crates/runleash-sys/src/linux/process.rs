@@ -56,7 +56,15 @@ pub fn pipe_id_for_fd<Fd: AsFd>(fd: Fd) -> io::Result<PipeId> {
 pub fn set_child_subreaper() -> io::Result<()> {
     // SAFETY: `PR_SET_CHILD_SUBREAPER` with arg2 = 1 and unused trailing zeros is a
     // standard Linux prctl that sets a flag on the current process with no pointer args.
-    let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_CHILD_SUBREAPER,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -272,10 +280,10 @@ impl ProcessTable for LinuxProcessTable {
             return RunMarker::Unreadable;
         };
         // Re-check identity to guard against PID reuse during the read.
-        if let Ok(after) = self.lookup(id.pid) {
-            if after.id != id {
-                return RunMarker::Unreadable;
-            }
+        match self.lookup(id.pid) {
+            Ok(after) if after.id != id => return RunMarker::Unreadable,
+            Err(ProbeError::Denied) => return RunMarker::Unreadable,
+            _ => {}
         }
         parse_environ_marker(&bytes, RUN_ID_ENV_VAR.as_bytes())
     }
@@ -313,10 +321,10 @@ impl ProcessTable for LinuxProcessTable {
         }
 
         // Guard against PID reuse during directory traversal.
-        if let Ok(after) = self.lookup(id.pid) {
-            if after.id != id {
-                return Err(ProbeError::Gone);
-            }
+        match self.lookup(id.pid) {
+            Ok(after) if after.id != id => return Err(ProbeError::Gone),
+            Err(ProbeError::Denied) => return Err(ProbeError::Gone),
+            _ => {}
         }
 
         Ok(matched)
@@ -331,10 +339,10 @@ impl ProcessTable for LinuxProcessTable {
             .map(|bytes| parse_cmdline(&bytes))
             .unwrap_or_default();
 
-        if let Ok(after) = self.lookup(id.pid) {
-            if after.id != id {
-                return None;
-            }
+        match self.lookup(id.pid) {
+            Ok(after) if after.id != id => return None,
+            Err(ProbeError::Denied) => return None,
+            _ => {}
         }
 
         if exe.is_none() && args.is_empty() {

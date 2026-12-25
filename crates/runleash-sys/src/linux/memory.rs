@@ -151,12 +151,11 @@ fn verify_live_non_zombie(id: ProcId) -> Result<(), ProbeError> {
 }
 
 fn reverify_identity(id: ProcId) -> Result<(), ProbeError> {
-    if let Ok(after) = LinuxProcessTable.lookup(id.pid) {
-        if after.id != id {
-            return Err(ProbeError::Gone);
-        }
+    match LinuxProcessTable.lookup(id.pid) {
+        Ok(after) if after.id != id => Err(ProbeError::Gone),
+        Err(ProbeError::Denied) => Err(ProbeError::Gone),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn read_status_memory(pid: i32) -> Result<MemorySample, ProbeError> {

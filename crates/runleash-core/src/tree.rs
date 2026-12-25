@@ -38,14 +38,15 @@ pub struct SessionCheckContext<'a> {
 
 /// Returns true when the recorded boot ID matches the current boot ID.
 ///
-/// When both sides provide a boot ID (Linux), they must match exactly. When no boot ID
-/// is recorded (macOS), the check does not reject the session.
+/// Both sides must agree: `(Some(a), Some(b))` matches only when `a == b`,
+/// `(None, None)` matches when neither side provides a boot ID, and any one-sided
+/// missing boot ID fails closed (`false`).
 #[must_use]
 pub fn boot_id_matches(recorded: Option<&str>, current: Option<&str>) -> bool {
     match (recorded, current) {
         (Some(rec), Some(cur)) => rec == cur,
-        (Some(_), None) => false,
-        (None, _) => true,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -55,7 +56,7 @@ pub fn boot_id_matches(recorded: Option<&str>, current: Option<&str>) -> bool {
 /// Checks are applied in the exact order specified by section 4.5:
 /// 1. Same boot ID required; otherwise `NotOurs`.
 /// 2. If process `P` exists with the recorded start time -> `Confirmed`.
-/// 3. If process `P` exists with a different start time (or different session) -> `NotOurs`.
+/// 3. If process `P` exists with a different start time (or different known session) -> `NotOurs`.
 /// 4. If `P` does not exist and a member of session `P` is a stored identity with a
 ///    matching start time -> `Confirmed`.
 /// 5. If `P` does not exist and a member of session `P` holds one of the run's output
@@ -82,7 +83,7 @@ pub fn confirm_session(
             (Some(expected), Some(actual)) if expected == actual => SessionConfirmation::Confirmed,
             (Some(_), Some(_)) => SessionConfirmation::NotOurs,
             (Some(_), None) => {
-                if leader_proc.sid != leader_pid {
+                if leader_proc.sid != 0 && leader_proc.sid != leader_pid {
                     SessionConfirmation::NotOurs
                 } else {
                     SessionConfirmation::Unconfirmed
@@ -94,7 +95,7 @@ pub fn confirm_session(
 
     let session_members: Vec<&ProcInfo> = snapshot
         .iter()
-        .filter(|p| p.sid == leader_pid && !ctx.excluded_pids.contains(&p.id.pid))
+        .filter(|p| p.id.pid > 1 && p.sid == leader_pid && !ctx.excluded_pids.contains(&p.id.pid))
         .collect();
 
     if session_members.is_empty() {
@@ -177,6 +178,17 @@ pub struct RecoveryScan {
     pub unverified_session_members: Vec<ProcInfo>,
 }
 
+impl RecoveryScan {
+    /// Returns true when the recovery scan left unverified live members in an
+    /// unconfirmed session and should emit the `SESSION_UNCONFIRMED` warning
+    /// (sections 4.5 and 5.3).
+    #[must_use]
+    pub fn should_warn_session_unconfirmed(&self) -> bool {
+        self.confirmation == SessionConfirmation::Unconfirmed
+            && !self.unverified_session_members.is_empty()
+    }
+}
+
 /// Set of tracked process identities belonging to a single run.
 #[derive(Clone, Debug, Default)]
 pub struct TrackedTree {
@@ -215,7 +227,7 @@ impl TrackedTree {
     /// - Rule 4: processes carrying `RUNLEASH_RUN_ID` (only when `scan_markers` is true).
     /// - Rule 5: on Linux, direct children of the supervisor not present before workload start.
     ///
-    /// Excluded PIDs (supervisor and guardian) are never added.
+    /// Excluded PIDs (supervisor and guardian) and PIDs <= 1 are never added.
     pub fn update(
         &mut self,
         snapshot: &[ProcInfo],
@@ -227,7 +239,7 @@ impl TrackedTree {
 
         // Seed pass: Rules 1, 3, 4, and 5.
         for proc in snapshot {
-            if opts.excluded_pids.contains(&proc.id.pid) {
+            if proc.id.pid <= 1 || opts.excluded_pids.contains(&proc.id.pid) {
                 continue;
             }
 
@@ -266,7 +278,8 @@ impl TrackedTree {
         loop {
             let mut added = false;
             for proc in snapshot {
-                if opts.excluded_pids.contains(&proc.id.pid)
+                if proc.id.pid <= 1
+                    || opts.excluded_pids.contains(&proc.id.pid)
                     || live_by_pid.contains_key(&proc.id.pid)
                 {
                     continue;
@@ -337,7 +350,8 @@ impl TrackedTree {
             let mut members: Vec<ProcInfo> = snapshot
                 .iter()
                 .filter(|p| {
-                    p.sid == ctx.leader.pid
+                    p.id.pid > 1
+                        && p.sid == ctx.leader.pid
                         && !p.zombie
                         && !ctx.excluded_pids.contains(&p.id.pid)
                         && !live_pids.contains(&p.id.pid)
@@ -585,7 +599,8 @@ mod tests {
     fn session_not_ours_across_reboot() {
         assert!(!boot_id_matches(Some("boot-a"), Some("boot-b")));
         assert!(boot_id_matches(Some("boot-a"), Some("boot-a")));
-        assert!(boot_id_matches(None, Some("boot-a")));
+        assert!(boot_id_matches(None, None));
+        assert!(!boot_id_matches(None, Some("boot-a")));
         assert!(!boot_id_matches(Some("boot-a"), None));
 
         let leader = ProcId {
@@ -605,6 +620,38 @@ mod tests {
         };
         assert_eq!(
             confirm_session(&ctx, &snapshot, &MockTable::default()),
+            SessionConfirmation::NotOurs
+        );
+    }
+
+    #[test]
+    fn leader_with_unknown_start_respects_known_vs_zero_sid() {
+        let leader = ProcId {
+            pid: 500,
+            start: Some(1000),
+        };
+        let stored = HashSet::from([leader]);
+        let excluded = HashSet::new();
+        let ctx = SessionCheckContext {
+            leader,
+            stored: &stored,
+            output_pipes: &[],
+            run_id: None,
+            excluded_pids: &excluded,
+            same_boot: true,
+        };
+
+        // Unknown sid (0, e.g. getsid failed for zombie or other user) must be Unconfirmed.
+        let unknown_sid_snap = vec![proc_info(500, None, 1, 500, 0)];
+        assert_eq!(
+            confirm_session(&ctx, &unknown_sid_snap, &MockTable::default()),
+            SessionConfirmation::Unconfirmed
+        );
+
+        // Known different sid proves PID 500 is no longer leader of session 500.
+        let other_sid_snap = vec![proc_info(500, None, 1, 900, 900)];
+        assert_eq!(
+            confirm_session(&ctx, &other_sid_snap, &MockTable::default()),
             SessionConfirmation::NotOurs
         );
     }
@@ -769,11 +816,55 @@ mod tests {
 
         let scan = tree.update_for_recovery(&ctx, &snapshot, &MockTable::default(), true);
         assert_eq!(scan.confirmation, SessionConfirmation::Unconfirmed);
+        assert!(scan.should_warn_session_unconfirmed());
         // Stored escapee IS verified and tracked, while unverified session member is NOT.
         assert_eq!(scan.update.live.len(), 1);
         assert_eq!(scan.update.live[0].id, stored_escapee);
         assert_eq!(scan.unverified_session_members.len(), 1);
         assert_eq!(scan.unverified_session_members[0].id, unverified_sleeper.id);
+
+        // When no unverified members remain in the session, do not warn.
+        let empty_session_snap = vec![proc_info(600, Some(1010), 1, 600, 600)];
+        let scan_empty =
+            tree.update_for_recovery(&ctx, &empty_session_snap, &MockTable::default(), true);
+        assert_eq!(scan_empty.confirmation, SessionConfirmation::Unconfirmed);
+        assert!(scan_empty.unverified_session_members.is_empty());
+        assert!(!scan_empty.should_warn_session_unconfirmed());
+    }
+
+    #[test]
+    fn pid_one_and_non_positive_pids_are_never_tracked() {
+        let leader = ProcId {
+            pid: 500,
+            start: Some(1000),
+        };
+        let pid1 = ProcId {
+            pid: 1,
+            start: Some(1),
+        };
+        let mut tree = TrackedTree::from_stored(Some(leader), [pid1]);
+        let mut table = MockTable::default();
+        table
+            .markers
+            .insert(pid1, RunMarker::Value(OsString::from("run-1")));
+        let snapshot = vec![
+            proc_info(0, Some(1), 0, 500, 500),
+            proc_info(1, Some(1), 500, 500, 500),
+            proc_info(500, Some(1000), 100, 500, 500),
+        ];
+        let empty_pre = HashSet::new();
+        let empty_excl = HashSet::new();
+        let opts = TreeScanOptions {
+            run_id: Some(OsStr::new("run-1")),
+            scan_markers: true,
+            session_confirmed: true,
+            supervisor_pid: Some(500),
+            preexisting_supervisor_children: &empty_pre,
+            excluded_pids: &empty_excl,
+        };
+        let update = tree.update(&snapshot, &table, &opts);
+        let pids: Vec<i32> = update.live.iter().map(|p| p.id.pid).collect();
+        assert_eq!(pids, vec![500]);
     }
 
     #[test]

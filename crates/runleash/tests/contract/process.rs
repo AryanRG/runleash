@@ -3,9 +3,9 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use runleash_core::traits::{
@@ -40,6 +40,45 @@ use runleash_sys::macos::{
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(10);
 
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(child)
+    }
+
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.0.stdin.take()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.0.try_wait()
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct ProcGuard(ProcId);
+
+impl Drop for ProcGuard {
+    fn drop(&mut self) {
+        let _ = NativeProcessControl.signal_process(self.0, Signal::Kill);
+    }
+}
+
 fn wait_until<T, F>(deadline: Duration, mut check: F) -> Option<T>
 where
     F: FnMut() -> Option<T>,
@@ -60,7 +99,7 @@ fn spawn_fixture_process(
     alloc_mib: usize,
     extra_envs: &[(&str, &str)],
     clear_marker: bool,
-) -> std::io::Result<(Child, BufReader<std::process::ChildStdout>)> {
+) -> std::io::Result<(ChildGuard, BufReader<std::process::ChildStdout>)> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_leash-fixture"));
     cmd.args(["process", "--alloc-mib", &alloc_mib.to_string()])
         .stdin(Stdio::piped())
@@ -72,17 +111,16 @@ fn spawn_fixture_process(
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn()?;
+    let mut child = ChildGuard::new(cmd.spawn()?);
     let stdout = child
+        .0
         .stdout
         .take()
         .ok_or_else(|| std::io::Error::other("missing piped stdout on fixture"))?;
     Ok((child, BufReader::new(stdout)))
 }
 
-fn read_until_ready(
-    reader: &mut BufReader<std::process::ChildStdout>,
-) -> std::io::Result<Vec<String>> {
+fn read_until_ready<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<String>> {
     let mut lines = Vec::new();
     loop {
         let mut line = String::new();
@@ -101,9 +139,22 @@ fn read_until_ready(
     }
 }
 
-fn kill_and_reap(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+fn parse_prefixed_i32(lines: &[String], prefix: &str) -> std::io::Result<i32> {
+    let raw = lines
+        .iter()
+        .find_map(|line| line.strip_prefix(prefix))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("expected line with prefix {prefix:?} in {lines:?}"),
+            )
+        })?;
+    raw.trim().parse().map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid integer after {prefix:?}: {err}"),
+        )
+    })
 }
 
 #[test]
@@ -127,20 +178,24 @@ fn process_table_lookup_snapshot_and_command_work_for_system_and_fixture_binarie
     let ctl = NativeProcessControl;
     let self_pid = i32::try_from(std::process::id()).expect("pid fits i32");
 
-    let mut sleep_child = Command::new("/bin/sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn /bin/sleep");
-    let mut sh_child = Command::new("/bin/sh")
-        .args(["-c", "sleep 30"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn /bin/sh");
+    let mut sleep_child = ChildGuard::new(
+        Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sleep"),
+    );
+    let mut sh_child = ChildGuard::new(
+        Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sh"),
+    );
     let (mut fixture_child, mut fixture_out) =
         spawn_fixture_process(0, &[], false).expect("spawn fixture");
     read_until_ready(&mut fixture_out).expect("fixture ready");
@@ -184,27 +239,31 @@ fn run_marker_contract_for_bin_sleep_bin_sh_and_leash_fixture() {
     let table = NativeProcessTable;
     let marker_val = "m3-contract-run-marker-01";
 
-    let mut sleep_child = Command::new("/bin/sleep")
-        .arg("30")
-        .env(RUN_ID_ENV_VAR, marker_val)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn /bin/sleep");
-    let mut sh_child = Command::new("/bin/sh")
-        .args(["-c", "sleep 30"])
-        .env(RUN_ID_ENV_VAR, marker_val)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn /bin/sh");
-    let (mut fixture_marked, mut out_marked) =
+    let sleep_child = ChildGuard::new(
+        Command::new("/bin/sleep")
+            .arg("30")
+            .env(RUN_ID_ENV_VAR, marker_val)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sleep"),
+    );
+    let sh_child = ChildGuard::new(
+        Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .env(RUN_ID_ENV_VAR, marker_val)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sh"),
+    );
+    let (fixture_marked, mut out_marked) =
         spawn_fixture_process(0, &[(RUN_ID_ENV_VAR, marker_val)], false)
             .expect("spawn marked fixture");
     read_until_ready(&mut out_marked).expect("marked fixture ready");
-    let (mut fixture_unmarked, mut out_unmarked) =
+    let (fixture_unmarked, mut out_unmarked) =
         spawn_fixture_process(0, &[], true).expect("spawn unmarked fixture");
     read_until_ready(&mut out_unmarked).expect("unmarked fixture ready");
 
@@ -246,79 +305,63 @@ fn run_marker_contract_for_bin_sleep_bin_sh_and_leash_fixture() {
 
     #[cfg(target_os = "macos")]
     {
-        let darwin_major = Command::new("/usr/bin/uname")
-            .arg("-r")
-            .output()
-            .ok()
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|s| s.split('.').next()?.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-
-        let sleep_marker = table.run_marker(sleep_id);
-        let sh_marker = table.run_marker(sh_id);
-
-        if darwin_major >= 27 {
-            // Section 4.3 & 7.2: on Darwin 27+, Apple binaries withhold their environment.
-            assert_eq!(
-                sleep_marker,
-                RunMarker::Unreadable,
-                "expected /bin/sleep environment to be Unreadable on Darwin {darwin_major}"
-            );
-            assert_eq!(
-                sh_marker,
-                RunMarker::Unreadable,
-                "expected /bin/sh environment to be Unreadable on Darwin {darwin_major}"
-            );
-        } else {
-            // On macOS 14/15/26, Apple binaries may still expose their environment.
-            // Either way, a withheld environment must never be reported as Absent.
-            let expected = RunMarker::Value(OsString::from(marker_val));
-            assert!(
-                sleep_marker == RunMarker::Unreadable || sleep_marker == expected,
-                "unexpected /bin/sleep run_marker on Darwin {darwin_major}: {sleep_marker:?}"
-            );
-            assert!(
-                sh_marker == RunMarker::Unreadable || sh_marker == expected,
-                "unexpected /bin/sh run_marker on Darwin {darwin_major}: {sh_marker:?}"
-            );
-        }
+        // Section 4.3 & 7.2: Apple platform binaries withhold their environment.
+        // A change in this result must fail the test so the documentation is updated.
+        assert_eq!(
+            table.run_marker(sleep_id),
+            RunMarker::Unreadable,
+            "expected /bin/sleep environment to be Unreadable on macOS"
+        );
+        assert_eq!(
+            table.run_marker(sh_id),
+            RunMarker::Unreadable,
+            "expected /bin/sh environment to be Unreadable on macOS"
+        );
     }
 
-    kill_and_reap(&mut sleep_child);
-    kill_and_reap(&mut sh_child);
-    kill_and_reap(&mut fixture_marked);
-    kill_and_reap(&mut fixture_unmarked);
+    drop(sleep_child);
+    drop(sh_child);
+    drop(fixture_marked);
+    drop(fixture_unmarked);
 }
 
 #[test]
 fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
-    // Sections 4.3, 4.5, and 7.2: `/bin/sh` starts `/bin/sleep`, then the shell exits.
-    // Even without a readable environment, the surviving `/bin/sleep` is recognized via
-    // the inherited output pipe identity.
+    // Sections 4.3, 4.5, and 7.2: in a dedicated session, `/bin/sh` starts `/bin/sleep`,
+    // then both the session leader and `/bin/sh` exit. Even without a readable environment,
+    // the surviving `/bin/sleep` is recognized via the inherited output pipe identity.
     let table = NativeProcessTable;
     let ctl = NativeProcessControl;
+    let self_pid = i32::try_from(std::process::id()).expect("pid fits i32");
+    let self_sid = table.lookup(self_pid).expect("lookup self").sid;
 
     let (read_end, write_end): (OwnedFd, OwnedFd) = cloexec_pipe().expect("create cloexec pipe");
     let pipe_id = pipe_id_for_fd(&write_end).expect("pipe_id_for_fd on write end");
 
-    let mut sh_child = Command::new("/bin/sh")
-        .args(["-c", "/bin/sleep 30 & echo $!"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(write_end))
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn /bin/sh launching /bin/sleep");
+    let mut leader_child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_leash-fixture"))
+            .args(["process", "--alloc-mib", "0"])
+            .env("LEASH_FIXTURE_SETSID", "1")
+            .env(
+                "LEASH_FIXTURE_DETACH_SHELL_CMD",
+                "/bin/sleep 30 & echo CHILD $!",
+            )
+            .env_remove(RUN_ID_ENV_VAR)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(write_end))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn session leader fixture"),
+    );
 
     let mut reader = BufReader::new(std::fs::File::from(read_end));
-    let mut pid_line = String::new();
-    reader
-        .read_line(&mut pid_line)
-        .expect("read /bin/sleep pid from pipe");
-    let sleep_pid: i32 = pid_line.trim().parse().expect("parse /bin/sleep pid");
+    let lines = read_until_ready(&mut reader).expect("leader fixture ready");
+    let sid = parse_prefixed_i32(&lines, "SID ").expect("parse SID");
+    let sleep_pid = parse_prefixed_i32(&lines, "CHILD ").expect("parse CHILD");
+    assert_ne!(sid, self_sid, "leader must run in a dedicated session");
 
-    // Wait for /bin/sh to exit completely while /bin/sleep still holds the pipe.
-    let status = sh_child.wait().expect("wait for /bin/sh");
-    assert!(status.success(), "/bin/sh exited with {status}");
+    let leader_info = table.lookup(sid).expect("lookup session leader");
+    assert_eq!(leader_info.sid, sid);
 
     let sleep_info = wait_until(DEFAULT_DEADLINE, || {
         let info = table.lookup(sleep_pid).ok()?;
@@ -328,7 +371,21 @@ fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
             None
         }
     })
-    .expect("/bin/sleep should still be alive after /bin/sh exited");
+    .expect("/bin/sleep should be alive in the dedicated session");
+    let _sleep_guard = ProcGuard(sleep_info.id);
+    assert_eq!(
+        sleep_info.sid, sid,
+        "/bin/sleep must belong to the dedicated session"
+    );
+
+    // Exit and reap the session leader while /bin/sleep keeps running and holding the pipe.
+    drop(leader_child.take_stdin());
+    let status = leader_child.wait().expect("wait for session leader");
+    assert!(status.success(), "session leader exited with {status}");
+    let leader_gone = wait_until(DEFAULT_DEADLINE, || {
+        matches!(table.lookup(sid), Err(ProbeError::Gone)).then_some(())
+    });
+    assert!(leader_gone.is_some(), "session leader should be gone");
 
     let holds = table
         .holds_pipe(sleep_info.id, &[pipe_id])
@@ -345,21 +402,13 @@ fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
             .expect("holds_pipe bogus")
     );
 
-    // Verify session confirmation uses the live pipe probe when the recorded leader is gone
-    // and no stored identities or markers are available.
+    // Verify session confirmation uses the live pipe probe on the real snapshot after the
+    // dedicated leader and /bin/sh have both exited.
     let snap = table.snapshot().expect("snapshot");
-    let phantom_leader = ProcId {
-        pid: sleep_info.sid,
-        start: Some(0),
-    };
-    let filtered_snap: Vec<ProcInfo> = snap
-        .into_iter()
-        .filter(|p| p.id.pid != sleep_info.sid)
-        .collect();
     let empty_stored = HashSet::new();
     let excluded = HashSet::new();
     let ctx = SessionCheckContext {
-        leader: phantom_leader,
+        leader: leader_info.id,
         stored: &empty_stored,
         output_pipes: &[pipe_id],
         run_id: None,
@@ -367,7 +416,7 @@ fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
         same_boot: true,
     };
     assert_eq!(
-        confirm_session(&ctx, &filtered_snap, &table),
+        confirm_session(&ctx, &snap, &table),
         SessionConfirmation::Confirmed
     );
 
@@ -377,6 +426,303 @@ fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
         matches!(table.lookup(sleep_pid), Err(ProbeError::Gone)).then_some(())
     });
     assert!(gone.is_some(), "/bin/sleep should exit after SIGKILL");
+    drop(reader);
+}
+
+#[test]
+fn redirected_bin_sleep_after_sh_exit_is_unconfirmed_and_unverified() {
+    // Sections 4.5 and 7.2: in a dedicated session, `/bin/sh` starts `/bin/sleep >/dev/null 2>&1`
+    // and exits, and the session leader also exits. With output redirected away from the run's
+    // pipes and no stored identity for `/bin/sleep`, macOS cannot confirm the session (even when
+    // RUNLEASH_RUN_ID was in the environment) and must report `/bin/sleep` as an unverified
+    // session member with SESSION_UNCONFIRMED.
+    let table = NativeProcessTable;
+    let ctl = NativeProcessControl;
+    let marker_val = "m3-contract-redirected-sleep-01";
+
+    let (read_end, write_end): (OwnedFd, OwnedFd) = cloexec_pipe().expect("create cloexec pipe");
+    let pipe_id = pipe_id_for_fd(&write_end).expect("pipe_id_for_fd on write end");
+
+    let mut leader_child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_leash-fixture"))
+            .args(["process", "--alloc-mib", "0"])
+            .env("LEASH_FIXTURE_SETSID", "1")
+            .env(
+                "LEASH_FIXTURE_DETACH_SHELL_CMD",
+                "/bin/sleep 30 >/dev/null 2>&1 & echo CHILD $!",
+            )
+            .env(RUN_ID_ENV_VAR, marker_val)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(write_end))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn session leader fixture"),
+    );
+
+    let mut reader = BufReader::new(std::fs::File::from(read_end));
+    let lines = read_until_ready(&mut reader).expect("leader fixture ready");
+    let sid = parse_prefixed_i32(&lines, "SID ").expect("parse SID");
+    let sleep_pid = parse_prefixed_i32(&lines, "CHILD ").expect("parse CHILD");
+
+    let leader_info = table.lookup(sid).expect("lookup session leader");
+    let sleep_info = wait_until(DEFAULT_DEADLINE, || {
+        let info = table.lookup(sleep_pid).ok()?;
+        if !info.zombie && info.id.start.is_some() {
+            Some(info)
+        } else {
+            None
+        }
+    })
+    .expect("/bin/sleep should be alive");
+    let _sleep_guard = ProcGuard(sleep_info.id);
+    assert_eq!(sleep_info.sid, sid);
+
+    drop(leader_child.take_stdin());
+    let status = leader_child.wait().expect("wait for session leader");
+    assert!(status.success(), "session leader exited with {status}");
+    let leader_gone = wait_until(DEFAULT_DEADLINE, || {
+        matches!(table.lookup(sid), Err(ProbeError::Gone)).then_some(())
+    });
+    assert!(leader_gone.is_some(), "session leader should be gone");
+
+    assert!(
+        !table
+            .holds_pipe(sleep_info.id, &[pipe_id])
+            .expect("holds_pipe for redirected /bin/sleep"),
+        "redirected /bin/sleep must not hold the output pipe"
+    );
+
+    let snap = table.snapshot().expect("snapshot");
+    let stored = HashSet::from([leader_info.id]);
+    let excluded = HashSet::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        let ctx = SessionCheckContext {
+            leader: leader_info.id,
+            stored: &stored,
+            output_pipes: &[pipe_id],
+            run_id: Some(OsStr::new(marker_val)),
+            excluded_pids: &excluded,
+            same_boot: true,
+        };
+        let mut tree = TrackedTree::new(leader_info.id);
+        let scan = tree.update_for_recovery(&ctx, &snap, &table, true);
+        assert_eq!(scan.confirmation, SessionConfirmation::Unconfirmed);
+        assert!(scan.should_warn_session_unconfirmed());
+        assert!(
+            scan.update.live.is_empty(),
+            "unconfirmed /bin/sleep must not enter live tracked set"
+        );
+        assert!(
+            scan.unverified_session_members
+                .iter()
+                .any(|p| p.id == sleep_info.id),
+            "redirected /bin/sleep must be listed in unverified_session_members"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Without a marker (e.g. cleared environment), Linux also reports Unconfirmed and
+        // lists /bin/sleep under unverified_session_members.
+        let ctx_no_marker = SessionCheckContext {
+            leader: leader_info.id,
+            stored: &stored,
+            output_pipes: &[pipe_id],
+            run_id: None,
+            excluded_pids: &excluded,
+            same_boot: true,
+        };
+        let mut tree = TrackedTree::new(leader_info.id);
+        let scan = tree.update_for_recovery(&ctx_no_marker, &snap, &table, false);
+        assert_eq!(scan.confirmation, SessionConfirmation::Unconfirmed);
+        assert!(scan.should_warn_session_unconfirmed());
+        assert!(scan.update.live.is_empty());
+        assert!(
+            scan.unverified_session_members
+                .iter()
+                .any(|p| p.id == sleep_info.id)
+        );
+
+        // With RUNLEASH_RUN_ID enabled on Linux, /proc/<pid>/environ confirms the session.
+        let ctx_with_marker = SessionCheckContext {
+            leader: leader_info.id,
+            stored: &stored,
+            output_pipes: &[pipe_id],
+            run_id: Some(OsStr::new(marker_val)),
+            excluded_pids: &excluded,
+            same_boot: true,
+        };
+        assert_eq!(
+            confirm_session(&ctx_with_marker, &snap, &table),
+            SessionConfirmation::Confirmed
+        );
+    }
+
+    ctl.signal_process(sleep_info.id, Signal::Kill)
+        .expect("kill redirected /bin/sleep");
+    let gone = wait_until(DEFAULT_DEADLINE, || {
+        matches!(table.lookup(sleep_pid), Err(ProbeError::Gone)).then_some(())
+    });
+    assert!(gone.is_some(), "/bin/sleep should exit after SIGKILL");
+    drop(reader);
+}
+
+#[test]
+fn tracked_tree_rule_2_discovers_real_forked_grandchild() {
+    // Section 4.5 Rule 2: parent -> child (in its own session via setsid) -> grandchild.
+    // Because child and grandchild are outside parent's session and pgid, and markers/Rule 5
+    // are disabled, only fixed-point Rule 2 expansion can discover both child and grandchild.
+    let table = NativeProcessTable;
+
+    let (mut parent, mut parent_out) = spawn_fixture_process(
+        0,
+        &[
+            ("LEASH_FIXTURE_SETSID", "1"),
+            ("LEASH_FIXTURE_SPAWN_DEPTH", "2"),
+            ("LEASH_FIXTURE_CHILD_SETSID", "1"),
+        ],
+        true,
+    )
+    .expect("spawn parent fixture");
+    let lines = read_until_ready(&mut parent_out).expect("parent fixture ready");
+    let descendants: Vec<i32> = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("DESCENDANT "))
+        .map(|s| s.trim().parse::<i32>().expect("parse descendant pid"))
+        .collect();
+    assert_eq!(
+        descendants.len(),
+        2,
+        "expected child and grandchild PIDs, got {lines:?}"
+    );
+    let child_pid = descendants[0];
+    let grandchild_pid = descendants[1];
+
+    let parent_pid = i32::try_from(parent.id()).expect("parent pid");
+    let parent_info = table.lookup(parent_pid).expect("lookup parent");
+    let child_info = table.lookup(child_pid).expect("lookup child");
+    let grandchild_info = table.lookup(grandchild_pid).expect("lookup grandchild");
+    let _child_guard = ProcGuard(child_info.id);
+    let _grandchild_guard = ProcGuard(grandchild_info.id);
+
+    assert_eq!(child_info.ppid, parent_pid);
+    assert_eq!(child_info.sid, child_pid);
+    assert_ne!(child_info.sid, parent_info.sid);
+    assert_ne!(child_info.pgid, parent_info.pgid);
+    assert_eq!(grandchild_info.ppid, child_pid);
+    assert_eq!(grandchild_info.sid, child_pid);
+
+    let mut tree = TrackedTree::new(parent_info.id);
+    let snap = table.snapshot().expect("snapshot");
+    let empty_pre = HashSet::new();
+    let excluded = HashSet::new();
+    let opts = TreeScanOptions {
+        run_id: None,
+        scan_markers: false,
+        session_confirmed: true,
+        supervisor_pid: None,
+        preexisting_supervisor_children: &empty_pre,
+        excluded_pids: &excluded,
+    };
+    let update = tree.update(&snap, &table, &opts);
+
+    assert!(update.live.iter().any(|p| p.id == parent_info.id));
+    assert!(
+        update.live.iter().any(|p| p.id == child_info.id),
+        "Rule 2 must discover child outside parent's session"
+    );
+    assert!(
+        update.live.iter().any(|p| p.id == grandchild_info.id),
+        "Rule 2 fixed-point expansion must discover grandchild"
+    );
+    assert!(update.newly_tracked.contains(&child_info.id));
+    assert!(update.newly_tracked.contains(&grandchild_info.id));
+
+    drop(parent.take_stdin());
+    let _ = parent.wait();
+}
+
+#[test]
+fn tracked_tree_rule_3_keeps_real_setsid_escapee_after_parent_exits() {
+    // Section 4.5 Rule 3: a child calls `setsid()`, is seen in snapshot 1 while its parent
+    // is alive, and then its parent exits so it is reparented. Snapshot 2 must still track
+    // the escaped child by its verified ProcId with no session, parent, or marker match.
+    let table = NativeProcessTable;
+    let ctl = NativeProcessControl;
+
+    let (mut parent, mut parent_out) = spawn_fixture_process(
+        0,
+        &[
+            ("LEASH_FIXTURE_SETSID", "1"),
+            ("LEASH_FIXTURE_SPAWN_DEPTH", "1"),
+            ("LEASH_FIXTURE_CHILD_SETSID", "1"),
+            ("LEASH_FIXTURE_ORPHAN_CHILD", "1"),
+        ],
+        true,
+    )
+    .expect("spawn parent fixture");
+    let lines = read_until_ready(&mut parent_out).expect("parent fixture ready");
+    let escapee_pid = parse_prefixed_i32(&lines, "DESCENDANT ").expect("parse DESCENDANT");
+
+    let parent_pid = i32::try_from(parent.id()).expect("parent pid");
+    let parent_info = table.lookup(parent_pid).expect("lookup parent");
+    let escapee_info = table.lookup(escapee_pid).expect("lookup escapee");
+    let _escapee_guard = ProcGuard(escapee_info.id);
+
+    assert_eq!(escapee_info.ppid, parent_pid);
+    assert_eq!(escapee_info.sid, escapee_pid);
+    assert_ne!(escapee_info.sid, parent_info.sid);
+
+    let mut tree = TrackedTree::new(parent_info.id);
+    let empty_pre = HashSet::new();
+    let excluded = HashSet::new();
+    let opts = TreeScanOptions {
+        run_id: None,
+        scan_markers: false,
+        session_confirmed: true,
+        supervisor_pid: None,
+        preexisting_supervisor_children: &empty_pre,
+        excluded_pids: &excluded,
+    };
+
+    // Snapshot 1: parent is alive; Rule 2 discovers the setsid child and stores its ProcId.
+    let snap1 = table.snapshot().expect("snapshot 1");
+    let update1 = tree.update(&snap1, &table, &opts);
+    assert!(update1.live.iter().any(|p| p.id == parent_info.id));
+    assert!(update1.live.iter().any(|p| p.id == escapee_info.id));
+    assert!(tree.tracked.contains(&escapee_info.id));
+
+    // Parent exits and is reaped while the setsid child continues running.
+    drop(parent.take_stdin());
+    let status = parent.wait().expect("wait for parent");
+    assert!(status.success(), "parent exited with {status}");
+
+    let reparented = wait_until(DEFAULT_DEADLINE, || {
+        let parent_gone = matches!(table.lookup(parent_pid), Err(ProbeError::Gone));
+        let child = table.lookup(escapee_pid).ok()?;
+        (parent_gone && child.ppid != parent_pid).then_some(child)
+    })
+    .expect("parent should exit and escapee should be reparented");
+    assert_eq!(reparented.id, escapee_info.id);
+
+    // Snapshot 2: parent is gone, escapee is in its own session and reparented, markers off.
+    // Rule 3 must still keep the escapee in update2.live.
+    let snap2 = table.snapshot().expect("snapshot 2");
+    let update2 = tree.update(&snap2, &table, &opts);
+    assert!(
+        update2.live.iter().any(|p| p.id == escapee_info.id),
+        "Rule 3 must keep previously tracked setsid escapee live after parent exits"
+    );
+    assert!(!update2.live.iter().any(|p| p.id == parent_info.id));
+
+    ctl.signal_process(escapee_info.id, Signal::Kill)
+        .expect("kill setsid escapee");
+    let gone = wait_until(DEFAULT_DEADLINE, || {
+        matches!(table.lookup(escapee_pid), Err(ProbeError::Gone)).then_some(())
+    });
+    assert!(gone.is_some(), "escapee should exit after SIGKILL");
 }
 
 #[test]
@@ -385,7 +731,7 @@ fn memory_probe_measures_incompressible_allocation_accurately() {
     let probe = NativeMemoryProbe;
     let alloc_mib = 64usize;
 
-    let (mut child, mut stdout) =
+    let (child, mut stdout) =
         spawn_fixture_process(alloc_mib, &[], false).expect("spawn alloc fixture");
     read_until_ready(&mut stdout).expect("alloc fixture ready");
 
@@ -407,7 +753,11 @@ fn memory_probe_measures_incompressible_allocation_accurately() {
     #[cfg(target_os = "macos")]
     {
         let peak = sample.lifetime_peak.expect("macOS reports lifetime_peak");
-        assert!(peak >= sample.physical_now);
+        assert!(
+            peak >= sample.physical_now,
+            "expected lifetime_peak ({peak}) >= physical_now ({})",
+            sample.physical_now
+        );
         assert!(!sample.degraded);
     }
 
@@ -422,7 +772,77 @@ fn memory_probe_measures_incompressible_allocation_accurately() {
         Err(ProbeError::Denied)
     ));
 
-    kill_and_reap(&mut child);
+    drop(child);
+}
+
+#[test]
+fn memory_probe_excludes_clean_read_only_file_cache() {
+    // Sections 4.3, 4.4, and 7.2: mapping a 64 MiB read-only file and faulting every page
+    // must not be counted as dirty/anonymous physical memory.
+    let table = NativeProcessTable;
+    let probe = NativeMemoryProbe;
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file for mmap");
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut state: u64 = 0x517c_c1b7_2722_0a95;
+    for _ in 0..1024 {
+        for word in chunk.chunks_exact_mut(8) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            word.copy_from_slice(&state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_ne_bytes());
+        }
+        tmp.write_all(&chunk).expect("write mmap file chunk");
+    }
+    tmp.flush().expect("flush mmap temp file");
+    let path_str = tmp
+        .path()
+        .to_str()
+        .expect("temp file path is valid UTF-8")
+        .to_owned();
+
+    let (child, mut stdout) =
+        spawn_fixture_process(0, &[("LEASH_FIXTURE_MMAP_FILE", &path_str)], false)
+            .expect("spawn mmap fixture");
+    let lines = read_until_ready(&mut stdout).expect("mmap fixture ready");
+    assert!(
+        lines.iter().any(|line| line.starts_with("MMAP_SUM ")),
+        "expected MMAP_SUM confirmation from fixture, got {lines:?}"
+    );
+
+    let pid = i32::try_from(child.id()).expect("fixture pid");
+    let info = table.lookup(pid).expect("lookup mmap fixture");
+    let sample = probe.sample(info.id).expect("sample mmap fixture");
+
+    let max_expected_clean = 32 * 1024 * 1024u64;
+    if !sample.degraded {
+        assert!(
+            sample.physical_now < max_expected_clean,
+            "clean 64 MiB read-only file mapping should be excluded from physical_now, got {} bytes",
+            sample.physical_now
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !sample.degraded {
+            let rss_estimate = probe
+                .sample_fast_estimate(info.id)
+                .expect("sample_fast_estimate for mmap fixture");
+            assert!(
+                rss_estimate >= 48 * 1024 * 1024,
+                "expected VmRSS estimate to reflect faulted 64 MiB file pages, got {rss_estimate} bytes"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!sample.degraded);
+    }
+
+    drop(child);
+    drop(tmp);
 }
 
 #[cfg(target_os = "macos")]
@@ -431,7 +851,7 @@ fn macos_memory_probe_lifetime_peak_detects_dropped_allocation_spike() {
     let table = NativeProcessTable;
     let probe = NativeMemoryProbe;
 
-    let (mut child, mut stdout) =
+    let (child, mut stdout) =
         spawn_fixture_process(64, &[("LEASH_FIXTURE_SPIKE_DROP", "1")], false)
             .expect("spawn spike fixture");
     read_until_ready(&mut stdout).expect("spike fixture ready");
@@ -447,7 +867,7 @@ fn macos_memory_probe_lifetime_peak_detects_dropped_allocation_spike() {
         "expected lifetime_peak >= 48 MiB after 64 MiB spike drop, got {peak} bytes"
     );
 
-    kill_and_reap(&mut child);
+    drop(child);
 }
 
 #[test]
@@ -455,17 +875,10 @@ fn zombie_child_is_detected_and_memory_probe_returns_gone() {
     let table = NativeProcessTable;
     let probe = NativeMemoryProbe;
 
-    let (mut parent, mut stdout) =
-        spawn_fixture_process(0, &[("LEASH_FIXTURE_ZOMBIE", "1")], false)
-            .expect("spawn zombie fixture");
+    let (parent, mut stdout) = spawn_fixture_process(0, &[("LEASH_FIXTURE_ZOMBIE", "1")], false)
+        .expect("spawn zombie fixture");
     let pre_lines = read_until_ready(&mut stdout).expect("zombie fixture ready");
-    let zombie_pid: i32 = pre_lines
-        .iter()
-        .find_map(|line| line.strip_prefix("ZOMBIE "))
-        .expect("fixture must print ZOMBIE <pid>")
-        .trim()
-        .parse()
-        .expect("parse zombie pid");
+    let zombie_pid = parse_prefixed_i32(&pre_lines, "ZOMBIE ").expect("parse ZOMBIE");
 
     let zombie_info = wait_until(DEFAULT_DEADLINE, || {
         let info = table.lookup(zombie_pid).ok()?;
@@ -488,7 +901,7 @@ fn zombie_child_is_detected_and_memory_probe_returns_gone() {
         Err(ProbeError::Gone)
     ));
 
-    kill_and_reap(&mut parent);
+    drop(parent);
 }
 
 #[test]
