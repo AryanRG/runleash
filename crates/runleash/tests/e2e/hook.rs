@@ -460,6 +460,65 @@ fn h2_steering_uses_event_project_and_run_environment() -> Result<(), Box<dyn Er
 }
 
 #[test]
+fn h2_config_and_hook_require_a_writable_searchable_tmp_root() -> Result<(), Box<dyn Error>> {
+    // Keep the canonical path short enough for the socket check on both platforms.
+    let tmp = tempfile::Builder::new().prefix("rl").tempdir_in("/tmp")?;
+    let config = format!("[run]\ntmp_root = '{}'", tmp.path().display());
+    let env = TestEnv::with_config(&config)?;
+    let mut validate = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut validate);
+    validate.current_dir(env.root_dir());
+    validate.args(["config", "validate", "--json"]);
+    let args = ["hook", "pre-tool-use", "--agent", "claude"];
+    let payload = bash_pre_tool_use_payload("pytest");
+
+    for (mode, usable) in [(0o555, false), (0o600, false), (0o700, true)] {
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
+        let out = validate.output()?;
+        let doc: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(out.status.success(), usable, "mode {mode:o}: {doc}");
+        assert_eq!(doc["valid"], usable);
+        if !usable {
+            assert!(doc["errors"].to_string().contains("run.tmp_root"));
+        }
+        let hook = run_hook_with_stdin(&env, &args, &payload);
+        assert!(hook.status.success());
+        assert_eq!(hook.stdout.is_empty(), !usable, "mode {mode:o}");
+    }
+    assert!(!env.state_dir().exists());
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn h2_suggested_wrapper_preserves_config_selection() -> Result<(), Box<dyn Error>> {
+    let env = TestEnv::new()?;
+    fs::write(env.root_dir().join("runleash.toml"), "[run")?;
+    let global = "team's settings.toml";
+    let policy = "[hook]\nextra_heavy = ['just test']";
+    fs::write(env.root_dir().join(global), policy)?;
+    let args = [
+        "--config",
+        global,
+        "--no-project-config",
+        "hook",
+        "pre-tool-use",
+        "--agent",
+        "claude",
+    ];
+    let out = run_hook_with_stdin(&env, &args, &bash_pre_tool_use_payload("just test"));
+    assert!(out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout)?;
+    let reason = doc["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .ok_or("missing steering reason")?;
+    let prefix = r"runleash --config='team'\''s settings.toml' --no-project-config";
+    let expected = format!("{prefix} run --shell -- 'just test'");
+    assert!(reason.contains(&expected), "{reason}");
+    Ok(())
+}
+
+#[test]
 fn h1_missing_state_dir_below_read_only_parent_is_silent() {
     let env = TestEnv::new().expect("create isolated test env");
     let ro_parent = env.root_dir().join("ro-parent");

@@ -12,12 +12,14 @@ use clap::Parser;
 use runleash_core::config::{FlagOverrides, TmpRoot};
 use runleash_core::reason::exit_code;
 use runleash_core::traits::FileId;
-use runleash_governor::validate_configured_tmp_root;
-use runleash_hook::{HookAgent, HookOutcome, MAX_HOOK_STDIN_BYTES};
+use runleash_hook::{
+    HookAgent, HookOutcome, MAX_HOOK_STDIN_BYTES, WrapperOptions, evaluate_event_with_options,
+};
 use runleash_sys::unix::home::effective_uid;
 use serde_json::json;
 
 use crate::cli::{Cli, Command, HookAgentArg, HookArgs, HookSubcommand};
+use crate::commands::config::{is_dir_writable_by_euid, validate_tmp_root_access};
 use crate::commands::run::{load_run_config, resolve_cwd, resolve_run_paths};
 use crate::render::hook::{PrintConfigInfo, format_print_config_json, format_print_config_notes};
 
@@ -90,20 +92,32 @@ pub fn run_pre_tool_use_raw(raw_args: &[OsString]) -> Result<Option<Vec<u8>>, St
     let Ok(resolved) = load_run_config(&parsed, &paths, &cwd, &FlagOverrides::default()) else {
         return Ok(None);
     };
+    // The wrapper runs under the same config selection as this hook. Avoid
+    // suggesting a lossy path if an explicit filename cannot be quoted as UTF-8.
+    let config = parsed.config.as_deref().and_then(Path::to_str);
+    if parsed.config.is_some() && config.is_none() {
+        return Ok(None);
+    }
+    let options = WrapperOptions {
+        config,
+        no_global_config: parsed.no_global_config,
+        no_project_config: parsed.no_project_config,
+    };
     let agent = to_hook_agent(agent_arg);
-    let outcome = runleash_hook::evaluate_event(event, agent, &resolved.config.hook);
+    let outcome = evaluate_event_with_options(event, agent, &resolved.config.hook, options);
 
     match outcome {
         HookOutcome::Silent => Ok(None),
         HookOutcome::Deny { response, .. } => {
             // Preflight both directories without creating anything (section 3.8.6).
+            if !can_use_state_dir(&paths.state_dir) {
+                return Ok(None);
+            }
             let mut tmp_root = resolved.config.run.tmp_root;
             if let TmpRoot::Path(path) = &mut tmp_root {
                 *path = cwd.join(path.as_path());
             }
-            if !can_use_state_dir(&paths.state_dir)
-                || validate_configured_tmp_root(&tmp_root).is_err()
-            {
+            if validate_tmp_root_access(&tmp_root).is_err() {
                 return Ok(None);
             }
             Ok(Some(response))
@@ -246,21 +260,6 @@ pub(crate) fn can_use_state_dir(state_dir: &Path) -> bool {
             false
         }
         Err(_) => false,
-    }
-}
-
-#[must_use]
-fn is_dir_writable_by_euid(meta: &fs::Metadata, euid: u32) -> bool {
-    if !meta.is_dir() {
-        return false;
-    }
-    let mode = meta.mode();
-    if meta.uid() == euid {
-        (mode & 0o300) == 0o300
-    } else if euid == 0 {
-        true
-    } else {
-        (mode & 0o003) == 0o003
     }
 }
 

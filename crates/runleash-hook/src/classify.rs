@@ -625,11 +625,12 @@ fn matches_heavy(words: &[String], patterns: &[String]) -> bool {
         "eslint" => return !args.iter().any(|a| a == "-v"),
         "webpack" => return is_heavy_webpack(args),
         "vite" if has_short_watch_flag(args) => return false,
-        "next" | "vite" | "nx" => match first_positional_after_flags(args) {
+        // Vite treats a positional root such as `.` or `apps/web` as a dev server.
+        "vite" => return first_positional_after_flags(args) == Some("build"),
+        "next" | "nx" => match first_positional_after_flags(args) {
             Some("run-many") if prog == "nx" => return is_heavy_nx(args),
             Some("build") => prog != "nx",
             Some(name) if is_dev_script(name) => return false,
-            None if prog == "vite" => return false,
             _ => false,
         },
         "turbo" => match turbo_run_rule(args) {
@@ -1522,6 +1523,8 @@ mod tests {
             ("gradle", "gradle --dry-run test"),
             ("gradlew", "./gradlew -m build"),
             ("vitest", "npx vitest watch"),
+            ("vite", "vite ."),
+            ("vite", "npx vite apps/web"),
             ("webpack", "webpack serve"),
             ("tsc", "tsc -w"),
             ("npm run", "npm run test:watch"),
@@ -1532,6 +1535,11 @@ mod tests {
             cfg.extra_heavy = vec![program.to_owned()];
             assert_eq!(classify_command(cmd, &cfg), Classification::Light, "{cmd}");
         }
+        cfg.extra_heavy = vec!["vite".to_owned()];
+        assert_eq!(
+            classify_command("vite build .", &cfg),
+            Classification::Heavy
+        );
         cfg.extra_heavy = vec!["npm run".to_owned()];
         let custom = "npm run e2e -- --profile dev";
         assert_eq!(classify_command(custom, &cfg), Classification::Heavy);
