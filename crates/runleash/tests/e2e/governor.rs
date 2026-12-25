@@ -2692,6 +2692,125 @@ fn m7_missing_command_non_executable_and_workload_exit_127_distinction() {
 }
 
 #[test]
+fn r6_timeout_precedes_the_next_slow_sample_and_late_leader_exit() {
+    let config = m7_base_config("").replace("[run]", "[run]\nsample_interval = \"5s\"");
+    let env = TestEnv::with_config(&config).unwrap();
+    let workdir = TempDir::new().unwrap();
+    let mut command = Command::new(runleash_bin());
+    env.apply_to_command(&mut command);
+    let output = command
+        .current_dir(workdir.path())
+        .args(["run", "--json", "--timeout", "2s"])
+        .args(["--", "/bin/sleep", "3"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["reason"], "TIMEOUT");
+    assert!(!doc["reap"]["signals"].as_array().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ignored_sigchld_does_not_lose_the_workload_exit_status() {
+    let env = TestEnv::with_config(&m7_base_config("")).unwrap();
+    let workdir = TempDir::new().unwrap();
+    let mut command = Command::new("/bin/sh");
+    env.apply_to_command(&mut command);
+    let output = command
+        .current_dir(workdir.path())
+        .args(["-c", "trap '' CHLD; exec \"$@\"", "_", runleash_bin()])
+        .args(["run", "--json", "--timeout", "2s", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["workload"]["exit_code"], 0);
+}
+
+#[test]
+fn r2_r5_r7_stalled_output_does_not_block_receipt_cleanup_or_slot_release() {
+    let env = TestEnv::with_config(&m7_base_config("")).unwrap();
+    let workdir = TempDir::new().unwrap();
+    for script in ["exec yes stalled", "exec yes stalled >&2"] {
+        let mut command = Command::new(runleash_bin());
+        env.apply_to_command(&mut command);
+        let mut child = command
+            .current_dir(workdir.path())
+            .args(["--quiet", "run", "--timeout", "1s"])
+            .args(["--receipt", "out.json"])
+            .args(["--", "/bin/sh", "-c", script])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Keep both readers open and deliberately consume nothing until the wrapper exits.
+        let finished = wait_until(Duration::from_secs(10), || {
+            child.try_wait().unwrap().is_some()
+        });
+        if !finished {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        assert!(finished, "stalled caller hung the supervisor: {script}");
+        assert_eq!(status.code(), Some(124));
+        let path = workdir.path().join("out.json");
+        let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc["reason"], "TIMEOUT");
+        assert_eq!(doc["reap"]["tmp_removed"], true);
+        assert_eq!(active_slot_count(env.state_dir(), 2), 0);
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn r6_fast_exit_cannot_hide_the_final_log_cap() {
+    let env = TestEnv::with_config(&m7_base_config("")).unwrap();
+    let workdir = TempDir::new().unwrap();
+    let mut command = Command::new(runleash_bin());
+    env.apply_to_command(&mut command);
+    let output = command
+        .current_dir(workdir.path())
+        .args(["run", "--json", "--log-cap", "1B"])
+        .args(["--on-log-cap", "kill"])
+        .args(["--", "/bin/echo", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(123));
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["reason"], "LOG_CAP");
+    assert_eq!(doc["log"]["bytes"], 1);
+}
+
+#[test]
+fn relay_setup_failures_are_internal_errors_and_release_the_slot() {
+    let env = TestEnv::with_config(&m7_base_config("")).unwrap();
+    let workdir = TempDir::new().unwrap();
+    for fault in ["fail_log_create", "fail_stderr_relay"] {
+        let mut command = Command::new(runleash_bin());
+        env.apply_to_command(&mut command);
+        let output = command
+            .current_dir(workdir.path())
+            .env("RUNLEASH_TEST_FAULT", fault)
+            .args(["run", "--json", "--timeout", "3s", "--", "/bin/sh", "-c"])
+            .arg("touch started; exec sleep 5")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(125));
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["reason"], "INTERNAL");
+        if fault == "fail_log_create" {
+            assert_eq!(doc["outcome"], "not_started");
+            assert!(!workdir.path().join("started").exists());
+        } else {
+            assert_eq!(doc["outcome"], "internal_error");
+            assert_eq!(doc["reap"]["tmp_removed"], true);
+        }
+        assert_eq!(active_slot_count(env.state_dir(), 2), 0);
+    }
+}
+
+#[test]
 fn m7_log_flood_truncate_and_kill_modes_and_caller_early_stdout_close() {
     let env = TestEnv::with_config(&m7_base_config("")).expect("env");
     let workdir = TempDir::new().expect("workdir");
@@ -2796,11 +2915,11 @@ fn m7_receipt_copy_flag_and_stderr_fallback_on_injected_disk_full() {
     env.apply_to_command(&mut c1);
     let o1 = c1
         .current_dir(workdir.path())
-        .args(["run", "--receipt"])
-        .arg(&copy_path)
+        .args(["run", "--receipt", "my-receipt.json", "--cwd"])
+        .arg(env.fake_home_dir())
         .args(["--", fixture_bin(), "exit", "0"])
         .output()
-        .expect("run with --receipt");
+        .expect("run with relative --receipt and a different workload cwd");
     assert_eq!(o1.status.code(), Some(0));
     let copy_doc: Value =
         serde_json::from_slice(&fs::read(&copy_path).expect("read copy")).expect("parse copy");
@@ -3073,8 +3192,11 @@ fn m7_review_regressions_stream_log_null_guardian_ready_cancel_and_supervisor_lo
             fs::read(&run_json_path)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| v["memory"]["samples"].as_u64())
-                .is_some_and(|s| s >= 1)
+                .is_some_and(|v| {
+                    v["memory"]["samples"].as_u64().unwrap_or(0) >= 1
+                        && v["elapsed_ms"].as_u64().unwrap_or(0) > 0
+                        && v["log_bytes"].as_u64().unwrap_or(0) > 0
+                })
         }),
         "supervisor must persist memory stats into run.json during run"
     );
@@ -3093,6 +3215,12 @@ fn m7_review_regressions_stream_log_null_guardian_ready_cancel_and_supervisor_lo
         .expect("parse rec_mem");
     validate_run_receipt_schema(&rec_mem);
     assert_eq!(rec_mem["outcome"], "supervisor_lost");
+    assert!(rec_mem["elapsed_ms"].as_u64().unwrap() > 0);
+    let log_len = fs::metadata(run_json_path.with_file_name("output.log"))
+        .unwrap()
+        .len();
+    assert!(log_len > 0);
+    assert_eq!(rec_mem["log"]["bytes"], log_len);
     assert!(
         rec_mem["memory"]["samples"].as_u64().unwrap_or(0) >= 1,
         "supervisor_lost receipt must include persisted memory samples: {rec_mem}"

@@ -22,7 +22,7 @@ use runleash_core::config::{Config, OnLogCap, OutputMode};
 #[cfg(target_os = "linux")]
 use runleash_core::limits::{FastEstimateContext, may_skip_full_reading};
 use runleash_core::limits::{
-    FullMemoryReading, LimitReason, RunPolicy, RunState, TreeSample, decide_limits,
+    FullMemoryReading, LimitReason, ProbeFailures, RunPolicy, RunState, TreeSample, decide_limits,
     next_sample_interval,
 };
 use runleash_core::reap::{
@@ -40,16 +40,16 @@ use runleash_core::traits::{
     MemoryProbe, PipeId, PressureLevel, ProbeError, ProcId, ProcInfo, ProcessControl, ProcessTable,
     Signal, SlotCounts, SystemProbe,
 };
-use runleash_core::tree::{TrackedTree, TreeScanOptions};
+use runleash_core::tree::{TrackedTree, TreeScanOptions, TreeUpdate};
 use runleash_core::units::{format_duration, format_size};
 use runleash_sys::unix::flock::FileLock;
 use runleash_sys::unix::safe_fs::UnixSafeFs;
 use runleash_sys::unix::signals::{SignalPipe, SignalPipeHandle};
 use runleash_sys::unix::spawn::{
-    ChildWaitStatus, SpawnError, WorkloadSpawnConfig, boot_id, cloexec_pipe, is_stdin_tty,
-    pipe_id_for_fd, poll_readable, poll_writable, read_fd, reap_child_pid, set_child_subreaper,
-    set_nonblocking, sigkill_direct_child, spawn_guardian_process, spawn_workload_in_session,
-    wait_child_nowait, write_fd,
+    ChildWaitStatus, SpawnError, WorkloadSpawnConfig, boot_id, cloexec_pipe, dup_cloexec,
+    is_stdin_tty, pipe_id_for_fd, poll_readable, poll_writable, read_fd, reap_child_pid,
+    set_child_subreaper, set_nonblocking, sigkill_direct_child, spawn_guardian_process,
+    spawn_workload_in_session, try_wait_child_nowait, wait_child_nowait, write_fd,
 };
 
 use crate::environment::{WorkloadEnvInput, available_cpus, build_workload_env};
@@ -64,7 +64,7 @@ use crate::receipt::{
     format_stderr_fallback_receipt, format_utc_rfc3339, generate_run_id, normalize_memory_receipt,
     push_warning_unique, remove_reserve, validate_receipt_copy_path, write_receipt_no_replace,
 };
-use crate::relay::{POST_REAP_DRAIN_LIMIT, RelayConfig, start_relays};
+use crate::relay::{POST_REAP_DRAIN_LIMIT, RelayConfig, RelayHandle, write_stderr_line};
 use crate::state::{
     RunPhase, RunRecord, StateLayout, cleanup_claimed_stale_run, encode_path, remove_run_dir_safe,
     run_retention_if_due, transition_phase,
@@ -149,20 +149,57 @@ impl std::error::Error for SupervisorError {}
 #[derive(Clone, Copy, Debug)]
 enum SupervisorEvent {
     CancelSignal(i32),
-    LeaderExited(ChildWaitStatus),
+    LeaderExited(ChildWaitStatus, Instant),
+    WatchFailed,
     GuardianExited,
     GuardianStalled,
     GuardianLost,
     LogCapReached,
 }
 
+/// Keep the child's zombie reserved through reap. A failed wait or thread spawn must
+/// wake the supervisor even if sampling and workload timeouts are disabled.
+fn watch_child(
+    pid: i32,
+    name: &str,
+    events: &mpsc::Sender<SupervisorEvent>,
+    on_exit: fn(ChildWaitStatus) -> SupervisorEvent,
+) -> Option<JoinHandle<()>> {
+    let tx = events.clone();
+    let builder = thread::Builder::new().name(name.to_owned());
+    let watcher = builder.spawn(move || {
+        let event = match wait_child_nowait(pid) {
+            Ok(status) => on_exit(status),
+            Err(_) => SupervisorEvent::WatchFailed,
+        };
+        let _ = tx.send(event);
+    });
+    match watcher {
+        Ok(handle) => Some(handle),
+        Err(_) => {
+            let _ = events.send(SupervisorEvent::WatchFailed);
+            None
+        }
+    }
+}
+
 /// Shared state for the non-blocking guardian control pipe writer thread (section 4.6).
 #[derive(Debug)]
 struct ControlWriterShared {
     queue: VecDeque<String>,
-    queued_procs: HashSet<ProcId>,
+    pending_procs: HashSet<ProcId>,
     closing_done: bool,
     closed: bool,
+}
+
+impl ControlWriterShared {
+    fn queue_pending(&mut self) {
+        self.queue.extend(
+            self.pending_procs
+                .drain()
+                .map(|id| ControlFrame::Proc(id).encode()),
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -185,7 +222,7 @@ impl GuardianWriterHandle {
         let shared = Arc::new((
             Mutex::new(ControlWriterShared {
                 queue: initial_queue,
-                queued_procs: HashSet::new(),
+                pending_procs: HashSet::new(),
                 closing_done: false,
                 closed: false,
             }),
@@ -203,8 +240,8 @@ impl GuardianWriterHandle {
         })
     }
 
-    /// Enqueues newly discovered process identities (deduplicated so memory stays bounded).
-    fn send_procs(&self, ids: &[ProcId]) {
+    /// Keep both processes' identity sets in sync as workers come and go.
+    fn send_procs(&self, update: &TreeUpdate) {
         let (lock, cv) = &*self.shared;
         let Ok(mut guard) = lock.lock() else {
             return;
@@ -212,16 +249,19 @@ impl GuardianWriterHandle {
         if guard.closing_done || guard.closed {
             return;
         }
-        let mut added = false;
-        for &id in ids {
-            if id.start.is_some() && guard.queued_procs.insert(id) {
-                guard.queue.push_back(ControlFrame::Proc(id).encode());
-                added = true;
+        // Coalesce unsent additions and retirements while the guardian stalls.
+        // Already queued PROC frames must be followed by their exact RETIRED frame.
+        for &id in &update.retired {
+            if id.start.is_some() && !guard.pending_procs.remove(&id) {
+                guard.queue.push_back(ControlFrame::Retired(id).encode());
             }
         }
-        if added {
-            cv.notify_one();
+        for &id in &update.newly_tracked {
+            if id.start.is_some() {
+                guard.pending_procs.insert(id);
+            }
         }
+        cv.notify_one();
     }
 
     #[cfg(feature = "test-hooks")]
@@ -249,6 +289,7 @@ impl GuardianWriterHandle {
         let (lock, cv) = &*self.shared;
         if let Ok(mut guard) = lock.lock() {
             if !guard.closed {
+                guard.queue_pending();
                 guard.queue.push_back(ControlFrame::Done.encode());
                 guard.closing_done = true;
                 cv.notify_one();
@@ -289,16 +330,19 @@ fn control_writer_loop(
             let Ok(mut guard) = lock.lock() else {
                 break;
             };
-            while guard.queue.is_empty() && !guard.closing_done {
+            while guard.queue.is_empty() && guard.pending_procs.is_empty() && !guard.closing_done {
                 match cv.wait_timeout(guard, Duration::from_millis(200)) {
                     Ok((g, _)) => guard = g,
                     Err(poisoned) => guard = poisoned.into_inner().0,
                 }
             }
-            if guard.queue.is_empty() && guard.closing_done {
-                guard.closed = true;
-                cv.notify_all();
-                return;
+            if guard.queue.is_empty() {
+                if guard.closing_done {
+                    guard.closed = true;
+                    cv.notify_all();
+                    return;
+                }
+                guard.queue_pending();
             }
             (guard.queue.front().cloned(), guard.closing_done)
         };
@@ -399,14 +443,18 @@ pub fn run_supervisor(req: SupervisorRequest) -> Result<SupervisorResult, Superv
 
 #[allow(clippy::too_many_lines)]
 fn run_supervisor_with_probes(
-    req: SupervisorRequest,
+    mut req: SupervisorRequest,
     table: &dyn ProcessTable,
     control: &dyn ProcessControl,
     memory_probe: &dyn MemoryProbe,
     system: &dyn SystemProbe,
 ) -> Result<SupervisorResult, SupervisorError> {
     // Step 1: Pre-queue validations (exit 2 without queueing).
-    if let Some(ref copy_path) = req.receipt_copy_path {
+    if let Some(copy_path) = &mut req.receipt_copy_path {
+        // Resolve once against the invocation directory, even when --cwd differs.
+        *copy_path = std::path::absolute(copy_path.as_path()).map_err(|err| {
+            SupervisorError::Usage(format!("cannot resolve --receipt path: {err}"))
+        })?;
         validate_receipt_copy_path(copy_path).map_err(SupervisorError::Usage)?;
     }
     if let Err(err) = validate_configured_tmp_root(&req.config.run.tmp_root) {
@@ -503,6 +551,7 @@ fn run_supervisor_with_probes(
     let (log_path_lossy, log_path_b64) = encode_json_path(&planned_log_path);
 
     let mut initial_base = RunRecord::new(run_id.clone(), req.label.clone(), &req.cwd, None);
+    initial_base.slot_count = Some(req.config.slots.count);
     initial_base.queued_at = Some(queued_at.clone());
     initial_base.boot_id = current_boot.clone();
     initial_base.keep_tmp = req.keep_tmp;
@@ -850,6 +899,36 @@ fn run_supervisor_with_probes(
         ));
     }
 
+    let (log_cap_tx, log_cap_rx) = mpsc::channel::<()>();
+    let prepared_relays = match RelayHandle::prepare(
+        &stdout_read,
+        &stderr_read,
+        RelayConfig {
+            log_path: &log_path,
+            output_mode,
+            log_cap_bytes: req.config.run.log_cap_bytes,
+            on_log_cap: req.config.run.on_log_cap,
+            notify_cap_hit: Some(log_cap_tx),
+        },
+    ) {
+        Ok(relays) => relays,
+        Err(err) => {
+            return Ok(abort_setup_after_run_dir(
+                &req,
+                &run_dir,
+                &run_tmp,
+                slot_lease,
+                run_id,
+                receipt_command,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+                &format!("failed to prepare output relays: {err}"),
+            ));
+        }
+    };
+
     // Step 5: Start guardian in its own session and wait up to 5s for readiness byte (R4).
     let (ctrl_read, ctrl_write) = match cloexec_pipe() {
         Ok(p) => p,
@@ -1145,6 +1224,12 @@ fn run_supervisor_with_probes(
 
     let started_at = format_utc_rfc3339(SystemTime::now());
     let run_start = Instant::now();
+    let workload_deadline = req
+        .config
+        .run
+        .timeout
+        .filter(|timeout| !timeout.is_zero())
+        .and_then(|timeout| run_start.checked_add(timeout));
 
     // Leader's zombie is still reserved (we haven't called waitpid), so lookup succeeds.
     let leader_id = match table.lookup(leader_pid) {
@@ -1175,7 +1260,6 @@ fn run_supervisor_with_probes(
     // Step 7: Now that all forks are complete, set ctrl_write non-blocking and start the
     // background threads: signal listener, guardian writer, guardian exit watcher, leader
     // exit watcher, and stdout/stderr output relays.
-    let _ = set_nonblocking(&ctrl_write, true);
     let (event_tx, event_rx) = mpsc::channel::<SupervisorEvent>();
 
     let signal_handle: SignalPipeHandle = signal_pipe.handle();
@@ -1196,39 +1280,27 @@ fn run_supervisor_with_probes(
         })
         .ok();
 
-    let guardian_writer = GuardianWriterHandle::spawn(
-        ctrl_write,
-        event_tx.clone(),
-        guardian_stall_threshold(),
-        Some(leader_id),
-    )
-    .ok();
-
-    // Dedicated waitid(P_PID, guardian, WEXITED | WNOWAIT) thread (section 4.6).
-    let event_tx_guard = event_tx.clone();
-    let guardian_watch_thread = thread::Builder::new()
-        .name("runleash-guard-wait".to_owned())
-        .spawn(move || {
-            if wait_child_nowait(guardian_pid).is_ok() {
-                let _ = event_tx_guard.send(SupervisorEvent::GuardianExited);
-            }
+    // Retain the original descriptor through phase.finished. A writer startup
+    // failure must not signal supervisor loss while we are still cleaning up.
+    let guardian_writer = set_nonblocking(&ctrl_write, true)
+        .and_then(|()| dup_cloexec(ctrl_write.as_fd()))
+        .and_then(|fd| {
+            GuardianWriterHandle::spawn(
+                fd,
+                event_tx.clone(),
+                guardian_stall_threshold(),
+                Some(leader_id),
+            )
         })
         .ok();
 
-    // Dedicated waitid(P_PID, leader, WEXITED | WNOWAIT) thread (section 5.2).
-    // Keeps leader zombie reserved until the process group is empty!
-    let event_tx_leader = event_tx.clone();
-    let leader_watch_thread = thread::Builder::new()
-        .name("runleash-leader-wait".to_owned())
-        .spawn(move || {
-            if let Ok(status) = wait_child_nowait(leader_pid) {
-                let _ = event_tx_leader.send(SupervisorEvent::LeaderExited(status));
-            }
-        })
-        .ok();
+    let guardian_watch_thread = watch_child(guardian_pid, "runleash-guard-wait", &event_tx, |_| {
+        SupervisorEvent::GuardianExited
+    });
+    let leader_watch_thread = watch_child(leader_pid, "runleash-leader-wait", &event_tx, |status| {
+        SupervisorEvent::LeaderExited(status, Instant::now())
+    });
 
-    // Output relays (stdout + stderr).
-    let (log_cap_tx, log_cap_rx) = mpsc::channel::<()>();
     let event_tx_log = event_tx.clone();
     let log_bridge_thread = thread::Builder::new()
         .name("runleash-log-bridge".to_owned())
@@ -1239,25 +1311,39 @@ fn run_supervisor_with_probes(
         })
         .ok();
 
-    let relay_handle = start_relays(
-        stdout_read,
-        stderr_read,
-        RelayConfig {
-            log_path: &log_path,
-            output_mode,
-            log_cap_bytes: req.config.run.log_cap_bytes,
-            on_log_cap: req.config.run.on_log_cap,
-            notify_cap_hit: Some(log_cap_tx),
-        },
-    )
-    .ok();
+    // Any thread initialization failure after exec must go through the full reap,
+    // receipt and slot-release path, even if the workload has already exited.
+    let relay_handle = match prepared_relays.start(stdout_read, stderr_read) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            if !req.quiet && !req.json_output {
+                write_stderr_line(format!("runleash: failed to start output relays: {err}"));
+            }
+            None
+        }
+    };
+    let setup_failed = relay_handle.is_none()
+        || log_bridge_thread.is_none()
+        || signal_thread.is_none()
+        || sig_bridge_thread.is_none()
+        || guardian_writer.is_none();
 
     // Step 8: Main sampling & event loop.
     let excluded_pids = HashSet::from([supervisor_pid, guardian_pid]);
     let watched_disk_paths =
         build_watched_disk_paths(&req.cwd, &req.state_dir, Some(&run_tmp.path));
-    let mut tree = TrackedTree::new(leader_id);
+    let mut tree = SupervisorTree {
+        processes: TrackedTree::new(leader_id),
+        session_confirmed: true,
+        record: persisted,
+        run_dir: &run_dir,
+        run_start,
+        writer: guardian_writer.as_ref(),
+        relay: relay_handle.as_ref(),
+        dirty: false,
+    };
     let mut run_state = RunState::default();
+    let mut failures = ProbeFailures::default();
     let run_policy = RunPolicy {
         memory_cap_bytes: req.config.run.memory_bytes,
         timeout: req.config.run.timeout,
@@ -1293,16 +1379,23 @@ fn run_supervisor_with_probes(
     let mut disk_min_free_bytes: Option<u64> = None;
 
     let mut leader_exit: Option<ChildWaitStatus> = None;
-    let mut limit_hit: Option<LimitReason> = None;
+    let mut limit_hit = setup_failed.then_some(LimitReason {
+        code: RunReason::Internal,
+        immediate_kill: false,
+    });
     let mut first_cancel_sig: Option<i32> = None;
     let mut second_cancel = false;
     let mut guardian_reaped = false;
 
     let mut next_sample_at = Instant::now(); // First sample immediately after exec (section 3.3.7).
 
+    let mut pending_event = None;
+    let timed_out = LimitReason {
+        code: RunReason::Timeout,
+        immediate_kill: false,
+    };
     loop {
-        // Drain any immediately queued events first.
-        while let Ok(ev) = event_rx.try_recv() {
+        for ev in pending_event.take().into_iter().chain(event_rx.try_iter()) {
             match ev {
                 SupervisorEvent::CancelSignal(sig) => {
                     if first_cancel_sig.is_none() {
@@ -1311,8 +1404,23 @@ fn run_supervisor_with_probes(
                         second_cancel = true;
                     }
                 }
-                SupervisorEvent::LeaderExited(status) => {
+                SupervisorEvent::LeaderExited(status, observed_at) => {
                     leader_exit = Some(status);
+                    // Compare the watcher's observation, not the end of a slow sample.
+                    if first_cancel_sig.is_none()
+                        && workload_deadline.is_some_and(|end| observed_at >= end)
+                    {
+                        limit_hit.get_or_insert(timed_out);
+                    }
+                }
+                SupervisorEvent::WatchFailed => {
+                    tree.check_leader_reservation(leader_pid);
+                    if first_cancel_sig.is_none() {
+                        limit_hit.get_or_insert(LimitReason {
+                            code: RunReason::Internal,
+                            immediate_kill: false,
+                        });
+                    }
                 }
                 SupervisorEvent::GuardianExited => {
                     if !guardian_reaped && matches!(reap_child_pid(guardian_pid, true), Ok(Some(_)))
@@ -1328,8 +1436,8 @@ fn run_supervisor_with_probes(
                     push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
                 }
                 SupervisorEvent::LogCapReached => {
-                    if req.config.run.on_log_cap == OnLogCap::Kill && limit_hit.is_none() {
-                        limit_hit = Some(LimitReason {
+                    if first_cancel_sig.is_none() && req.config.run.on_log_cap == OnLogCap::Kill {
+                        limit_hit.get_or_insert(LimitReason {
                             code: RunReason::LogCap,
                             immediate_kill: false,
                         });
@@ -1343,53 +1451,18 @@ fn run_supervisor_with_probes(
         }
 
         let now = Instant::now();
-        if now < next_sample_at {
-            let wait_dur = next_sample_at.saturating_duration_since(now);
-            match event_rx.recv_timeout(wait_dur) {
-                Ok(ev) => match ev {
-                    SupervisorEvent::CancelSignal(sig) => {
-                        if first_cancel_sig.is_none() {
-                            first_cancel_sig = Some(sig);
-                        } else {
-                            second_cancel = true;
-                        }
-                        break;
-                    }
-                    SupervisorEvent::LeaderExited(status) => {
-                        leader_exit = Some(status);
-                        break;
-                    }
-                    SupervisorEvent::GuardianExited => {
-                        if !guardian_reaped
-                            && matches!(reap_child_pid(guardian_pid, true), Ok(Some(_)))
-                        {
-                            guardian_reaped = true;
-                            push_warning_unique(&mut warnings, RunWarning::GuardianLost);
-                        }
-                        continue;
-                    }
-                    SupervisorEvent::GuardianLost => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
-                        continue;
-                    }
-                    SupervisorEvent::GuardianStalled => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
-                        continue;
-                    }
-                    SupervisorEvent::LogCapReached => {
-                        if req.config.run.on_log_cap == OnLogCap::Kill {
-                            limit_hit = Some(LimitReason {
-                                code: RunReason::LogCap,
-                                immediate_kill: false,
-                            });
-                            break;
-                        }
-                        continue;
-                    }
-                },
+        if workload_deadline.is_some_and(|end| now >= end) {
+            limit_hit = Some(timed_out);
+            break;
+        }
+        let wake_at = workload_deadline.map_or(next_sample_at, |end| end.min(next_sample_at));
+        if now < wake_at {
+            match event_rx.recv_timeout(wake_at.saturating_duration_since(now)) {
+                Ok(event) => pending_event = Some(event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            continue;
         }
 
         // Take a process snapshot and update tracked tree (section 4.5).
@@ -1413,6 +1486,7 @@ fn run_supervisor_with_probes(
                 }
                 run_state.elapsed = elapsed;
                 run_state.log_bytes = relay_handle.as_ref().map_or(0, |r| r.log_bytes());
+                run_state.consecutive_probe_failures = failures.snapshot_failed();
                 let degraded_sample = TreeSample {
                     sum_now_bytes: 0,
                     peak_one_bytes: None,
@@ -1422,15 +1496,11 @@ fn run_supervisor_with_probes(
                     critical_system_pressure: false,
                 };
                 if let Some(reason) = decide_limits(&run_state, &degraded_sample, &run_policy) {
-                    run_state.advance_probe(degraded_sample.probe_failed);
                     limit_hit = Some(reason);
-                    persisted.base.elapsed_ms =
-                        Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-                    persisted.disk_min_free_bytes = disk_min_free_bytes;
-                    let _ = persisted.write_to_dir(&run_dir);
+                    tree.record.disk_min_free_bytes = disk_min_free_bytes;
+                    let _ = tree.persist();
                     break;
                 }
-                run_state.advance_probe(degraded_sample.probe_failed);
                 next_sample_at = Instant::now() + req.config.run.sample_interval;
                 continue;
             }
@@ -1439,44 +1509,18 @@ fn run_supervisor_with_probes(
         let scan_opts = TreeScanOptions {
             run_id: Some(OsStr::new(&run_id)),
             scan_markers,
-            session_confirmed: true,
+            session_confirmed: tree.session_confirmed,
             supervisor_pid: cfg!(target_os = "linux").then_some(supervisor_pid),
             preexisting_supervisor_children: &preexisting_children,
             excluded_pids: &excluded_pids,
         };
+        tree.record.disk_min_free_bytes = disk_min_free_bytes;
+        tree.record.warnings.clone_from(&warnings);
         let update = tree.update(&snapshot, table, &scan_opts);
 
         // On Linux, collect any adopted zombie children by specific PID (never leader or guardian).
         #[cfg(target_os = "linux")]
         reap_adopted_zombies(&update.live, supervisor_pid, leader_pid, guardian_pid);
-
-        // Section 4.5: Record newly discovered processes at once to guardian AND run.json.
-        if !update.newly_tracked.is_empty() {
-            if let Some(ref writer) = guardian_writer {
-                writer.send_procs(&update.newly_tracked);
-            }
-            for &id in &update.newly_tracked {
-                if id.start.is_some() && !persisted.tracked.contains(&id) {
-                    persisted.tracked.push(id);
-                }
-            }
-            if full_samples > 0 {
-                persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
-                    peak_enforced_bytes,
-                    peak_sum_bytes,
-                    peak_process_bytes,
-                    samples: full_samples,
-                    probe: probe_name.clone(),
-                    degraded: memory_degraded,
-                    top_at_peak: top_at_peak.clone(),
-                }));
-            }
-            persisted.disk_min_free_bytes = disk_min_free_bytes;
-            persisted.warnings = warnings.clone();
-            if persisted.write_to_dir(&run_dir).is_ok() && full_samples > 0 {
-                last_memory_persist = Some(Instant::now());
-            }
-        }
 
         #[cfg(feature = "test-hooks")]
         if let Some(ref writer) = guardian_writer {
@@ -1501,7 +1545,7 @@ fn run_supervisor_with_probes(
         // Memory sampling (zombies are already excluded from `update.live_non_zombie`).
         let mut sum_now: u64 = 0;
         let mut peak_one: Option<u64> = None;
-        let mut probe_failed = false;
+        let mut failed_probes = HashSet::new();
         let mut took_full_reading = true;
 
         // Linux cheap-estimate skip heuristic (section 4.4): only when all 4 conditions hold.
@@ -1511,7 +1555,10 @@ fn run_supervisor_with_probes(
                 update.live_non_zombie.iter().map(|p| p.id).collect();
             let same_set = !current_pids.is_empty() && current_pids == last_full_pids;
             if let Some(last_t) = last_full_time {
-                if last_full_duration > Duration::from_millis(25) && same_set {
+                if last_full_duration > Duration::from_millis(25)
+                    && same_set
+                    && !failures.needs_full_sample()
+                {
                     let mut est_sum: u64 = 0;
                     let mut est_ok = true;
                     let linux_probe = runleash_sys::linux::memory::LinuxMemoryProbe;
@@ -1557,7 +1604,7 @@ fn run_supervisor_with_probes(
             for proc in &update.live_non_zombie {
                 if proc.id.start.is_none() {
                     // Section 4.5: tracked process with no start time counts as a denied probe.
-                    probe_failed = true;
+                    failed_probes.insert(proc.id);
                     continue;
                 }
                 match memory_probe.sample(proc.id) {
@@ -1589,7 +1636,7 @@ fn run_supervisor_with_probes(
                         // Section 3.3.7: Gone contributes 0 and never counts toward MEMORY_PROBE.
                     }
                     Err(ProbeError::Denied | ProbeError::Other(_)) => {
-                        probe_failed = true;
+                        failed_probes.insert(proc.id);
                     }
                 }
             }
@@ -1643,10 +1690,8 @@ fn run_supervisor_with_probes(
                     || last_memory_persist
                         .is_none_or(|t| t.elapsed() >= RUN_JSON_MEMORY_PERSIST_INTERVAL);
                 if should_persist {
-                    persisted.base.memory_now_bytes = Some(sum_now);
-                    persisted.base.elapsed_ms =
-                        Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-                    persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
+                    tree.record.base.memory_now_bytes = Some(sum_now);
+                    tree.record.memory = Some(normalize_memory_receipt(MemoryReceipt {
                         peak_enforced_bytes,
                         peak_sum_bytes,
                         peak_process_bytes,
@@ -1655,9 +1700,9 @@ fn run_supervisor_with_probes(
                         degraded: memory_degraded,
                         top_at_peak: top_at_peak.clone(),
                     }));
-                    persisted.disk_min_free_bytes = disk_min_free_bytes;
-                    persisted.warnings = warnings.clone();
-                    if persisted.write_to_dir(&run_dir).is_ok() {
+                    tree.record.disk_min_free_bytes = disk_min_free_bytes;
+                    tree.record.warnings.clone_from(&warnings);
+                    if tree.persist().is_ok() {
                         last_memory_persist = Some(Instant::now());
                     }
                 }
@@ -1679,25 +1724,25 @@ fn run_supervisor_with_probes(
         run_state.elapsed = elapsed;
         run_state.log_bytes = relay_handle.as_ref().map_or(0, |r| r.log_bytes());
 
+        if took_full_reading {
+            run_state.consecutive_probe_failures = failures.record(&failed_probes);
+        }
         let tree_sample = TreeSample {
             sum_now_bytes: if took_full_reading { sum_now } else { 0 },
             peak_one_bytes: if took_full_reading { peak_one } else { None },
             process_count: update.live.len(),
             min_disk_free_bytes: sample_disk_min.unwrap_or(u64::MAX),
-            probe_failed: took_full_reading && probe_failed,
+            probe_failed: !failed_probes.is_empty(),
             critical_system_pressure: critical_pressure,
         };
 
         if let Some(reason) = decide_limits(&run_state, &tree_sample, &run_policy) {
-            run_state.advance_probe(tree_sample.probe_failed);
             limit_hit = Some(reason);
             // Persist latest memory snapshot to run.json before entering reap.
             if took_full_reading {
-                persisted.base.memory_now_bytes = Some(sum_now);
+                tree.record.base.memory_now_bytes = Some(sum_now);
             }
-            persisted.base.elapsed_ms =
-                Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-            persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
+            tree.record.memory = Some(normalize_memory_receipt(MemoryReceipt {
                 peak_enforced_bytes,
                 peak_sum_bytes,
                 peak_process_bytes,
@@ -1706,11 +1751,10 @@ fn run_supervisor_with_probes(
                 degraded: memory_degraded,
                 top_at_peak: top_at_peak.clone(),
             }));
-            persisted.disk_min_free_bytes = disk_min_free_bytes;
-            let _ = persisted.write_to_dir(&run_dir);
+            tree.record.disk_min_free_bytes = disk_min_free_bytes;
+            let _ = tree.persist();
             break;
         }
-        run_state.advance_probe(tree_sample.probe_failed);
 
         let enforced_for_interval = curr_full_reading
             .map_or(0, |r| r.sum_now_bytes)
@@ -1779,6 +1823,10 @@ fn run_supervisor_with_probes(
                         }
                         Ok(SupervisorEvent::GuardianStalled) => {
                             push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
+                        }
+                        Ok(SupervisorEvent::WatchFailed) => {
+                            tree.check_leader_reservation(leader_pid);
+                            push_warning_unique(&mut warnings, RunWarning::ReapIncomplete);
                         }
                         Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1860,7 +1908,8 @@ fn run_supervisor_with_probes(
     // Never block on waitpid if the leader survived or process-table scans were inconclusive.
     if let Ok(Some(status)) = reap_child_pid(
         leader_pid,
-        survivor_entries.iter().any(|s| s.pid == leader_pid)
+        !tree.session_confirmed
+            || survivor_entries.iter().any(|s| s.pid == leader_pid)
             || warnings.contains(&RunWarning::ReapIncomplete),
     ) {
         leader_exit = Some(status);
@@ -1883,6 +1932,15 @@ fn run_supervisor_with_probes(
     let relay_summary = relay_handle
         .map(|h| h.drain_and_finish(POST_REAP_DRAIN_LIMIT))
         .unwrap_or_default();
+
+    // The final bytes can reach the relay after the leader event. Preserve any
+    // earlier limit, cancellation or initialization failure.
+    if relay_summary.log_cap_hit && limit_hit.is_none() && first_cancel_sig.is_none() {
+        limit_hit = Some(LimitReason {
+            code: RunReason::LogCap,
+            immediate_kill: false,
+        });
+    }
 
     // Fault-injection point: swap tmpdir with a new directory (different inode) and
     // self-SIGKILL before cleanup. Create the sibling BEFORE removing `run_tmp.path` so
@@ -2067,7 +2125,7 @@ fn run_supervisor_with_probes(
 
     let stored_receipt_path = if inject_receipt_fail {
         if let Ok(line) = format_stderr_fallback_receipt(&receipt) {
-            let _ = writeln!(io::stderr(), "{line}");
+            write_stderr_line(line);
         }
         None
     } else {
@@ -2076,7 +2134,7 @@ fn run_supervisor_with_probes(
             Err(_) => {
                 // Section 5.5 & R5: print single-line JSON receipt on stderr with prefix.
                 if let Ok(line) = format_stderr_fallback_receipt(&receipt) {
-                    let _ = writeln!(io::stderr(), "{line}");
+                    write_stderr_line(line);
                 }
                 None
             }
@@ -2104,6 +2162,7 @@ fn run_supervisor_with_probes(
     if let Some(writer) = guardian_writer {
         writer.finish_with_done(shutdown_wait);
     }
+    drop(ctrl_write);
     if !guardian_reaped {
         wait_or_kill_guardian(guardian_pid, shutdown_wait);
     }
@@ -2168,7 +2227,7 @@ struct ReapLoopState<'a> {
 fn run_supervisor_reap_loop(
     table: &dyn ProcessTable,
     control: &dyn ProcessControl,
-    tree: &mut TrackedTree,
+    tree: &mut SupervisorTree<'_>,
     event_rx: &mpsc::Receiver<SupervisorEvent>,
     cfg: &ReapLoopConfig<'_>,
     state: &mut ReapLoopState<'_>,
@@ -2194,7 +2253,7 @@ fn run_supervisor_reap_loop(
                         reap_state.escalate_to_kill();
                     }
                 }
-                SupervisorEvent::LeaderExited(status) => {
+                SupervisorEvent::LeaderExited(status, _) => {
                     *state.leader_exit = Some(status);
                 }
                 SupervisorEvent::GuardianExited => {
@@ -2210,6 +2269,10 @@ fn run_supervisor_reap_loop(
                 }
                 SupervisorEvent::GuardianStalled => {
                     push_warning_unique(state.warnings, RunWarning::GuardianStalled);
+                }
+                SupervisorEvent::WatchFailed => {
+                    tree.check_leader_reservation(cfg.leader_pid);
+                    push_warning_unique(state.warnings, RunWarning::ReapIncomplete);
                 }
                 SupervisorEvent::LogCapReached => {}
             }
@@ -2300,7 +2363,7 @@ fn run_supervisor_reap_loop(
                         reap_state.escalate_to_kill();
                     }
                 }
-                Ok(SupervisorEvent::LeaderExited(status)) => {
+                Ok(SupervisorEvent::LeaderExited(status, _)) => {
                     *state.leader_exit = Some(status);
                 }
                 Ok(SupervisorEvent::GuardianExited) => {
@@ -2317,6 +2380,10 @@ fn run_supervisor_reap_loop(
                 Ok(SupervisorEvent::GuardianStalled) => {
                     push_warning_unique(state.warnings, RunWarning::GuardianStalled);
                 }
+                Ok(SupervisorEvent::WatchFailed) => {
+                    tree.check_leader_reservation(cfg.leader_pid);
+                    push_warning_unique(state.warnings, RunWarning::ReapIncomplete);
+                }
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {}
             },
@@ -2328,7 +2395,7 @@ fn run_supervisor_reap_loop(
                 let targets = plan_signal_targets(
                     &live_non_zombie,
                     Some(cfg.leader_pid),
-                    true,
+                    tree.session_confirmed,
                     cfg.excluded_pids,
                 );
 
@@ -2347,7 +2414,7 @@ fn run_supervisor_reap_loop(
                         Some(fresh) => plan_signal_targets(
                             &fresh,
                             Some(cfg.leader_pid),
-                            true,
+                            tree.session_confirmed,
                             cfg.excluded_pids,
                         ),
                         None => {
@@ -2514,7 +2581,7 @@ fn abort_setup_after_run_dir(
     mut warnings: Vec<RunWarning>,
     msg: &str,
 ) -> SupervisorResult {
-    let _ = writeln!(io::stderr(), "runleash: {msg}");
+    write_stderr_line(format!("runleash: {msg}"));
     if !req.keep_tmp && remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id).is_err() {
         push_warning_unique(&mut warnings, RunWarning::CleanupFailed);
     }
@@ -2546,7 +2613,7 @@ fn abort_setup_after_run_dir(
         Ok(_) => Some(receipt_path),
         Err(_) => {
             if let Ok(line) = format_stderr_fallback_receipt(&receipt) {
-                let _ = writeln!(io::stderr(), "{line}");
+                write_stderr_line(line);
             }
             None
         }
@@ -2641,9 +2708,68 @@ fn reap_adopted_zombies(
     }
 }
 
+/// Every supervisor scan, including linger and post-kill passes, goes through
+/// this publisher. Neither recovery path may miss helpers first seen after exit.
+struct SupervisorTree<'a> {
+    processes: TrackedTree,
+    session_confirmed: bool,
+    record: PersistedRunRecord,
+    run_dir: &'a Path,
+    run_start: Instant,
+    writer: Option<&'a GuardianWriterHandle>,
+    relay: Option<&'a RelayHandle>,
+    dirty: bool,
+}
+
+impl SupervisorTree<'_> {
+    fn check_leader_reservation(&mut self, pid: i32) {
+        // ECHILD means we can no longer rely on a reserved PID to signal the group.
+        self.session_confirmed &= try_wait_child_nowait(pid).is_ok();
+    }
+
+    fn update(
+        &mut self,
+        snapshot: &[ProcInfo],
+        table: &dyn ProcessTable,
+        opts: &TreeScanOptions<'_>,
+    ) -> TreeUpdate {
+        let update = self.processes.update(snapshot, table, opts);
+        if !update.newly_tracked.is_empty() || !update.retired.is_empty() {
+            if let Some(writer) = self.writer {
+                writer.send_procs(&update);
+            }
+            self.record.tracked = self
+                .processes
+                .tracked
+                .iter()
+                .copied()
+                .filter(|id| id.start.is_some())
+                .collect();
+            self.record.tracked.sort_unstable_by_key(|id| id.pid);
+            self.dirty = true;
+        }
+        if self.dirty {
+            let _ = self.persist();
+        }
+        update
+    }
+
+    fn persist(&mut self) -> io::Result<()> {
+        self.record.base.elapsed_ms =
+            Some(u64::try_from(self.run_start.elapsed().as_millis()).unwrap_or(u64::MAX));
+        if let Some(relay) = self.relay {
+            self.record.log_bytes = relay.log_bytes();
+            self.record.log_truncated = relay.truncated();
+        }
+        self.record.write_to_dir(self.run_dir)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
 fn scan_live_non_zombie(
     table: &dyn ProcessTable,
-    tree: &mut TrackedTree,
+    tree: &mut SupervisorTree<'_>,
     run_id: &str,
     supervisor_pid: i32,
     preexisting_children: &HashSet<ProcId>,
@@ -2654,7 +2780,7 @@ fn scan_live_non_zombie(
     let opts = TreeScanOptions {
         run_id: Some(OsStr::new(run_id)),
         scan_markers,
-        session_confirmed: true,
+        session_confirmed: tree.session_confirmed,
         supervisor_pid: cfg!(target_os = "linux").then_some(supervisor_pid),
         preexisting_supervisor_children: preexisting_children,
         excluded_pids,
@@ -2900,6 +3026,87 @@ mod tests {
         }
     }
 
+    fn test_tree(leader: ProcId, dir: &Path) -> SupervisorTree<'_> {
+        let record = serde_json::from_value(serde_json::json!({
+            "run_id": "test",
+            "cwd": "/tmp",
+            "leader": leader,
+            "tracked": [leader],
+        }))
+        .unwrap();
+        SupervisorTree {
+            processes: TrackedTree::new(leader),
+            session_confirmed: true,
+            record,
+            run_dir: dir,
+            run_start: Instant::now(),
+            writer: None,
+            relay: None,
+            dirty: false,
+        }
+    }
+
+    #[test]
+    fn watcher_reports_wait_errors_even_without_a_timeout() {
+        let (tx, rx) = mpsc::channel();
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let handle = watch_child(pid, "wait", &tx, |_| SupervisorEvent::GuardianExited);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(SupervisorEvent::WatchFailed)
+        ));
+        handle.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn r2_linger_scan_publishes_a_new_helper_to_guardian_and_run_json() {
+        let leader = ProcId {
+            pid: 500,
+            start: Some(1000),
+        };
+        let helper = ProcId {
+            pid: 501,
+            start: Some(1001),
+        };
+        let os = FakeEscapeeOs::new(
+            "test",
+            vec![ProcInfo {
+                id: helper,
+                ppid: 1,
+                pgid: leader.pid,
+                sid: leader.pid,
+                uid: 1000,
+                name: "helper".into(),
+                zombie: false,
+            }],
+            Vec::new(),
+        );
+        let (read, write) = cloexec_pipe().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let writer = GuardianWriterHandle::spawn(write, tx, Duration::from_secs(1), None).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut tree = test_tree(leader, dir.path());
+        tree.writer = Some(&writer);
+        let excluded = HashSet::from([100, 101]);
+        let live = scan_live_non_zombie(
+            &os,
+            &mut tree,
+            "test",
+            100,
+            &HashSet::new(),
+            &excluded,
+            false,
+        )
+        .unwrap();
+        assert_eq!(live[0].id, helper);
+        let saved = PersistedRunRecord::read_from_dir(dir.path()).unwrap();
+        assert_eq!(saved.tracked, [helper]);
+        writer.finish_with_done(Duration::from_secs(1));
+        let mut frames = String::new();
+        io::Read::read_to_string(&mut fs::File::from(read), &mut frames).unwrap();
+        assert!(frames.contains(&ControlFrame::Proc(helper).encode()));
+    }
+
     #[test]
     fn reap_loop_signals_post_reap_rule4_escapee_discovered_after_kill_stage() {
         let leader = ProcId {
@@ -2932,7 +3139,8 @@ mod tests {
             }],
         );
 
-        let mut tree = TrackedTree::new(leader);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut tree = test_tree(leader, dir.path());
         let (_tx, rx) = mpsc::channel();
         let preexisting = HashSet::new();
         let excluded = HashSet::from([100, 101]);
@@ -3016,7 +3224,8 @@ mod tests {
             escapees,
         );
 
-        let mut tree = TrackedTree::new(leader);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut tree = test_tree(leader, dir.path());
         let (_tx, rx) = mpsc::channel();
         let preexisting = HashSet::new();
         let excluded = HashSet::from([100, 101]);

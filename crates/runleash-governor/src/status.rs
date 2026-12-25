@@ -26,7 +26,8 @@ use runleash_sys::unix::spawn::boot_id;
 
 use crate::guardian::PersistedRunRecord;
 use crate::live_runs::{
-    acquire_shared_admission_lock_if_initialized, count_locked_slots, scan_live_waiters,
+    acquire_shared_admission_lock_if_initialized, count_locked_slots, live_slot_limit,
+    scan_live_waiters,
 };
 use crate::receipt::{encode_json_path, format_utc_rfc3339};
 use crate::state::{
@@ -107,6 +108,13 @@ pub fn collect_state_status(
     let mut warnings = Vec::new();
 
     let active_slots = count_locked_slots(&layout)?;
+    let total = live_slot_limit(
+        &layout,
+        opts.configured_slots,
+        active_slots,
+        &HashSet::new(),
+        &mut warnings,
+    )?;
     let (waiting_count, waiting_tickets) = scan_live_waiters(&layout, &mut warnings)?;
 
     let now_ms = opts
@@ -145,7 +153,7 @@ pub fn collect_state_status(
     Ok(StateStatusSnapshot {
         slots: SlotCounts {
             active: active_slots,
-            total: opts.configured_slots,
+            total,
             waiting: waiting_count,
         },
         active,
@@ -763,6 +771,7 @@ mod tests {
             Path::new("/work/app"),
             Some(0),
         );
+        active_base.slot_count = Some(1);
         active_base.started_at = Some("2026-01-15T10:00:00Z".to_owned());
         active_base.memory_cap_bytes = Some(4 * 1024 * 1024 * 1024);
         active_base.memory_now_bytes = Some(512 * 1024 * 1024);
@@ -916,7 +925,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(snap.slots.active, 1);
-        assert_eq!(snap.slots.total, 2);
+        assert_eq!(snap.slots.total, 1);
+        assert!(snap.warnings.iter().any(|w| w.contains("slots.count")));
         assert_eq!(snap.slots.waiting, 1);
 
         assert_eq!(snap.active.len(), 1);

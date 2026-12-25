@@ -163,6 +163,8 @@ pub struct TreeUpdate {
     pub live_non_zombie: Vec<ProcInfo>,
     /// Identities newly added to `TrackedTree::tracked` during this pass.
     pub newly_tracked: Vec<ProcId>,
+    /// Identities confirmed gone or replaced since the last pass.
+    pub retired: Vec<ProcId>,
     /// True if the live process count exceeds `FORK_BOMB_THRESHOLD` (4,096).
     pub fork_bomb: bool,
 }
@@ -294,6 +296,25 @@ impl TrackedTree {
             }
         }
 
+        // A snapshot can omit a process on a transient error or denied read. Only
+        // retire a stored identity on positive evidence of exit or PID reuse.
+        let mut retired = Vec::new();
+        self.tracked.retain(|id| {
+            let keep = if let Some(info) = live_by_pid.get(&id.pid) {
+                info.id.start.is_none() || info.id == *id
+            } else {
+                match table.lookup(id.pid) {
+                    Ok(info) => info.id.start.is_none() || info.id == *id,
+                    Err(ProbeError::Gone) => false,
+                    Err(ProbeError::Denied | ProbeError::Other(_)) => true,
+                }
+            };
+            if !keep {
+                retired.push(*id);
+            }
+            keep
+        });
+
         let mut live: Vec<ProcInfo> = live_by_pid.into_values().collect();
         live.sort_by_key(|p| p.id.pid);
 
@@ -311,6 +332,7 @@ impl TrackedTree {
             live,
             live_non_zombie,
             newly_tracked,
+            retired,
             fork_bomb,
         }
     }
@@ -405,6 +427,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockTable {
+        denied: Option<i32>,
         markers: HashMap<ProcId, RunMarker>,
         pipes: HashMap<ProcId, HashSet<PipeId>>,
     }
@@ -414,7 +437,10 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn lookup(&self, _pid: i32) -> Result<ProcInfo, ProbeError> {
+        fn lookup(&self, pid: i32) -> Result<ProcInfo, ProbeError> {
+            if self.denied == Some(pid) {
+                return Err(ProbeError::Denied);
+            }
             Err(ProbeError::Gone)
         }
 
@@ -723,6 +749,35 @@ mod tests {
 
         let new_pids: HashSet<i32> = update.newly_tracked.iter().map(|id| id.pid).collect();
         assert_eq!(new_pids, HashSet::from([501, 601, 602, 700, 701, 800, 801]));
+    }
+
+    #[test]
+    fn r2_tracking_retires_dead_workers_but_keeps_unreadable_escapees() {
+        let leader = proc_info(500, Some(1), 100, 500, 500);
+        let escapee = proc_info(501, Some(2), 1, 501, 501);
+        let mut tree = TrackedTree::from_stored(Some(leader.id), [escapee.id]);
+        let table = MockTable {
+            denied: Some(escapee.id.pid),
+            ..MockTable::default()
+        };
+        let empty = HashSet::new();
+        let opts = TreeScanOptions {
+            run_id: None,
+            scan_markers: false,
+            session_confirmed: true,
+            supervisor_pid: None,
+            preexisting_supervisor_children: &empty,
+            excluded_pids: &HashSet::new(),
+        };
+        for start in 3..30_005 {
+            let worker = proc_info(502, Some(start), 500, 500, 500);
+            tree.update(&[leader.clone(), worker], &table, &opts);
+            assert_eq!(tree.tracked.len(), 3);
+        }
+        let update = tree.update(&[leader, escapee.clone()], &table, &opts);
+        assert!(update.live.contains(&escapee));
+        assert!(update.newly_tracked.is_empty());
+        assert_eq!(tree.tracked.len(), 2);
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! Pure limit enforcement decisions and adaptive sampling policy for `runleash run`
 //! (sections 3.3.7, 4.2, 4.4, and 5.2).
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::config::OnLogCap;
 use crate::reason::RunReason;
+use crate::traits::ProcId;
 use crate::tree::FORK_BOMB_THRESHOLD;
 
 /// Fast sampling interval used during the initial window, above 70% cap, or on rapid growth
@@ -59,17 +61,51 @@ pub struct RunState {
 }
 
 impl RunState {
-    /// Updates `consecutive_probe_failures` after evaluating a sample.
-    ///
-    /// A sample where all live non-zombie processes were readable (or exited with `Gone`)
-    /// resets the counter to 0; a sample with at least one unreadable live non-zombie process
-    /// increments it.
+    /// Advances a single probe's streak. For trees, use [`ProbeFailures`] instead.
     pub fn advance_probe(&mut self, probe_failed: bool) {
         if probe_failed {
             self.consecutive_probe_failures = self.consecutive_probe_failures.saturating_add(1);
         } else {
             self.consecutive_probe_failures = 0;
         }
+    }
+}
+
+/// Tracks consecutive failed reads independently for each process and for the
+/// process table itself. A successful read, zombie or vanished identity breaks a streak.
+#[derive(Debug, Default)]
+pub struct ProbeFailures {
+    processes: HashMap<ProcId, u32>,
+    snapshots: u32,
+}
+
+impl ProbeFailures {
+    /// Record the failed identities from one full sample and return the longest
+    /// *prior* streak among them, as required by [`decide_limits`].
+    pub fn record(&mut self, failed: &HashSet<ProcId>) -> u32 {
+        self.snapshots = 0;
+        self.processes.retain(|id, _| failed.contains(id));
+        let mut prior = 0;
+        for &id in failed {
+            let count = self.processes.entry(id).or_default();
+            prior = prior.max(*count);
+            *count = count.saturating_add(1);
+        }
+        prior
+    }
+
+    /// Table failures cannot be attributed to any one process.
+    pub fn snapshot_failed(&mut self) -> u32 {
+        self.processes.clear();
+        let prior = self.snapshots;
+        self.snapshots = prior.saturating_add(1);
+        prior
+    }
+
+    /// A pending failed read requires a full probe on the next sample.
+    #[must_use]
+    pub fn needs_full_sample(&self) -> bool {
+        self.snapshots > 0 || !self.processes.is_empty()
     }
 }
 
@@ -159,8 +195,8 @@ fn below_percent(value: u64, cap: u64, percent: u64) -> bool {
 ///
 /// `state` carries the run state immediately prior to `sample`, so `sample.probe_failed`
 /// increments `state.consecutive_probe_failures` by 1 for this evaluation (and resets it
-/// to 0 when `sample.probe_failed` is false). Callers should call
-/// `state.advance_probe(sample.probe_failed)` after inspecting the result.
+/// to 0 when `sample.probe_failed` is false). For tree samples, use the prior streak
+/// returned by [`ProbeFailures::record`] or [`ProbeFailures::snapshot_failed`].
 #[must_use]
 pub fn decide_limits(
     state: &RunState,
@@ -466,6 +502,29 @@ mod tests {
                 immediate_kill: false,
             })
         );
+    }
+
+    #[test]
+    fn probe_streaks_follow_unchanged_identities_and_reset_on_disappearance() {
+        let id = |start| ProcId {
+            pid: 42,
+            start: Some(start),
+        };
+        let mut failures = ProbeFailures::default();
+        let a = id(1);
+        let b = id(2);
+        let c = ProcId { pid: 43, ..b };
+        for proc in [a, b, c] {
+            assert_eq!(failures.record(&HashSet::from([proc])), 0);
+        }
+        assert_eq!(failures.record(&HashSet::from([b, c])), 1);
+        assert_eq!(failures.record(&HashSet::from([b])), 1);
+        assert_eq!(failures.record(&HashSet::from([b])), 2);
+        assert_eq!(failures.record(&HashSet::new()), 0);
+        assert_eq!(failures.record(&HashSet::from([b])), 0);
+        assert_eq!(failures.snapshot_failed(), 0);
+        assert_eq!(failures.snapshot_failed(), 1);
+        assert_eq!(failures.record(&HashSet::from([b])), 0);
     }
 
     #[test]

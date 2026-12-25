@@ -18,6 +18,7 @@ use runleash_sys::unix::flock::{
 use runleash_sys::unix::safe_fs::UnixSafeFs;
 
 use crate::guardian::PersistedRunRecord;
+use crate::live_runs::live_slot_limit;
 use crate::state::{
     ClaimedStaleRun, RunPhase, RunRecord, StateLayout, TicketRecord, compute_next_ticket,
     parse_slot_filename, quarantine_corrupt, read_phase_in_dir, remove_run_dir_safe,
@@ -385,7 +386,7 @@ where
     // Step 1: Acquire admission.lock, issue our monotonic ticket, create and lock
     // the ticket file, then immediately evaluate promotion inside the same lock.
     let initial_admission_deadline = if request.queue_timeout.is_zero() {
-        start + ZERO_TIMEOUT_ADMISSION_GRACE
+        Instant::now() + ZERO_TIMEOUT_ADMISSION_GRACE
     } else {
         deadline
     };
@@ -414,8 +415,8 @@ where
                         return Err(QueueError::Cancelled);
                     }
                 }
-                let lock_deadline = if just_cleaned_stale {
-                    deadline.max(Instant::now() + ZERO_TIMEOUT_ADMISSION_GRACE)
+                let lock_deadline = if just_cleaned_stale && request.queue_timeout.is_zero() {
+                    Instant::now() + ZERO_TIMEOUT_ADMISSION_GRACE
                 } else {
                     deadline
                 };
@@ -429,13 +430,7 @@ where
                     Ok(lock) => lock,
                     Err(QueueError::QueueTimeout { .. }) => {
                         ticket_guard.remove_now();
-                        return Err(match last_wait {
-                            Some(status) => timeout_error_from_wait(start.elapsed(), status),
-                            None => QueueError::QueueTimeout {
-                                waited: start.elapsed(),
-                                last_position: 1,
-                            },
-                        });
+                        return Err(queue_timeout(start, last_wait));
                     }
                     Err(err) => {
                         ticket_guard.remove_now();
@@ -445,6 +440,10 @@ where
             }
         };
         just_cleaned_stale = false;
+        if !request.queue_timeout.is_zero() && Instant::now() >= deadline {
+            ticket_guard.remove_now();
+            return Err(queue_timeout(start, last_wait));
+        }
 
         let enable_stale_cleanup = clean_stale.is_some();
         match try_promote_at_head(
@@ -478,6 +477,10 @@ where
                 slot_index,
                 slot_lock,
             }) => {
+                if !request.queue_timeout.is_zero() && Instant::now() >= deadline {
+                    ticket_guard.remove_now();
+                    return Err(queue_timeout(start, last_wait));
+                }
                 let waited = start.elapsed();
                 // Section 3.3.3 step 3: Create `runs/<run_id>/`, lock `run.lock`, write
                 // initial `run.json` and `phase.running`, and remove our ticket ALL INSIDE
@@ -527,7 +530,10 @@ where
                     ticket: ticket_guard.ticket,
                     position: status.position,
                     active_slots: status.active_slots,
-                    total_slots: request.max_slots,
+                    total_slots: match &status.reason {
+                        QueueWaitReason::SlotsBusy { total, .. } => *total,
+                        _ => request.max_slots,
+                    },
                     waited: start.elapsed(),
                     reason: status.reason.clone(),
                 };
@@ -590,18 +596,20 @@ fn initialize_run_under_admission_lock(
         Some(template) => {
             let mut persisted = template.clone();
             persisted.base.slot = Some(slot_index);
+            persisted.base.slot_count = Some(request.max_slots);
             persisted.queue_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
             persisted
                 .write_to_dir(&run_dir)
                 .and_then(|()| write_initial_phase(&run_dir))
         }
         None => {
-            let record = RunRecord::new(
+            let mut record = RunRecord::new(
                 request.run_id.clone(),
                 request.label.clone(),
                 &request.cwd,
                 Some(slot_index),
             );
+            record.slot_count = Some(request.max_slots);
             layout
                 .write_run_record(&run_dir, &record)
                 .and_then(|()| write_initial_phase(&run_dir))
@@ -635,6 +643,17 @@ enum PromoteOutcome {
     },
     DiskFloor(String),
     Waiting(WaitStatus),
+}
+
+fn queue_timeout(start: Instant, last_wait: Option<WaitStatus>) -> QueueError {
+    let waited = start.elapsed();
+    match last_wait {
+        Some(status) => timeout_error_from_wait(waited, status),
+        None => QueueError::QueueTimeout {
+            waited,
+            last_position: 1,
+        },
+    }
 }
 
 fn timeout_error_from_wait(waited: Duration, status: WaitStatus) -> QueueError {
@@ -681,6 +700,9 @@ where
             return Err(QueueError::Cancelled);
         }
 
+        if Instant::now() >= deadline {
+            return Err(queue_timeout(start, None));
+        }
         match FileLock::try_lock_exclusive(&path) {
             Ok(Some(lock)) => return Ok(lock),
             Ok(None) => {
@@ -861,6 +883,11 @@ where
     }
 
     let (held_count, busy_indices) = count_held_slots(layout)?;
+    let max_slots = live_slot_limit(layout, max_slots, held_count, known_finished, warnings)
+        .map_err(|source| QueueError::Io {
+            context: "failed to inspect active slot limits".to_owned(),
+            source,
+        })?;
 
     if held_count >= max_slots {
         return Ok(PromoteOutcome::Waiting(WaitStatus {
@@ -893,6 +920,16 @@ where
         let slot_path = layout.slot_lock_path(slot_index);
         match FileLock::try_lock_exclusive(&slot_path) {
             Ok(Some(slot_lock)) => {
+                // Admission serializes waiters, but cannot prevent a holder from dying
+                // between the stale scan and slot acquisition. Claim before publishing.
+                if enable_stale_cleanup {
+                    let stale =
+                        claim_next_stale_run(layout, known_finished, cleaned_this_wait, warnings)?;
+                    if let Some(claimed) = stale {
+                        drop(slot_lock);
+                        return Ok(PromoteOutcome::ClaimedStale(claimed));
+                    }
+                }
                 return Ok(PromoteOutcome::Acquired {
                     slot_index,
                     slot_lock,
@@ -1544,6 +1581,86 @@ mod tests {
     }
 
     #[test]
+    fn r1_live_run_limits_new_waiters_with_larger_configurations() {
+        use crate::live_runs::StateLiveRuns;
+        use runleash_core::traits::SlotProbe;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let first = fast_request(state.clone(), 1, Duration::ZERO, "first");
+        let _lease = acquire_slot_simple(&first).unwrap();
+        let probe = StateLiveRuns::new(state.clone());
+        assert_eq!(probe.slot_counts(2).unwrap().total, 1);
+        assert_eq!(probe.inspect(2).unwrap().warnings.len(), 1);
+
+        let second = fast_request(state, 2, Duration::ZERO, "second");
+        assert!(matches!(
+            acquire_slot_simple(&second),
+            Err(QueueError::QueueTimeout { .. })
+        ));
+    }
+
+    #[test]
+    fn r2_crash_during_capacity_check_is_cleaned_before_promotion() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let layout = StateLayout::new(state.clone());
+        let first = fast_request(state.clone(), 2, Duration::ZERO, "first");
+        let mut owner = Some(acquire_slot_simple(&first).unwrap());
+        let second = fast_request(state, 2, Duration::ZERO, "second");
+        let mut cleaned = false;
+        let lease = acquire_slot_with_cleanup(
+            &second,
+            || false,
+            || {
+                // Lose both locks after the first stale scan, before taking slot 1.
+                drop(owner.take());
+                CapacityDecision::Go
+            },
+            |claimed| {
+                assert_eq!(claimed.run_id, "first");
+                assert!(!layout.runs_dir().join("second").exists());
+                assert_eq!(count_held_slots(&layout).unwrap().0, 0);
+                transition_phase(&claimed.run_dir, RunPhase::Reaping, RunPhase::Finished).unwrap();
+                cleaned = true;
+                Vec::new()
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(cleaned);
+        assert_eq!(lease.slot_index, 0);
+    }
+
+    #[test]
+    fn expired_waiter_does_not_retry_capacity_after_its_last_sleep() {
+        let tmp = TempDir::new().unwrap();
+        let mut req = fast_request(
+            tmp.path().join("state"),
+            1,
+            Duration::from_millis(250),
+            "waiter",
+        );
+        req.poll_interval = Duration::from_secs(1);
+        let mut attempts = 0;
+        let result = acquire_slot(
+            &req,
+            || false,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    CapacityDecision::Hold("busy".to_owned())
+                } else {
+                    CapacityDecision::Go
+                }
+            },
+            |_| {},
+        );
+        assert!(matches!(result, Err(QueueError::CapacityHoldTimeout { .. })));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn lowering_max_slots_respects_all_currently_held_slot_files() {
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("state");
@@ -2044,6 +2161,7 @@ mod tests {
         let persisted = PersistedRunRecord::read_from_dir(lease1.run_dir())
             .expect("initial run.json must be written before admission.lock is released");
         assert_eq!(persisted.base.slot, Some(0));
+        assert_eq!(persisted.base.slot_count, Some(2));
         assert_eq!(persisted.command, vec!["cargo", "test"]);
 
         // A second concurrent run entering claim_next_stale_run under admission.lock while

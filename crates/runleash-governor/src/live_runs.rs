@@ -140,6 +140,14 @@ impl StateLiveRuns {
     /// Takes a consistent read-only snapshot of held slots, live queued waiters,
     /// and active runs under a shared `admission.lock`.
     pub fn inspect(&self, configured_slots: usize) -> io::Result<StateSnapshot> {
+        self.inspect_inner(configured_slots, false)
+    }
+
+    fn inspect_inner(
+        &self,
+        configured_slots: usize,
+        require_cwd: bool,
+    ) -> io::Result<StateSnapshot> {
         let layout = StateLayout::new(self.state_dir.clone());
         if !dir_exists(&layout.root)? {
             return Ok(StateSnapshot {
@@ -159,12 +167,26 @@ impl StateLiveRuns {
 
         let active_slots = count_locked_slots(&layout)?;
         let (waiting_count, waiting_tickets) = scan_live_waiters(&layout, &mut warnings)?;
-        let active_runs = scan_active_runs(&layout, &mut warnings)?;
+        if require_cwd && waiting_count != waiting_tickets.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot determine the working directory of a live ticket",
+            ));
+        }
+        let mut errors = Vec::new();
+        let active_runs = scan_active_runs(&layout, &HashSet::new(), &mut errors, require_cwd)?;
+        let total = effective_slot_count(
+            configured_slots,
+            active_slots,
+            &active_runs,
+            errors,
+            &mut warnings,
+        );
 
         Ok(StateSnapshot {
             slots: SlotCounts {
                 active: active_slots,
-                total: configured_slots,
+                total,
                 waiting: waiting_count,
             },
             active_runs,
@@ -176,7 +198,7 @@ impl StateLiveRuns {
 
 impl LiveRuns for StateLiveRuns {
     fn working_directories(&self) -> io::Result<Vec<PathBuf>> {
-        let snapshot = self.inspect(0)?;
+        let snapshot = self.inspect_inner(0, true)?;
         let mut seen = HashSet::new();
         let mut dirs = Vec::new();
 
@@ -192,30 +214,22 @@ impl LiveRuns for StateLiveRuns {
                 dirs.push(cwd);
             }
         }
+        if dirs
+            .iter()
+            .any(|cwd| !cwd.is_absolute() || cwd.as_os_str().as_encoded_bytes().contains(&0))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid working directory in a live run or ticket",
+            ));
+        }
         Ok(dirs)
     }
 }
 
 impl SlotProbe for StateLiveRuns {
     fn slot_counts(&self, configured_slots: usize) -> io::Result<SlotCounts> {
-        let layout = StateLayout::new(self.state_dir.clone());
-        if !dir_exists(&layout.root)? {
-            return Ok(SlotCounts {
-                active: 0,
-                total: configured_slots,
-                waiting: 0,
-            });
-        }
-
-        let _shared = acquire_shared_admission_lock_if_initialized(&layout)?;
-        let active = count_locked_slots(&layout)?;
-        let waiting = count_locked_waiters(&layout)?;
-
-        Ok(SlotCounts {
-            active,
-            total: configured_slots,
-            waiting,
-        })
+        Ok(self.inspect(configured_slots)?.slots)
     }
 }
 
@@ -314,30 +328,6 @@ pub(crate) fn count_locked_slots(layout: &StateLayout) -> io::Result<usize> {
     Ok(held)
 }
 
-fn count_locked_waiters(layout: &StateLayout) -> io::Result<usize> {
-    let queue_dir = layout.queue_dir();
-    let entries = match fs::read_dir(&queue_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
-
-    let mut names = Vec::new();
-    for entry in entries {
-        names.push(entry?.file_name());
-    }
-    let (valid, _ignored) = sort_ticket_entries(names);
-
-    let mut waiting = 0usize;
-    for (_ticket_num, file_name) in valid {
-        let path = queue_dir.join(&file_name);
-        if is_locked_by_other(&path)? {
-            waiting += 1;
-        }
-    }
-    Ok(waiting)
-}
-
 pub(crate) fn scan_live_waiters(
     layout: &StateLayout,
     warnings: &mut Vec<String>,
@@ -392,9 +382,59 @@ pub(crate) fn scan_live_waiters(
     Ok((live_count, infos))
 }
 
+/// Caller holds admission.lock. Skip the waiter's cache of final phases.
+pub(crate) fn live_slot_limit(
+    layout: &StateLayout,
+    configured: usize,
+    held: usize,
+    known_finished: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> io::Result<usize> {
+    if held == 0 {
+        return Ok(configured);
+    }
+    let mut errors = Vec::new();
+    let runs = scan_active_runs(layout, known_finished, &mut errors, false)?;
+    Ok(effective_slot_count(configured, held, &runs, errors, warnings))
+}
+
+fn effective_slot_count(
+    configured: usize,
+    held: usize,
+    runs: &[ActiveRunInfo],
+    errors: Vec<String>,
+    warnings: &mut Vec<String>,
+) -> usize {
+    // An unreadable live record may have the most restrictive possible ceiling.
+    let mut total = if held > 0 && !errors.is_empty() {
+        configured.min(1)
+    } else {
+        configured
+    };
+    for error in errors {
+        if !warnings.contains(&error) {
+            warnings.push(error);
+        }
+    }
+    let mut mismatch = false;
+    for count in runs.iter().filter_map(|run| run.record.slot_count) {
+        total = total.min(count.max(1));
+        mismatch |= count != configured;
+    }
+    if configured != 0 && mismatch {
+        let warning = format!("slots.count differs across runs, using {total} slots");
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    total
+}
+
 fn scan_active_runs(
     layout: &StateLayout,
+    known_finished: &HashSet<String>,
     warnings: &mut Vec<String>,
+    require_cwd: bool,
 ) -> io::Result<Vec<ActiveRunInfo>> {
     let runs_dir = layout.runs_dir();
     let entries = match fs::read_dir(&runs_dir) {
@@ -406,6 +446,10 @@ fn scan_active_runs(
     let mut active = Vec::new();
     for entry in entries {
         let entry = entry?;
+        let run_id = entry.file_name().to_string_lossy().into_owned();
+        if known_finished.contains(&run_id) {
+            continue;
+        }
         let run_dir = entry.path();
         let meta = match fs::symlink_metadata(&run_dir) {
             Ok(meta) => meta,
@@ -416,16 +460,23 @@ fn scan_active_runs(
             continue;
         }
 
-        let run_id = entry.file_name().to_string_lossy().into_owned();
         let run_lock = run_dir.join("run.lock");
-
-        // An unlocked run.lock is never a live run (flock releases on close).
-        if !is_locked_by_other(&run_lock)? {
-            continue;
+        match is_locked_by_other(&run_lock) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(err) if require_cwd || is_flock_unsupported(&err) => return Err(err),
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to probe lock for `{}`: {err}",
+                    run_lock.display()
+                ));
+                continue;
+            }
         }
 
         let phase = match read_phase_in_dir(&run_dir) {
             Ok(phase) => phase,
+            Err(err) if require_cwd => return Err(err),
             Err(err) => {
                 warnings.push(format!(
                     "failed to read phase for `{}`: {err}",
@@ -447,6 +498,7 @@ fn scan_active_runs(
                 phase,
                 record,
             }),
+            Err(err) if require_cwd => return Err(err),
             Err(err) => {
                 warnings.push(format!(
                     "failed to read active run record `{}`: {err}",
@@ -690,7 +742,21 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_and_truncated_run_json_records_warnings_without_failing_check_or_prune() {
+    fn prune_requires_readable_live_tickets_but_ignores_stray_files() {
+        let tmp = TempDir::new().unwrap();
+        let layout = StateLayout::new(tmp.path().join("state"));
+        layout.ensure_private_dirs().unwrap();
+        let probe = StateLiveRuns::new(layout.root.clone());
+        fs::write(layout.queue_dir().join("stray"), b"").unwrap();
+        assert!(probe.working_directories().unwrap().is_empty());
+
+        let _ticket = FileLock::create_locked_atomic(&layout.ticket_path(1), b"{").unwrap();
+        assert_eq!(probe.inspect(1).unwrap().slots.waiting, 1);
+        assert!(probe.working_directories().is_err());
+    }
+
+    #[test]
+    fn corrupt_and_truncated_live_runs_warn_check_and_fail_prune() {
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("state");
         let layout = StateLayout::new(state_dir.clone());
@@ -772,11 +838,8 @@ mod tests {
                 .any(|w| w.contains("run-corrupt-unlocked"))
         );
 
-        // `prune` (working_directories) and `check` (slot_counts) both succeed without failing.
-        assert_eq!(
-            probe.working_directories().unwrap(),
-            vec![PathBuf::from("/work/valid")]
-        );
+        // A partial list of live working directories must never authorize pruning.
+        assert!(probe.working_directories().is_err());
         assert_eq!(
             probe.slot_counts(2).unwrap(),
             SlotCounts {
