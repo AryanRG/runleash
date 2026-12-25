@@ -3,7 +3,9 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use runleash_core::capacity::smallest_scope_total;
 use runleash_core::config::parse::{
@@ -15,7 +17,11 @@ use runleash_core::config::{
 };
 use runleash_core::reason::exit_code;
 use runleash_core::traits::SystemProbe;
-use runleash_governor::{SupervisorError, SupervisorRequest, run_supervisor};
+use runleash_core::tree::RUN_ID_ENV_VAR;
+use runleash_governor::{
+    NestedMode, REEXEC_ENV_VAR, SupervisorError, SupervisorRequest, detect_nested_mode,
+    run_supervisor,
+};
 use runleash_sys::unix::flock::current_euid;
 use runleash_sys::unix::home::{
     PathResolveError, ResolvedHome, ResolvedPaths, lookup_home, resolve_paths,
@@ -64,10 +70,6 @@ struct LoadedRunContext {
 
 /// Runs `runleash run` and returns the section 3.2 exit code.
 pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
-    if current_euid() == 0 && !cli.quiet && !args.json {
-        let _ = writeln!(io::stderr(), "runleash: warning: running as root");
-    }
-
     #[cfg(target_os = "linux")]
     let system = runleash_sys::linux::system::LinuxSystemProbe;
     #[cfg(target_os = "macos")]
@@ -76,30 +78,61 @@ pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
     let loaded = match load_run_context(cli, args, &system) {
         Ok(loaded) => loaded,
         Err(failure) => {
-            if !cli.quiet && !args.json {
-                for w in &failure.warnings {
-                    let _ = writeln!(io::stderr(), "runleash: warning: {w}");
-                }
-            }
+            emit_startup_warnings(cli, args, &failure.warnings);
             let _ = writeln!(io::stderr(), "runleash: {}", failure.err.message());
             return failure.err.exit_code();
         }
     };
 
-    if !cli.quiet && !args.json {
-        for w in &loaded.warnings {
-            let _ = writeln!(io::stderr(), "runleash: warning: {w}");
-        }
-    }
-
     // Resolve command vs `--shell[=PATH]` (section 3.3.1).
     let (program, cmd_args, display_command, default_label) = match resolve_command(args) {
         Ok(parts) => parts,
         Err(msg) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
             let _ = writeln!(io::stderr(), "runleash: {msg}");
             return exit_code::USAGE;
         }
     };
+
+    // Section 3.3.2 step 2 & section 5.6: Check `RUNLEASH_RUN_ID` before queueing.
+    // Defer emitting startup/root warnings until after `StaleCopiedMarker` so re-exec
+    // does not print duplicate warnings.
+    match detect_nested_mode(&loaded.state_dir) {
+        Ok(NestedMode::TopLevel) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
+        }
+        Ok(NestedMode::NestedLive { run_id }) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
+            return exec_nested_live(cli, args, &run_id, &loaded.cwd, &program, &cmd_args);
+        }
+        Ok(NestedMode::StaleLeftover { run_id, reason }) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
+            let _ = writeln!(
+                io::stderr(),
+                "runleash: refusing to start inside dead run `{run_id}` ({reason})"
+            );
+            return exit_code::INTERNAL;
+        }
+        Ok(NestedMode::ReexecLoop { run_id }) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
+            let _ = writeln!(
+                io::stderr(),
+                "runleash: refusing to re-exec: {RUN_ID_ENV_VAR} (`{run_id}`) is still set while {REEXEC_ENV_VAR} is active"
+            );
+            return exit_code::INTERNAL;
+        }
+        Ok(NestedMode::StaleCopiedMarker { .. }) => {
+            return reexec_without_stale_marker();
+        }
+        Err(err) => {
+            emit_startup_warnings(cli, args, &loaded.warnings);
+            let _ = writeln!(
+                io::stderr(),
+                "runleash: failed to inspect nested run state: {err}"
+            );
+            return exit_code::INTERNAL;
+        }
+    }
 
     let label = args.label.clone().unwrap_or(default_label);
 
@@ -149,6 +182,18 @@ pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
             let _ = writeln!(io::stderr(), "runleash: {msg}");
             exit_code::INTERNAL
         }
+    }
+}
+
+fn emit_startup_warnings(cli: &Cli, args: &RunArgs, warnings: &[String]) {
+    if cli.quiet || args.json {
+        return;
+    }
+    if current_euid() == 0 {
+        let _ = writeln!(io::stderr(), "runleash: warning: running as root");
+    }
+    for w in warnings {
+        let _ = writeln!(io::stderr(), "runleash: warning: {w}");
     }
 }
 
@@ -502,4 +547,196 @@ fn project_uses_tilde(raw: &RawProjectConfig) -> bool {
 
 fn lookup_home_for_command() -> io::Result<ResolvedHome> {
     lookup_home()
+}
+
+/// Lists all CLI flags provided on `args` that are ignored in nested mode (section 5.6).
+/// `--cwd`, `--shell`, and `--env` are honored; `--json` is rejected with exit 2.
+fn collect_nested_ignored_flags(args: &RunArgs) -> Vec<&'static str> {
+    let mut ignored = Vec::new();
+    if args.memory.is_some() {
+        ignored.push("--memory");
+    }
+    if args.timeout.is_some() {
+        ignored.push("--timeout");
+    }
+    if args.queue_timeout.is_some() {
+        ignored.push("--queue-timeout");
+    }
+    if args.disk_floor.is_some() {
+        ignored.push("--disk-floor");
+    }
+    if args.log_cap.is_some() {
+        ignored.push("--log-cap");
+    }
+    if args.on_log_cap.is_some() {
+        ignored.push("--on-log-cap");
+    }
+    if args.threads.is_some() {
+        ignored.push("--threads");
+    }
+    if args.output.is_some() {
+        ignored.push("--output");
+    }
+    if args.receipt.is_some() {
+        ignored.push("--receipt");
+    }
+    if args.label.is_some() {
+        ignored.push("--label");
+    }
+    if args.keep_tmp {
+        ignored.push("--keep-tmp");
+    }
+    ignored
+}
+
+fn exec_nested_live(
+    cli: &Cli,
+    args: &RunArgs,
+    run_id: &str,
+    cwd: &Path,
+    program: &OsString,
+    cmd_args: &[OsString],
+) -> i32 {
+    if args.json {
+        let _ = writeln!(
+            io::stderr(),
+            "runleash: cannot use --json in nested mode inside live run `{run_id}`; the outer run owns the receipt and stdout belongs to the command"
+        );
+        return exit_code::USAGE;
+    }
+
+    let ignored = collect_nested_ignored_flags(args);
+    if !cli.quiet {
+        let mut err = io::stderr().lock();
+        if ignored.is_empty() {
+            let _ = writeln!(
+                err,
+                "runleash: nested inside live run `{run_id}`; outer run limits apply, running command directly"
+            );
+        } else {
+            let _ = writeln!(
+                err,
+                "runleash: nested inside live run `{run_id}`; outer run limits apply, ignoring {}",
+                ignored.join(", ")
+            );
+        }
+        let _ = err.flush();
+    }
+
+    let mut cmd = Command::new(program);
+    cmd.args(cmd_args)
+        .current_dir(cwd)
+        .env_remove(REEXEC_ENV_VAR);
+    for entry in &args.env_overrides {
+        if let Some((key, val)) = entry.split_once('=') {
+            cmd.env(key, val);
+        }
+    }
+
+    let err = cmd.exec();
+    let _ = writeln!(
+        io::stderr(),
+        "runleash: failed to start `{}`: {err}",
+        program.to_string_lossy()
+    );
+    if err.kind() == io::ErrorKind::NotFound {
+        exit_code::NOT_FOUND
+    } else {
+        exit_code::NOT_EXECUTABLE
+    }
+}
+
+fn reexec_without_stale_marker() -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr(),
+                "runleash: failed to locate current executable for clean re-exec: {err}"
+            );
+            return exit_code::INTERNAL;
+        }
+    };
+
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(std::env::args_os().skip(1))
+        .env_remove(RUN_ID_ENV_VAR)
+        .env(REEXEC_ENV_VAR, "1");
+
+    let err = cmd.exec();
+    let _ = writeln!(
+        io::stderr(),
+        "runleash: failed to re-exec `{}` with clean environment: {err}",
+        exe.display()
+    );
+    exit_code::INTERNAL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn collect_nested_ignored_flags_lists_only_given_ignored_flags() {
+        let parsed = Cli::try_parse_from([
+            "runleash", "run", "--cwd", "/tmp", "--env", "FOO=bar", "--shell", "--", "echo hi",
+        ])
+        .unwrap();
+        let crate::cli::Command::Run(run_args) = parsed.command else {
+            panic!("expected run command");
+        };
+        assert!(collect_nested_ignored_flags(&run_args).is_empty());
+
+        let parsed_ignored = Cli::try_parse_from([
+            "runleash",
+            "run",
+            "--memory",
+            "2GiB",
+            "--timeout",
+            "5m",
+            "--queue-timeout",
+            "1m",
+            "--disk-floor",
+            "1GiB",
+            "--log-cap",
+            "1MiB",
+            "--on-log-cap",
+            "kill",
+            "--threads",
+            "2",
+            "--output",
+            "log",
+            "--receipt",
+            "/tmp/r.json",
+            "--label",
+            "inner",
+            "--keep-tmp",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        let crate::cli::Command::Run(run_args) = parsed_ignored.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(
+            collect_nested_ignored_flags(&run_args),
+            vec![
+                "--memory",
+                "--timeout",
+                "--queue-timeout",
+                "--disk-floor",
+                "--log-cap",
+                "--on-log-cap",
+                "--threads",
+                "--output",
+                "--receipt",
+                "--label",
+                "--keep-tmp",
+            ]
+        );
+    }
 }

@@ -3,8 +3,9 @@
 use core::fmt;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,9 +15,13 @@ use runleash_sys::unix::flock::{
     FileLock, detect_network_fs, format_flock_unsupported, is_flock_unsupported,
     is_locked_by_other, network_fs_warning,
 };
+use runleash_sys::unix::safe_fs::UnixSafeFs;
 
+use crate::guardian::PersistedRunRecord;
 use crate::state::{
-    StateLayout, TicketRecord, compute_next_ticket, parse_slot_filename, sort_ticket_entries,
+    ClaimedStaleRun, RunPhase, RunRecord, StateLayout, TicketRecord, compute_next_ticket,
+    parse_slot_filename, quarantine_corrupt, read_phase_in_dir, remove_run_dir_safe,
+    sort_ticket_entries, transition_phase, write_initial_phase,
 };
 
 /// Default interval between queue polls (section 3.3.3: 250 ms).
@@ -83,6 +88,9 @@ pub struct QueueRequest {
     pub poll_interval: Duration,
     pub poll_jitter_max: Duration,
     pub admission_poll_interval: Duration,
+    /// Optional initial `run.json` metadata written inside the `admission.lock`
+    /// critical section when a slot is acquired (section 3.3.3 step 3).
+    pub initial_run_record: Option<PersistedRunRecord>,
 }
 
 impl QueueRequest {
@@ -106,20 +114,26 @@ impl QueueRequest {
             poll_interval: DEFAULT_QUEUE_POLL_INTERVAL,
             poll_jitter_max: DEFAULT_QUEUE_POLL_JITTER_MAX,
             admission_poll_interval: DEFAULT_ADMISSION_POLL_INTERVAL,
+            initial_run_record: None,
         }
     }
 }
 
 /// Acquired slot lease held for the duration of a run.
 ///
-/// Dropping `SlotLease` closes its `O_CLOEXEC` lock descriptor, releasing the slot
-/// (unless a duplicated descriptor is still held by a guardian process).
+/// Created inside the `admission.lock` critical section together with `runs/<run_id>/`,
+/// its locked `run.lock`, initial `run.json`, and `phase.running` (section 3.3.3 step 3).
+/// Dropping `SlotLease` closes `run.lock` first, then the `O_CLOEXEC` slot lock descriptor
+/// (unless duplicated descriptors are still held by a guardian process).
 #[derive(Debug)]
 pub struct SlotLease {
     pub slot_index: usize,
     pub ticket: u64,
     pub waited: Duration,
     pub warnings: Vec<String>,
+    pub run_dir: PathBuf,
+    // Declared before `lock` so `run.lock` drops before the slot lock is released.
+    run_lock: FileLock,
     lock: FileLock,
 }
 
@@ -130,7 +144,19 @@ impl SlotLease {
         &self.lock
     }
 
-    /// Consumes the lease and returns the underlying [`FileLock`] without releasing it.
+    /// Borrows the underlying `O_CLOEXEC` per-run `run.lock` file lock.
+    #[must_use]
+    pub fn run_lock(&self) -> &FileLock {
+        &self.run_lock
+    }
+
+    /// Borrows the initialized `runs/<run_id>` directory path.
+    #[must_use]
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    /// Consumes the lease and returns the underlying slot [`FileLock`] without releasing it.
     #[must_use]
     pub fn into_lock(self) -> FileLock {
         self.lock
@@ -260,13 +286,66 @@ pub fn acquire_slot_simple(request: &QueueRequest) -> Result<SlotLease, QueueErr
 ///   status lines.
 pub fn acquire_slot<Cancel, Cap, OnWait>(
     request: &QueueRequest,
+    is_cancelled: Cancel,
+    check_capacity: Cap,
+    on_wait: OnWait,
+) -> Result<SlotLease, QueueError>
+where
+    Cancel: FnMut() -> bool,
+    Cap: FnMut() -> CapacityDecision,
+    OnWait: FnMut(QueueWaitUpdate),
+{
+    acquire_slot_inner(
+        request,
+        is_cancelled,
+        check_capacity,
+        None::<fn(ClaimedStaleRun) -> Vec<String>>,
+        on_wait,
+    )
+}
+
+/// Joins the FIFO slot queue, claims and cleans any stale run records at the head of
+/// the queue BEFORE waiting for a slot or checking capacity (sections 3.3.3 and 5.3),
+/// and then acquires a slot lease.
+///
+/// Each stale record is claimed under `admission.lock` (locking `run.lock` and moving
+/// its phase to `reaping`), `admission.lock` is released immediately, and `clean_stale`
+/// runs outside `admission.lock` so other waiters and readers are never blocked during
+/// slow reaping.
+pub fn acquire_slot_with_cleanup<Cancel, Cap, Clean, OnWait>(
+    request: &QueueRequest,
+    is_cancelled: Cancel,
+    check_capacity: Cap,
+    clean_stale: Clean,
+    on_wait: OnWait,
+) -> Result<SlotLease, QueueError>
+where
+    Cancel: FnMut() -> bool,
+    Cap: FnMut() -> CapacityDecision,
+    Clean: FnMut(ClaimedStaleRun) -> Vec<String>,
+    OnWait: FnMut(QueueWaitUpdate),
+{
+    acquire_slot_inner(
+        request,
+        is_cancelled,
+        check_capacity,
+        Some(clean_stale),
+        on_wait,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn acquire_slot_inner<Cancel, Cap, Clean, OnWait>(
+    request: &QueueRequest,
     mut is_cancelled: Cancel,
     mut check_capacity: Cap,
+    mut clean_stale: Option<Clean>,
     mut on_wait: OnWait,
 ) -> Result<SlotLease, QueueError>
 where
     Cancel: FnMut() -> bool,
     Cap: FnMut() -> CapacityDecision,
+    Clean: FnMut(ClaimedStaleRun) -> Vec<String>,
     OnWait: FnMut(QueueWaitUpdate),
 {
     if request.max_slots == 0 {
@@ -296,144 +375,152 @@ where
 
     let mut warnings = Vec::new();
     let mut reported_ignored: HashSet<OsString> = HashSet::new();
+    let mut known_finished: HashSet<String> = HashSet::new();
+    let mut cleaned_this_wait: HashSet<String> = HashSet::new();
 
     if let Ok(Some(net_info)) = detect_network_fs(&layout.root) {
         warnings.push(network_fs_warning(&layout.root, &net_info));
     }
 
     // Step 1: Acquire admission.lock, issue our monotonic ticket, create and lock
-    // the ticket file, then immediately evaluate whether we can take a slot now.
-    let admission_deadline = if request.queue_timeout.is_zero() {
+    // the ticket file, then immediately evaluate promotion inside the same lock.
+    let initial_admission_deadline = if request.queue_timeout.is_zero() {
         start + ZERO_TIMEOUT_ADMISSION_GRACE
     } else {
         deadline
     };
 
-    let (mut ticket_guard, mut last_wait) = {
-        let _admission = acquire_admission_lock(
-            &layout,
-            admission_deadline,
-            request.admission_poll_interval,
-            &mut is_cancelled,
-            start,
-        )?;
+    let mut admission_opt = Some(acquire_admission_lock(
+        &layout,
+        initial_admission_deadline,
+        request.admission_poll_interval,
+        &mut is_cancelled,
+        start,
+    )?);
 
-        let mut guard = issue_ticket(&layout, request, &mut warnings, &mut reported_ignored)?;
+    let mut ticket_guard = issue_ticket(&layout, request, &mut warnings, &mut reported_ignored)?;
+    let mut last_wait: Option<WaitStatus> = None;
+    let mut just_cleaned_stale = false;
 
-        // Fast path: try once right away inside the same admission.lock critical section.
-        let initial_wait = match try_promote_at_head(
-            &layout,
-            request.max_slots,
-            guard.ticket,
-            &mut check_capacity,
-            &mut warnings,
-            &mut reported_ignored,
-        )? {
-            PromoteOutcome::Acquired {
-                slot_index,
-                slot_lock,
-            } => {
-                guard.remove_now();
-                return Ok(SlotLease {
-                    slot_index,
-                    ticket: guard.ticket,
-                    waited: start.elapsed(),
-                    warnings,
-                    lock: slot_lock,
-                });
-            }
-            PromoteOutcome::DiskFloor(message) => {
-                guard.remove_now();
-                return Err(QueueError::DiskFloor { message });
-            }
-            PromoteOutcome::Waiting(status) => {
-                // Unlink the ticket while admission.lock is still held so a cancelled
-                // or zero-timeout waiter never briefly appears live to observers.
-                if is_cancelled() {
-                    guard.remove_now();
-                    return Err(QueueError::Cancelled);
-                }
-                if request.queue_timeout.is_zero() || Instant::now() >= deadline {
-                    guard.remove_now();
-                    return Err(timeout_error_from_wait(start.elapsed(), status));
-                }
-                let update = QueueWaitUpdate {
-                    ticket: guard.ticket,
-                    position: status.position,
-                    active_slots: status.active_slots,
-                    total_slots: request.max_slots,
-                    waited: start.elapsed(),
-                    reason: status.reason.clone(),
-                };
-                drop(_admission);
-                on_wait(update);
-                status
-            }
-        };
-
-        (guard, initial_wait)
-    };
-
-    // Step 2 & 3: Poll every `poll_interval + jitter` until we reach head of queue
-    // and acquire a slot, or hit cancellation / timeout / disk floor.
     loop {
-        let sleep_dur = poll_sleep_duration(request.poll_interval, request.poll_jitter_max);
-        if sleep_until_cancel_or_deadline(sleep_dur, deadline, &mut is_cancelled) {
-            ticket_guard.remove_now();
-            return Err(QueueError::Cancelled);
-        }
-
-        let _admission = match acquire_admission_lock(
-            &layout,
-            deadline,
-            request.admission_poll_interval,
-            &mut is_cancelled,
-            start,
-        ) {
-            Ok(lock) => lock,
-            Err(QueueError::QueueTimeout { .. }) => {
-                ticket_guard.remove_now();
-                return Err(timeout_error_from_wait(start.elapsed(), last_wait));
-            }
-            Err(err) => {
-                ticket_guard.remove_now();
-                return Err(err);
+        let admission = match admission_opt.take() {
+            Some(lock) => lock,
+            None => {
+                if !just_cleaned_stale {
+                    let sleep_dur =
+                        poll_sleep_duration(request.poll_interval, request.poll_jitter_max);
+                    if sleep_until_cancel_or_deadline(sleep_dur, deadline, &mut is_cancelled) {
+                        ticket_guard.remove_now();
+                        return Err(QueueError::Cancelled);
+                    }
+                }
+                let lock_deadline = if just_cleaned_stale {
+                    deadline.max(Instant::now() + ZERO_TIMEOUT_ADMISSION_GRACE)
+                } else {
+                    deadline
+                };
+                match acquire_admission_lock(
+                    &layout,
+                    lock_deadline,
+                    request.admission_poll_interval,
+                    &mut is_cancelled,
+                    start,
+                ) {
+                    Ok(lock) => lock,
+                    Err(QueueError::QueueTimeout { .. }) => {
+                        ticket_guard.remove_now();
+                        return Err(match last_wait {
+                            Some(status) => timeout_error_from_wait(start.elapsed(), status),
+                            None => QueueError::QueueTimeout {
+                                waited: start.elapsed(),
+                                last_position: 1,
+                            },
+                        });
+                    }
+                    Err(err) => {
+                        ticket_guard.remove_now();
+                        return Err(err);
+                    }
+                }
             }
         };
+        just_cleaned_stale = false;
 
+        let enable_stale_cleanup = clean_stale.is_some();
         match try_promote_at_head(
             &layout,
             request.max_slots,
             ticket_guard.ticket,
+            enable_stale_cleanup,
             &mut check_capacity,
+            &mut known_finished,
+            &cleaned_this_wait,
             &mut warnings,
             &mut reported_ignored,
         ) {
-            Ok(PromoteOutcome::Acquired {
-                slot_index,
-                slot_lock,
-            }) => {
-                ticket_guard.remove_now();
-                return Ok(SlotLease {
-                    slot_index,
-                    ticket: ticket_guard.ticket,
-                    waited: start.elapsed(),
-                    warnings,
-                    lock: slot_lock,
-                });
-            }
-            Ok(PromoteOutcome::DiskFloor(message)) => {
-                ticket_guard.remove_now();
-                return Err(QueueError::DiskFloor { message });
-            }
-            Ok(PromoteOutcome::Waiting(status)) => {
-                // Unlink the ticket before releasing admission.lock on cancel/timeout.
+            Ok(PromoteOutcome::ClaimedStale(claimed)) => {
+                // CRITICAL (section 5.3): Release admission.lock BEFORE slow reaping/cleanup!
+                drop(admission);
+                let run_id = claimed.run_id.clone();
+                cleaned_this_wait.insert(run_id.clone());
+                if let Some(ref mut cleaner) = clean_stale {
+                    let clean_warnings = cleaner(claimed);
+                    warnings.extend(clean_warnings);
+                }
+                known_finished.insert(run_id);
                 if is_cancelled() {
                     ticket_guard.remove_now();
                     return Err(QueueError::Cancelled);
                 }
-                if Instant::now() >= deadline {
+                just_cleaned_stale = true;
+            }
+            Ok(PromoteOutcome::Acquired {
+                slot_index,
+                slot_lock,
+            }) => {
+                let waited = start.elapsed();
+                // Section 3.3.3 step 3: Create `runs/<run_id>/`, lock `run.lock`, write
+                // initial `run.json` and `phase.running`, and remove our ticket ALL INSIDE
+                // the `admission.lock` critical section so no concurrent waiter or `status`
+                // reader can observe an unlocked or phase-less run directory.
+                match initialize_run_under_admission_lock(&layout, request, slot_index, waited) {
+                    Ok((run_dir, run_lock)) => {
+                        ticket_guard.remove_now();
+                        drop(admission);
+                        return Ok(SlotLease {
+                            slot_index,
+                            ticket: ticket_guard.ticket,
+                            waited,
+                            warnings,
+                            run_dir,
+                            run_lock,
+                            lock: slot_lock,
+                        });
+                    }
+                    Err(err) => {
+                        drop(slot_lock);
+                        ticket_guard.remove_now();
+                        drop(admission);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(PromoteOutcome::DiskFloor(message)) => {
+                ticket_guard.remove_now();
+                drop(admission);
+                return Err(QueueError::DiskFloor { message });
+            }
+            Ok(PromoteOutcome::Waiting(status)) => {
+                // Unlink the ticket while admission.lock is still held on cancel/timeout so a
+                // cancelled or zero-timeout waiter never briefly appears live to observers.
+                if is_cancelled() {
                     ticket_guard.remove_now();
+                    drop(admission);
+                    return Err(QueueError::Cancelled);
+                }
+                if request.queue_timeout.is_zero() || Instant::now() >= deadline {
+                    ticket_guard.remove_now();
+                    drop(admission);
                     return Err(timeout_error_from_wait(start.elapsed(), status));
                 }
                 let update = QueueWaitUpdate {
@@ -444,16 +531,94 @@ where
                     waited: start.elapsed(),
                     reason: status.reason.clone(),
                 };
-                last_wait = status;
-                drop(_admission);
+                last_wait = Some(status);
+                drop(admission);
                 on_wait(update);
             }
             Err(err) => {
                 ticket_guard.remove_now();
+                drop(admission);
                 return Err(err);
             }
         }
     }
+}
+
+/// Creates `runs/<run_id>/` (mode `0700`), acquires exclusive `run.lock`, writes initial
+/// `run.json`, and creates `phase.running` while `admission.lock` is held (section 3.3.3 step 3).
+///
+/// On any failure, removes `runs/<run_id>/` via descriptor-based [`SafeFs::remove_tree`]
+/// BEFORE releasing `run.lock` (and still under `admission.lock`) so no unlocked or phase-less
+/// run directory is ever exposed to concurrent waiters or `status` readers.
+fn initialize_run_under_admission_lock(
+    layout: &StateLayout,
+    request: &QueueRequest,
+    slot_index: usize,
+    waited: Duration,
+) -> Result<(PathBuf, FileLock), QueueError> {
+    let run_dir = layout
+        .try_run_dir(&request.run_id)
+        .ok_or_else(|| QueueError::Io {
+            context: format!("invalid run ID `{}`", request.run_id),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "invalid run ID"),
+        })?;
+
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&run_dir)
+        .map_err(|source| QueueError::Io {
+            context: format!("failed to create run directory `{}`", run_dir.display()),
+            source,
+        })?;
+
+    let run_lock_path = run_dir.join("run.lock");
+    let run_lock = match FileLock::try_lock_exclusive_create_new(&run_lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let _ = remove_run_dir_safe(layout, &UnixSafeFs, &request.run_id);
+            if is_flock_unsupported(&err) {
+                return Err(map_flock_unsupported(&layout.root, err));
+            }
+            return Err(QueueError::Io {
+                context: format!("failed to lock `{}`", run_lock_path.display()),
+                source: err,
+            });
+        }
+    };
+
+    let write_res = match &request.initial_run_record {
+        Some(template) => {
+            let mut persisted = template.clone();
+            persisted.base.slot = Some(slot_index);
+            persisted.queue_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            persisted
+                .write_to_dir(&run_dir)
+                .and_then(|()| write_initial_phase(&run_dir))
+        }
+        None => {
+            let record = RunRecord::new(
+                request.run_id.clone(),
+                request.label.clone(),
+                &request.cwd,
+                Some(slot_index),
+            );
+            layout
+                .write_run_record(&run_dir, &record)
+                .and_then(|()| write_initial_phase(&run_dir))
+        }
+    };
+
+    if let Err(source) = write_res {
+        // Remove `run_dir` BEFORE dropping `run_lock` while `admission.lock` is still held.
+        let _ = remove_run_dir_safe(layout, &UnixSafeFs, &request.run_id);
+        drop(run_lock);
+        return Err(QueueError::Io {
+            context: format!("failed to initialize run directory `{}`", run_dir.display()),
+            source,
+        });
+    }
+
+    Ok((run_dir, run_lock))
 }
 
 struct WaitStatus {
@@ -463,6 +628,7 @@ struct WaitStatus {
 }
 
 enum PromoteOutcome {
+    ClaimedStale(ClaimedStaleRun),
     Acquired {
         slot_index: usize,
         slot_lock: FileLock,
@@ -620,15 +786,20 @@ fn issue_ticket(
     })
 }
 
-/// Evaluates queue order, reaps dead tickets ahead of `my_ticket`, counts all held
-/// slots, checks capacity, and acquires a free slot in `0..max_slots` when eligible.
+/// Evaluates queue order, reaps dead tickets ahead of `my_ticket`, claims any stale run
+/// record when at the head of the queue (sections 3.3.3 and 5.3), counts all held slots,
+/// checks capacity, and acquires a free slot in `0..max_slots` when eligible.
 ///
 /// Must be called while `admission.lock` is held exclusively.
+#[allow(clippy::too_many_arguments)]
 fn try_promote_at_head<Cap>(
     layout: &StateLayout,
     max_slots: usize,
     my_ticket: u64,
+    enable_stale_cleanup: bool,
     check_capacity: &mut Cap,
+    known_finished: &mut HashSet<String>,
+    cleaned_this_wait: &HashSet<String>,
     warnings: &mut Vec<String>,
     reported_ignored: &mut HashSet<OsString>,
 ) -> Result<PromoteOutcome, QueueError>
@@ -670,15 +841,26 @@ where
         }
     }
 
-    let (held_count, busy_indices) = count_held_slots(layout)?;
-
     if live_ahead > 0 {
+        let (held_count, _) = count_held_slots(layout)?;
         return Ok(PromoteOutcome::Waiting(WaitStatus {
             position: live_ahead + 1,
             active_slots: held_count,
             reason: QueueWaitReason::QueuedBehind { ahead: live_ahead },
         }));
     }
+
+    // Section 3.3.3 step 3 & section 5.3: Only the head waiter claims stale run records,
+    // BEFORE waiting for a slot or checking capacity, even if another run holds the slot.
+    if enable_stale_cleanup {
+        if let Some(claimed) =
+            claim_next_stale_run(layout, known_finished, cleaned_this_wait, warnings)?
+        {
+            return Ok(PromoteOutcome::ClaimedStale(claimed));
+        }
+    }
+
+    let (held_count, busy_indices) = count_held_slots(layout)?;
 
     if held_count >= max_slots {
         return Ok(PromoteOutcome::Waiting(WaitStatus {
@@ -737,6 +919,227 @@ where
             total: max_slots,
         },
     }))
+}
+
+/// Scans `runs/` under `admission.lock` and claims at most one stale run record by locking
+/// its `run.lock` exclusively and advancing its phase to `reaping` (sections 3.3.3 & 5.3).
+///
+/// - Remembers runs already seen in `RunPhase::Finished` in `known_finished`.
+/// - Never treats a `finished` record without a receipt as stale.
+/// - Quarantines corrupt state entries (missing all three phase files while `run.lock` is
+///   free under `admission.lock`, or non-directory stray files in `runs/`) with `.corrupt`
+///   suffix without stalling the queue.
+fn claim_next_stale_run(
+    layout: &StateLayout,
+    known_finished: &mut HashSet<String>,
+    cleaned_this_wait: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<ClaimedStaleRun>, QueueError> {
+    let runs_dir = layout.runs_dir();
+    let entries = match fs::read_dir(&runs_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(QueueError::Io {
+                context: format!("failed to read runs directory `{}`", runs_dir.display()),
+                source,
+            });
+        }
+    };
+
+    let mut names: Vec<OsString> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| QueueError::Io {
+            context: format!(
+                "failed to read entry in runs directory `{}`",
+                runs_dir.display()
+            ),
+            source,
+        })?;
+        names.push(entry.file_name());
+    }
+    names.sort();
+
+    for name in names {
+        let lossy = name.to_string_lossy();
+        if lossy.starts_with(".tmp.") || lossy.ends_with(".corrupt") {
+            continue;
+        }
+        let run_id = lossy.into_owned();
+        if known_finished.contains(&run_id) || cleaned_this_wait.contains(&run_id) {
+            continue;
+        }
+
+        let run_dir = runs_dir.join(&name);
+        let meta = match fs::symlink_metadata(&run_dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to inspect run entry `{}`: {err}",
+                    run_dir.display()
+                ));
+                continue;
+            }
+        };
+
+        if !meta.file_type().is_dir() {
+            quarantine_corrupt_entry_with_warning(&run_dir, "stray runs entry", warnings);
+            continue;
+        }
+
+        let run_lock_path = run_dir.join("run.lock");
+        match read_phase_in_dir(&run_dir) {
+            Ok(Some(RunPhase::Finished)) => {
+                known_finished.insert(run_id);
+            }
+            Ok(Some(RunPhase::Running | RunPhase::Reaping)) => {
+                let claimed_lock = match FileLock::try_lock_exclusive_existing(&run_lock_path) {
+                    Ok(Some(lock)) => Some(lock),
+                    Ok(None) => None, // Active supervisor, guardian, or another cleaner holds it.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        match FileLock::try_lock_exclusive(&run_lock_path) {
+                            Ok(Some(lock)) => Some(lock),
+                            Ok(None) => None,
+                            Err(e) if is_flock_unsupported(&e) => {
+                                return Err(map_flock_unsupported(&layout.root, e));
+                            }
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "failed to lock stale run `{}`: {e}",
+                                    run_lock_path.display()
+                                ));
+                                None
+                            }
+                        }
+                    }
+                    Err(err) if is_flock_unsupported(&err) => {
+                        return Err(map_flock_unsupported(&layout.root, err));
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "failed to probe stale run `{}`: {err}",
+                            run_lock_path.display()
+                        ));
+                        None
+                    }
+                };
+
+                let Some(run_lock) = claimed_lock else {
+                    continue;
+                };
+
+                // Re-check phase after acquiring `run.lock` in case the previous holder
+                // transitioned to `finished` right before releasing the lock.
+                match read_phase_in_dir(&run_dir) {
+                    Ok(Some(RunPhase::Finished)) => {
+                        known_finished.insert(run_id);
+                        drop(run_lock);
+                        continue;
+                    }
+                    Ok(Some(RunPhase::Running)) => {
+                        if let Err(err) =
+                            transition_phase(&run_dir, RunPhase::Running, RunPhase::Reaping)
+                        {
+                            if err.kind() == io::ErrorKind::NotFound
+                                && matches!(
+                                    read_phase_in_dir(&run_dir),
+                                    Ok(Some(RunPhase::Finished))
+                                )
+                            {
+                                known_finished.insert(run_id);
+                                drop(run_lock);
+                                continue;
+                            }
+                            warnings.push(format!(
+                                "failed to mark stale run `{run_id}` as reaping: {err}"
+                            ));
+                            drop(run_lock);
+                            continue;
+                        }
+                    }
+                    Ok(Some(RunPhase::Reaping)) => {}
+                    Ok(None) => {
+                        // Phase disappeared after locking `run.lock` (e.g. directory removed or
+                        // external corruption). Drop `run_lock` without returning a phase-less
+                        // `ClaimedStaleRun` so the on-disk `phase.reaping` invariant always holds.
+                        drop(run_lock);
+                        continue;
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "failed to re-read phase for stale run `{run_id}`: {err}"
+                        ));
+                        drop(run_lock);
+                        continue;
+                    }
+                }
+
+                return Ok(Some(ClaimedStaleRun {
+                    run_id,
+                    run_dir,
+                    run_lock,
+                }));
+            }
+            Ok(None) => {
+                // Section 3.3.3: All three phase files absent after retry -> corrupt ONLY if
+                // `run.lock` is free and `admission.lock` is held (which we hold right now).
+                if fs::symlink_metadata(&run_dir).is_err() {
+                    continue;
+                }
+                match is_locked_by_other(&run_lock_path) {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        if matches!(read_phase_in_dir(&run_dir), Ok(None)) {
+                            quarantine_corrupt_entry_with_warning(
+                                &run_dir,
+                                "run directory missing phase marker",
+                                warnings,
+                            );
+                        }
+                    }
+                    Err(err) if is_flock_unsupported(&err) => {
+                        return Err(map_flock_unsupported(&layout.root, err));
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "failed to probe lock for phase-less run `{run_id}`: {err}"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "corrupt phase marker in `{}`: {err}",
+                    run_dir.display()
+                ));
+                if !is_locked_by_other(&run_lock_path).unwrap_or(true) {
+                    quarantine_corrupt_entry_with_warning(
+                        &run_dir,
+                        "run directory with invalid phase marker",
+                        warnings,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn quarantine_corrupt_entry_with_warning(path: &Path, kind: &str, warnings: &mut Vec<String>) {
+    match quarantine_corrupt(path) {
+        Ok(Some(dest)) => warnings.push(format!(
+            "corrupt {kind} `{}` quarantined to `{}`",
+            path.display(),
+            dest.display()
+        )),
+        Ok(None) => {}
+        Err(err) => warnings.push(format!(
+            "corrupt {kind} `{}` could not be quarantined: {err}",
+            path.display()
+        )),
+    }
 }
 
 type QueueScan = (Vec<(u64, OsString)>, Vec<OsString>);
@@ -904,6 +1307,7 @@ mod tests {
             poll_interval: Duration::from_millis(15),
             poll_jitter_max: Duration::from_millis(5),
             admission_poll_interval: Duration::from_millis(2),
+            initial_run_record: None,
         }
     }
 
@@ -1492,5 +1896,189 @@ mod tests {
             ),
             "expected Io(InvalidInput) for trailing-slash symlink state_dir, got {err:?}"
         );
+    }
+
+    #[test]
+    fn head_waiter_claims_stale_run_releases_admission_lock_and_ignores_finished_without_receipt() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        // 1. Stale run: phase.running + unlocked run.lock -> MUST be claimed & cleaned.
+        let stale_dir = layout.try_run_dir("01STALE").unwrap();
+        fs::create_dir(&stale_dir).unwrap();
+        crate::state::write_initial_phase(&stale_dir).unwrap();
+        fs::write(stale_dir.join("run.lock"), b"").unwrap();
+
+        // 2. Finished run WITHOUT receipt.json -> NOT stale, MUST NOT be claimed or given a receipt!
+        let missing_rec_dir = layout.try_run_dir("02FINISHED_NO_RECEIPT").unwrap();
+        fs::create_dir(&missing_rec_dir).unwrap();
+        fs::write(missing_rec_dir.join(RunPhase::Finished.file_name()), b"").unwrap();
+        fs::write(missing_rec_dir.join("run.lock"), b"").unwrap();
+
+        // 3. Corrupt phase-less run directory (free run.lock) + stray file in runs/ -> quarantined to .corrupt.
+        let corrupt_dir = layout.try_run_dir("03CORRUPT_NOPHASE").unwrap();
+        fs::create_dir(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("run.lock"), b"").unwrap();
+        let stray_file = layout.runs_dir().join("stray.txt");
+        fs::write(&stray_file, b"junk").unwrap();
+
+        let mut cleaned_ids = Vec::new();
+        let mut admission_was_free_during_clean = false;
+        let mut run_lock_was_held_during_clean = false;
+        let mut phase_was_reaping_during_clean = false;
+
+        let req = fast_request(state_dir.clone(), 1, Duration::from_secs(2), "head-cleaner");
+        let lease = acquire_slot_with_cleanup(
+            &req,
+            || false,
+            || CapacityDecision::Go,
+            |claimed| {
+                cleaned_ids.push(claimed.run_id.clone());
+                // CRITICAL (section 5.3): `admission.lock` MUST be released before slow cleanup!
+                // Poll briefly so any concurrent test thread's fork..execve O_CLOEXEC window
+                // closes before concluding `admission.lock` is still held by this thread.
+                admission_was_free_during_clean =
+                    wait_for_condition(Duration::from_millis(500), || {
+                        FileLock::try_lock_exclusive(&layout.admission_lock_path())
+                            .unwrap()
+                            .is_some()
+                    });
+                // `run.lock` MUST be held by `claimed.run_lock`!
+                run_lock_was_held_during_clean =
+                    is_locked_by_other(&claimed.run_dir.join("run.lock")).unwrap();
+                // Phase MUST already be transitioned to `reaping` under `admission.lock`!
+                phase_was_reaping_during_clean =
+                    read_phase_in_dir(&claimed.run_dir).unwrap() == Some(RunPhase::Reaping);
+                transition_phase(&claimed.run_dir, RunPhase::Reaping, RunPhase::Finished).unwrap();
+                Vec::new()
+            },
+            |_| {},
+        )
+        .expect("head waiter should clean stale run and acquire slot");
+
+        assert_eq!(cleaned_ids, vec!["01STALE".to_owned()]);
+        assert!(
+            admission_was_free_during_clean,
+            "admission.lock must be free while slow stale cleanup runs"
+        );
+        assert!(
+            run_lock_was_held_during_clean,
+            "claimed stale run.lock must stay held during cleanup"
+        );
+        assert!(
+            phase_was_reaping_during_clean,
+            "claimed stale run phase must be reaping before admission.lock is released"
+        );
+
+        // Finished run without receipt was untouched and still has no receipt.
+        assert!(!missing_rec_dir.join("receipt.json").exists());
+        assert_eq!(
+            read_phase_in_dir(&missing_rec_dir).unwrap(),
+            Some(RunPhase::Finished)
+        );
+
+        // Corrupt phase-less directory and stray file were quarantined to `.corrupt` without blocking queue.
+        assert!(!corrupt_dir.exists());
+        assert!(layout.runs_dir().join("03CORRUPT_NOPHASE.corrupt").exists());
+        assert!(!stray_file.exists());
+        assert!(layout.runs_dir().join("stray.txt.corrupt").exists());
+        assert!(
+            lease.warnings.iter().any(|w| w.contains(".corrupt")),
+            "expected quarantine warnings, got {:?}",
+            lease.warnings
+        );
+    }
+
+    #[test]
+    fn slot_lease_initializes_locked_run_dir_under_admission_lock() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        let mut req1 = fast_request(state_dir.clone(), 2, Duration::from_secs(2), "01RUNA");
+        req1.initial_run_record = Some(PersistedRunRecord {
+            base: RunRecord::new(
+                "01RUNA".to_owned(),
+                "alpha".to_owned(),
+                Path::new("/tmp"),
+                None,
+            ),
+            runleash_version: "0.1.0".to_owned(),
+            command: vec!["cargo".to_owned(), "test".to_owned()],
+            supervisor_pid: i32::try_from(std::process::id()).unwrap_or(0),
+            guardian_pid: None,
+            tmp_file_id: None,
+            tmp_in_memory: false,
+            output_pipes: Vec::new(),
+            grace_interrupt_ms: 2_000,
+            grace_terminate_ms: 3_000,
+            grace_kill_ms: 5_000,
+            limits: None,
+            queue_ms: 0,
+            leader: None,
+            tracked: Vec::new(),
+            memory: None,
+            disk_min_free_bytes: None,
+            log_path: None,
+            log_path_b64: None,
+            log_bytes: 0,
+            log_truncated: false,
+            warnings: Vec::new(),
+        });
+
+        let lease1 = acquire_slot_simple(&req1).expect("first run acquires slot 0");
+        assert_eq!(lease1.slot_index, 0);
+        assert_eq!(lease1.run_dir(), layout.runs_dir().join("01RUNA").as_path());
+        assert!(
+            is_locked_by_other(&lease1.run_dir().join("run.lock")).unwrap(),
+            "SlotLease must hold an exclusive lock on run.lock as soon as admission.lock is released"
+        );
+        assert_eq!(
+            read_phase_in_dir(lease1.run_dir()).unwrap(),
+            Some(RunPhase::Running),
+            "phase.running must be written before admission.lock is released"
+        );
+        let persisted = PersistedRunRecord::read_from_dir(lease1.run_dir())
+            .expect("initial run.json must be written before admission.lock is released");
+        assert_eq!(persisted.base.slot, Some(0));
+        assert_eq!(persisted.command, vec!["cargo", "test"]);
+
+        // A second concurrent run entering claim_next_stale_run under admission.lock while
+        // lease1 is held must NOT claim lease1 as stale or quarantine it as `.corrupt`.
+        let mut cleaned_ids = Vec::new();
+        let req2 = fast_request(state_dir.clone(), 2, Duration::from_secs(2), "02RUNB");
+        let lease2 = acquire_slot_with_cleanup(
+            &req2,
+            || false,
+            || CapacityDecision::Go,
+            |claimed| {
+                cleaned_ids.push(claimed.run_id);
+                Vec::new()
+            },
+            |_| {},
+        )
+        .expect("second run acquires slot 1");
+
+        assert!(
+            cleaned_ids.is_empty(),
+            "live starting run must not be claimed as stale"
+        );
+        assert!(
+            !layout.runs_dir().join("01RUNA.corrupt").exists(),
+            "live starting run must never be quarantined as .corrupt"
+        );
+        assert!(lease1.run_dir().exists());
+        assert_eq!(lease2.slot_index, 1);
+        assert_eq!(
+            read_phase_in_dir(lease2.run_dir()).unwrap(),
+            Some(RunPhase::Running)
+        );
+        assert!(is_locked_by_other(&lease2.run_dir().join("run.lock")).unwrap());
+
+        drop(lease2);
+        drop(lease1);
     }
 }
