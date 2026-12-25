@@ -723,6 +723,21 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
                 worktree.to_string_lossy()
             )));
         };
+
+        // Snapshot any previously cached verification BEFORE re-verifying so real-directory
+        // swaps or repository switches at the same path string cannot bypass identity pinning.
+        let previous_verified = {
+            let resolved_key = self.fs.resolve(worktree).ok().map(|r| r.path);
+            let guard = self
+                .verified
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(worktree)
+                .or_else(|| resolved_key.as_ref().and_then(|k| guard.get(k)))
+                .cloned()
+        };
+
         let parent_dir = self.fs.open_root(parent).map_err(GitError::Io)?;
         let before_stat = self.fs.lstat_at(&parent_dir, name).map_err(GitError::Io)?;
         if before_stat.kind != FileKind::Directory {
@@ -731,10 +746,42 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
                 worktree.to_string_lossy()
             )));
         }
+        if let Some(ref prev) = previous_verified {
+            if before_stat.id != prev.identity.worktree_id {
+                let mut guard = self
+                    .verified
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&prev.identity.worktree_root);
+                guard.remove(worktree);
+                return Err(GitError::IdentityCheckFailed(format!(
+                    "refusing to remove worktree `{}`: directory identity changed since previous verification",
+                    worktree.to_string_lossy()
+                )));
+            }
+        }
 
         // Re-verify fresh before worktree removal, refuse main worktrees, and ensure
-        // no symlink redirection changed the path or identity.
+        // no symlink redirection or repository switch changed the path or identity.
         let identity = self.verify_identity(worktree)?;
+        if let Some(prev) = previous_verified {
+            if identity.worktree_id != prev.identity.worktree_id
+                || identity.git_dir_id != prev.identity.git_dir_id
+                || identity.common_dir_id != prev.identity.common_dir_id
+            {
+                let mut guard = self
+                    .verified
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&identity.worktree_root);
+                guard.remove(&prev.identity.worktree_root);
+                guard.remove(worktree);
+                return Err(GitError::IdentityCheckFailed(format!(
+                    "refusing to remove worktree `{}`: repository identity changed since previous verification",
+                    worktree.to_string_lossy()
+                )));
+            }
+        }
         if !identity.is_linked_worktree {
             return Err(GitError::IdentityCheckFailed(format!(
                 "refusing to remove main worktree `{}`",

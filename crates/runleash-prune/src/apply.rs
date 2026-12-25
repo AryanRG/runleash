@@ -10,7 +10,9 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use runleash_core::paths::{PathMatchOptions, components_inside, is_inside_for_protection};
+use runleash_core::paths::{
+    PathMatchOptions, components_inside, is_inside_for_deletion, is_inside_for_protection,
+};
 use runleash_core::reason::{ArtifactKind, PruneApplyResult, PruneDecision, PruneReason};
 use runleash_core::schema::PRUNE_SCHEMA_V1;
 use runleash_core::schema::prune::{PruneItemDoc, PruneModeDoc, PruneReasonEntry, PruneReport};
@@ -2450,7 +2452,9 @@ where
 
     // Step 7: Immediately before running `git worktree remove`, verify from the pinned
     // open root descriptor without following symlinks that the worktree is still a real
-    // directory with the exact expected FileId (invariant P2 / section 3.5.8).
+    // directory with the exact expected FileId, and verify that the live path string about
+    // to be passed to `git worktree remove` still resolves to the exact pinned root and
+    // worktree identity (invariant P2 / section 3.5.8).
     let pre_remove_check = match open_parent_without_symlinks_from_root(
         fs,
         matching_root,
@@ -2460,7 +2464,24 @@ where
     ) {
         Ok((parent_dir, wt_name)) => match fs.lstat_at(&parent_dir, &wt_name) {
             Ok(st) if st.kind == FileKind::Directory && st.id == snap_identity.worktree_id => {
-                Ok(())
+                match fs.resolve(&snap_identity.worktree_root) {
+                    Ok(live)
+                        if live.path == snap_identity.worktree_root
+                            && live.ids.first().copied() == Some(snap_identity.worktree_id)
+                            && is_inside_for_deletion(&live, matching_root, ctx.opts) =>
+                    {
+                        Ok(())
+                    }
+                    Ok(live) => Err(GitError::IdentityCheckFailed(format!(
+                        "refusing to remove worktree `{}`: live path `{}` no longer resolves to pinned root and worktree identity (possible directory swap)",
+                        snap_identity.worktree_root.to_string_lossy(),
+                        live.path.to_string_lossy()
+                    ))),
+                    Err(err) => Err(GitError::IdentityCheckFailed(format!(
+                        "refusing to remove worktree `{}`: failed to resolve live path before removal: {err}",
+                        snap_identity.worktree_root.to_string_lossy()
+                    ))),
+                }
             }
             Ok(st) if st.kind != FileKind::Directory => {
                 Err(GitError::IdentityCheckFailed(format!(

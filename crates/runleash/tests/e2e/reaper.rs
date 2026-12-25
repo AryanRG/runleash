@@ -3043,3 +3043,236 @@ fn reaper_m10_pinned_root_descriptor_survives_root_symlink_swap_and_refuses_targ
         );
     }
 }
+
+#[test]
+fn reaper_m10_real_dir_root_swap_repaired_worktree_refused() {
+    use runleash_core::reason::PruneApplyResult;
+    use runleash_core::traits::{GitError, GitInspector, JournalRecordKind, LiveRuns};
+    use runleash_prune::apply::{
+        ApplyFaultPoint, ApplyOptions, FaultAction, apply_plan_with_hooks,
+    };
+    use runleash_prune::git::CliGitInspector;
+    use runleash_prune::scan::{ScanOptions, scan_roots_with_options};
+    use runleash_sys::unix::flock::current_euid;
+    use runleash_sys::unix::safe_fs::UnixSafeFs;
+    use runleash_testkit::fs::FakeJournal;
+
+    #[derive(Default)]
+    struct NoLiveRuns;
+    impl LiveRuns for NoLiveRuns {
+        fn working_directories(&self) -> std::io::Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let handles = runleash_sys::linux::handles::LinuxHandleProbe;
+    #[cfg(target_os = "macos")]
+    let handles = runleash_sys::macos::handles::MacOsHandleProbe;
+
+    // 1. Direct `CliGitInspector::remove_worktree`: after verifying Repo A's `roots/wt1`,
+    //    swap `roots` with a real directory holding a repaired Repo B sentinel worktree at
+    //    `roots/wt1`. Must refuse with `IdentityCheckFailed` and leave the sentinel intact.
+    {
+        let env = TestEnv::new().expect("create test env");
+        let base = fs::canonicalize(env.root_dir()).unwrap();
+        let roots = base.join("roots");
+        let roots_moved = base.join("roots-moved");
+        let outside = base.join("outside");
+        fs::create_dir_all(&roots).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let (_origin_a, main_a) = init_repo_with_origin(&roots);
+        let wt1 = roots.join("wt1");
+        git_cmd(
+            &main_a,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-a",
+                wt1.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        git_cmd(&wt1, &["push", "origin", "feat-a"]);
+
+        let (_origin_b, main_b) = init_repo_with_origin(&outside);
+        let sentinel_wt = outside.join("sentinel-wt");
+        git_cmd(
+            &main_b,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sentinel-b",
+                sentinel_wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        fs::write(sentinel_wt.join("sentinel.txt"), b"direct-repo-b-sentinel").unwrap();
+        git_cmd(&sentinel_wt, &["add", "sentinel.txt"]);
+        git_cmd(&sentinel_wt, &["commit", "-m", "add repo b sentinel"]);
+        git_cmd(&sentinel_wt, &["push", "origin", "sentinel-b"]);
+
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let verified_a = git.verify_identity(&wt1).unwrap();
+        assert!(verified_a.is_linked_worktree);
+
+        // Swap `roots` with a fresh real directory containing Repo B's repaired sentinel worktree.
+        fs::rename(&roots, &roots_moved).unwrap();
+        fs::create_dir(&roots).unwrap();
+        fs::rename(&sentinel_wt, &wt1).unwrap();
+        git_cmd(&main_b, &["worktree", "repair", wt1.to_str().unwrap()]);
+
+        let err = git.remove_worktree(&wt1).unwrap_err();
+        assert!(
+            matches!(err, GitError::IdentityCheckFailed(_)),
+            "expected IdentityCheckFailed when worktree identity changed, got: {err:?}"
+        );
+        assert!(
+            wt1.exists(),
+            "repaired outside sentinel worktree must remain untouched"
+        );
+        assert_eq!(
+            fs::read(wt1.join("sentinel.txt")).unwrap(),
+            b"direct-repo-b-sentinel"
+        );
+    }
+
+    // 2. Full `apply_plan_with_hooks`: at `AfterWorktreeRecord`, rename `roots` -> `roots-moved`,
+    //    create a real directory `roots`, move an outside clean linked sentinel worktree of Repo B
+    //    into `roots/wt1`, and run `git -C <repo_b> worktree repair /base/roots/wt1`.
+    //    Must fail closed with `PruneApplyResult::Failed` and leave the sentinel worktree intact.
+    {
+        let env = TestEnv::new().expect("create test env");
+        let base = fs::canonicalize(env.root_dir()).unwrap();
+        let roots = base.join("roots");
+        let roots_moved = base.join("roots-moved");
+        let outside = base.join("outside");
+        fs::create_dir_all(&roots).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let (_origin_a, main_a) = init_repo_with_origin(&roots);
+        let wt1 = roots.join("wt1");
+        git_cmd(
+            &main_a,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-a",
+                wt1.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        git_cmd(&wt1, &["push", "origin", "feat-a"]);
+
+        let (_origin_b, main_b) = init_repo_with_origin(&outside);
+        let sentinel_wt = outside.join("sentinel-wt");
+        git_cmd(
+            &main_b,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sentinel-b",
+                sentinel_wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        fs::write(sentinel_wt.join("sentinel.txt"), b"outside-repo-b-sentinel").unwrap();
+        git_cmd(&sentinel_wt, &["add", "sentinel.txt"]);
+        git_cmd(&sentinel_wt, &["commit", "-m", "commit repo b sentinel"]);
+        git_cmd(&sentinel_wt, &["push", "origin", "sentinel-b"]);
+
+        let safe_fs = UnixSafeFs;
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let live = NoLiveRuns;
+        let scan_opts = ScanOptions {
+            kinds: vec![ArtifactKind::Worktree],
+            older_than: Duration::ZERO,
+            min_size_bytes: 0,
+            current_uid: current_euid(),
+            ..ScanOptions::default()
+        };
+        let plan = scan_roots_with_options(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&roots),
+            &scan_opts,
+        )
+        .unwrap();
+        assert_eq!(find_item(&plan, &wt1).decision, PruneDecision::Remove);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "e2e-real-dir-root-swap-wt".to_owned(),
+            roots: vec![roots.clone()],
+            scan_options: scan_opts,
+        };
+
+        let roots_for_hook = roots.clone();
+        let moved_for_hook = roots_moved.clone();
+        let sentinel_for_hook = sentinel_wt.clone();
+        let main_b_for_hook = main_b.clone();
+        let mut swapped = false;
+        let mut hook = |pt: ApplyFaultPoint<'_>| {
+            if let ApplyFaultPoint::AfterWorktreeRecord { worktree_root, .. } = pt {
+                swapped = true;
+                fs::rename(&roots_for_hook, &moved_for_hook).unwrap();
+                fs::create_dir(&roots_for_hook).unwrap();
+                fs::rename(&sentinel_for_hook, worktree_root).unwrap();
+                git_cmd(
+                    &main_b_for_hook,
+                    &["worktree", "repair", worktree_root.to_str().unwrap()],
+                );
+            }
+            FaultAction::Continue
+        };
+
+        let out = apply_plan_with_hooks(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            &mut journal,
+            &plan,
+            &apply_opts,
+            &mut hook,
+        )
+        .unwrap();
+
+        assert!(swapped);
+        assert!(out.any_issue);
+        let wt_path_str = wt1.to_string_lossy().into_owned();
+        let wt_res = out
+            .report
+            .items
+            .iter()
+            .find(|i| i.path == wt_path_str)
+            .expect("wt1 item in report");
+        assert_eq!(wt_res.result, Some(PruneApplyResult::Failed));
+        assert!(
+            journal
+                .records
+                .iter()
+                .any(|r| r.kind == JournalRecordKind::Failed),
+            "journal must close with FAILED after refusing real-directory root swap"
+        );
+        assert!(
+            wt1.exists(),
+            "outside sentinel worktree moved into swapped real root must NEVER be deleted"
+        );
+        assert_eq!(
+            fs::read(wt1.join("sentinel.txt")).unwrap(),
+            b"outside-repo-b-sentinel"
+        );
+        assert!(
+            roots_moved.join("wt1").exists(),
+            "original worktree in moved-aside root must also remain untouched"
+        );
+    }
+}
