@@ -63,14 +63,16 @@
     <circle cx="34" cy="19" r="5" fill="#243040"/>
     <circle cx="50" cy="19" r="5" fill="#243040"/>
     <text x="72" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#94A3B8">$ runleash status</text>
-    <rect x="454" y="9" width="68" height="20" rx="10" fill="#0A251D" stroke="#0F513E"/>
-    <circle cx="468" cy="19" r="3.5" fill="#10B981"/>
-    <text x="478" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#10B981">GO</text>
+    <text x="210" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#94A3B8">Illustrative layout</text>
+    <rect x="348" y="9" width="174" height="20" rx="10" fill="#0A251D" stroke="#0F513E"/>
+    <circle cx="361" cy="19" r="3.5" fill="#10B981"/>
+    <text x="372" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="500" fill="#10B981">check --for agent</text>
+    <text x="496" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#10B981">GO</text>
 
     <text x="20" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#64748B">SYSTEM</text>
     <text x="86" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#F1F5F9">pressure: normal</text>
     <text x="228" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">swap: 512 MiB</text>
-    <text x="358" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">disk: 48.2 GiB free</text>
+    <text x="358" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">disk: 48 GiB free</text>
     <line x1="20" y1="78" x2="518" y2="78" stroke="#1B2430" stroke-width="1"/>
 
     <text x="20" y="102" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" letter-spacing="0.8" fill="#64748B">ACTIVE SLOTS (2 OF 2)</text>

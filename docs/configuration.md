@@ -1,6 +1,6 @@
 # Configuration Guide
 
-`runleash` works out of the box with defaults derived from the machine's available memory. You can customize limits, queue slots, prune rules, agent hooks, and receipt retention with TOML configuration files, environment variables, and CLI flags.
+`runleash` derives its defaults from total memory in the smallest visible memory scope. You can customize limits, queue slots, prune rules, agent hooks, and receipt retention with TOML configuration files, environment variables, and CLI flags.
 
 ## Configuration files and precedence
 
@@ -39,15 +39,17 @@ In addition, `[run.env]` in a project file is ignored unless the global file set
 
 By default, `runleash` stores its queue locks, run records, receipts, prune journals, and hook observe logs under `<home>/.local/state/runleash` (mode `0700`, owned by the current user).
 
-Some agent wrappers override `$HOME` per agent. If `runleash` followed `$HOME` or `XDG_STATE_HOME` first, parallel agents would land in separate queues and defeat machine-wide slot coordination. Home discovery therefore uses this order:
+Some wrappers give each agent a different `$HOME`. To keep agents in the same queue, `runleash` ignores `XDG_STATE_HOME` and `XDG_CONFIG_HOME` and prefers the password database over `$HOME`.
 
-1. `RUNLEASH_STATE_DIR` (for the state directory) and `RUNLEASH_CONFIG` (for the global config file). If both are set, no home directory lookup is performed.
-2. `getpwuid_r` for the effective user ID.
-3. On Linux only, `/usr/bin/getent passwd <uid>` executed by absolute path with an empty environment and a 300 ms timeout (handles LDAP, SSSD, and `systemd-homed` users under static musl builds).
-4. `$HOME`, if it is an absolute path to an existing directory. This emits a stderr warning recommending `RUNLEASH_STATE_DIR` and adds `home_from_env` to `degraded` in `check` and `status`.
-5. If none of the above succeed, commands exit with `125` and name `RUNLEASH_STATE_DIR` and `RUNLEASH_CONFIG`. `runleash hook pre-tool-use` stays silent and exits `0`.
+Set `RUNLEASH_STATE_DIR` and explicitly select or disable the global file to resolve both paths without looking up home. Even then, `prune` tries to resolve home to protect it as a scan root. A leading `~` in `prune.keep`, `prune.consumer_roots`, or `run.tmp_root` can also trigger a lookup.
 
-`XDG_STATE_HOME` and `XDG_CONFIG_HOME` are not used. A leading `~` in configuration paths (`prune.keep`, `prune.consumer_roots`, `run.tmp_root`) expands against the resolved home directory from the order above, not raw `$HOME`.
+When needed, home lookup proceeds in this order.
+
+1. `getpwuid_r` for the effective user ID.
+2. On Linux only, `/usr/bin/getent passwd <uid>` with an empty environment and a 300 ms timeout.
+3. `$HOME`, if it is an absolute path to an existing directory. Falling back to this value for the default paths produces a warning and adds `home_from_env` to `degraded` in `check` and `status`.
+
+If home is unavailable and only `RUNLEASH_STATE_DIR` is set, path resolution continues without a global configuration file and issues a warning. If the state directory also needs home, resolution fails with exit `125`. The fail-open `runleash hook pre-tool-use` still exits `0`.
 
 ## Policy ceilings (`[policy]`)
 
@@ -83,11 +85,11 @@ Defaults for `slots.count`, `run.memory`, `policy.max_memory`, and `check.max_ag
 | 32 GiB | `4` | `4GiB` | `16GiB` |
 | 64 GiB | `4` | `8GiB` | `32GiB` |
 
-Formulas:
+The following formulas use total RAM in bytes or GiB as indicated. Rounding goes to the nearest integer, with ties rounded up.
 
-- `slots.count = clamp(round(RAM_GiB / 8), 1, 4)` (nearest whole number, so 15.5 GiB yields 2 slots).
-- `run.memory = (RAM * 0.5) / slots.count`.
-- `policy.max_memory = RAM * 0.75`.
+- `slots.count = clamp(round(round(RAM_GiB) / 8), 1, 4)`. For example, 11.5 GiB rounds to 12 GiB, then 1.5 rounds to two slots.
+- `run.memory = floor(RAM_bytes / 2 / default_slots)`. The default uses the machine-derived slot count before overrides. Changing only `slots.count` leaves the per-run memory cap unchanged.
+- `policy.max_memory = floor(RAM_bytes / 4) * 3`.
 - `check.max_agents = max(2, round(RAM_GiB / 2))`.
 
 ## Complete global configuration reference
@@ -97,14 +99,14 @@ Formulas:
 version = 1
 
 [slots]
-count = 2                    # default: clamp(round(RAM_GiB / 8), 1, 4)
+count = 2                    # default: clamp(round(round(RAM_GiB) / 8), 1, 4)
 
 [run]
-memory = "4GiB"              # default: (RAM * 0.5) / slots.count
+memory = "4GiB"              # default: half of RAM divided by the machine-derived slot count
 timeout = "30m"              # wall-clock limit after workload start (capped by policy.max_timeout; "0" is rejected in global config/env/CLI)
 queue_timeout = "30m"        # max wait in slot queue; "0" tries once
 disk_floor = "10GiB"         # min free space on cwd, tmp_root, and state_dir volumes
-log_cap = "64MiB"            # max output.log size
+log_cap = "64MiB"            # initial log limit, before any truncation marker and tail
 on_log_cap = "truncate"      # "truncate" or "kill"
 threads = "auto"             # integer N, "auto", or "off"
 output = "both"              # "stream", "log", or "both"
@@ -174,15 +176,15 @@ keep = ["fixtures/venv"]
 - `timeout`: monotonic wall-clock timeout after the workload starts (pauses during system sleep). Because `policy.max_timeout` must be positive (`> 0`), `run.timeout = "0"` (unlimited) is always clamped to `policy.max_timeout` in a project file or rejected with exit `2` in a global file, environment variable, or CLI flag.
 - `queue_timeout`: maximum time to wait for a slot and capacity. `"0"` fails immediately with exit `75` if no slot or capacity is available.
 - `disk_floor`: minimum free space for the current user (`f_bavail`) on the volumes hosting the working directory, temp root, and state directory. Below floor fails immediately with exit `122`.
-- `log_cap` and `on_log_cap`: caps `<state>/runs/<run_id>/output.log`. `"truncate"` stops appending at the cap, buffers the final 256 KiB in memory, and appends that tail with a truncation marker at exit while continuing to stream to the caller. `"kill"` stops the workload with exit `123` (`LOG_CAP`).
+- `log_cap` limits the initial portion of `<state>/runs/<run_id>/output.log`. With `on_log_cap = "truncate"`, the relay buffers up to the last 256 KiB of overflow and appends it after a truncation marker at exit. The final file can exceed the cap by the marker and tail. Streaming continues when enabled. With `"kill"`, reaching the cap when logging is enabled stops the workload with exit `123` (`LOG_CAP`).
 - `threads`: controls automatic environment thread caps for two variable groups (existing valid lower values are preserved; higher or invalid values are lowered; `[run.env]` and `--env` always win):
   - Numeric libraries (`1` in `auto` mode): `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `BLIS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`.
   - Runtimes and build tools (`max(1, available_cpus / slots)` in `auto` mode): `RAYON_NUM_THREADS`, `POLARS_MAX_THREADS`, `GOMAXPROCS`, `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `PYTEST_XDIST_AUTO_NUM_WORKERS`, `VITEST_MAX_WORKERS`.
-  - Setting an integer `N` sets both groups to `N`. `"off"` leaves all thread variables untouched.
+  - An integer `N` caps both groups at `N`, preserving smaller positive values. `"off"` disables automatic thread caps.
 - `output`: `"stream"` (caller only), `"log"` (file only), or `"both"`. `--json` implies `"log"`.
-- `sample_interval`: steady-state sampling cadence after the first second (the first second, memory above 70% of the cap, or rapid growth toward the cap within 1 second uses 100 ms).
+- `sample_interval` sets the steady-state cadence from `50ms` to `5s` inclusive (default `500ms`). The adaptive sampler uses `min(sample_interval, 100ms)` during the first second, above 70% of the cap, or when projected growth would reach the cap within one second.
 - `tmp_root`: `"auto"` picks `/private/tmp` on macOS, or the first writable non-`tmpfs`/non-`ramfs` directory among `/tmp` and `/var/tmp` on Linux (falling back to writable `/tmp` with a `TMP_IN_MEMORY` warning). Any configured path that leaves fewer than 60 bytes for a Unix domain socket name inside `sun_path` (104 bytes) is rejected as a config error.
-- `[run.grace]`: durations for the `SIGINT` -> `SIGTERM` + `SIGCONT` -> `SIGKILL` reap sequence.
+- `[run.grace]` sets the waits for `SIGINT`, `SIGTERM` + `SIGCONT`, then `SIGKILL`. Each step allows at most `60s`.
 - `[run.env]`: key/value map injected into the workload environment.
 
 ### `[check]`
@@ -232,7 +234,9 @@ Retention runs at most once per hour, deleting oldest finished runs first, and n
 
 ## CLI flags summary
 
-Global flags (accepted on every subcommand): `--config PATH`, `--no-global-config`, `--no-project-config`, `--color auto|always|never`, `-q/--quiet`, `-v/--verbose`, `--version`, `--help`.
+Use `runleash --version` at the top level. The version flag does not propagate to subcommands. Use `--help` to inspect a command's options.
+
+The CLI declares `--config PATH`, `--no-global-config`, `--no-project-config`, `--color auto|always|never`, `-q/--quiet`, and `-v/--verbose` as global flags.
 
 - `runleash run`: `--memory`, `--timeout`, `--queue-timeout`, `--disk-floor`, `--log-cap`, `--on-log-cap`, `--threads`, `--cwd`, `--output`, `--receipt`, `--label`, `--shell[=PATH]`, `--env KEY=VALUE` (repeatable), `--keep-tmp`, `--json`.
 - `runleash check`: `--for agent|run`, `--json`.

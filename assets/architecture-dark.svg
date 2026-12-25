@@ -18,10 +18,10 @@
         <g>
           <rect x="275" y="92" width="196" height="168" rx="12" fill="#141B24" stroke="#154E6B" stroke-width="1.4"/>
           <rect x="275" y="92" width="196" height="4" rx="2" fill="#38BDF8"/>
-          <text x="291" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#38BDF8">02  PRE-TOOL HOOK</text>
-          <text x="291" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">runleash hook</text>
+          <text x="291" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#38BDF8">02  RUNLEASH HOOK</text>
+          <text x="291" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">pre-tool-use</text>
           <line x1="291" y1="164" x2="455" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="291" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Steers heavy cmds</text><text x="291" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Always exits 0</text><text x="291" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Fail-open, no allow</text>
+          <text x="291" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Steers heavy commands</text><text x="291" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Always exits 0</text><text x="291" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Fail-open, no allow</text>
         </g>
             <line x1="476" y1="176" x2="492" y2="176" stroke="#64748B" stroke-width="1.8"/>
             <polygon points="496,176 489,171.5 489,180.5" fill="#64748B"/>
@@ -31,7 +31,7 @@
           <text x="518" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#F59E0B">03  FIFO QUEUE</text>
           <text x="518" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">flock + pressure</text>
           <line x1="518" y1="164" x2="682" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="518" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Shared slot locks</text><text x="518" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">check: GO / HOLD</text><text x="518" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Disk &amp; swap floor</text>
+          <text x="518" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Shared slot locks</text><text x="518" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">check: GO / HOLD</text><text x="518" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Disk floor, swap limit</text>
         </g>
             <line x1="703" y1="176" x2="719" y2="176" stroke="#64748B" stroke-width="1.8"/>
             <polygon points="723,176 716,171.5 716,180.5" fill="#64748B"/>
@@ -41,7 +41,7 @@
           <text x="745" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#F43F5E">04  SUPERVISOR</text>
           <text x="745" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Guardian + Caps</text>
           <line x1="745" y1="164" x2="909" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="745" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">setsid + TMPDIR</text><text x="745" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">500ms tree sampler</text><text x="745" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Reaps tracked tree</text>
+          <text x="745" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">setsid + TMPDIR</text><text x="745" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Adaptive sampler</text><text x="745" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Reaps tracked tree</text>
         </g>
             <line x1="930" y1="176" x2="946" y2="176" stroke="#64748B" stroke-width="1.8"/>
             <polygon points="950,176 943,171.5 943,180.5" fill="#64748B"/>
@@ -59,5 +59,5 @@
   <rect x="642" y="284" width="144" height="22" rx="6" fill="#0B0F14"/>
   <text x="714" y="299" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#F59E0B">slot released -&gt; next</text>
 
-  <text x="48" y="324" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#64748B">Zero background daemon  |  Kernel-released flock locks  |  Crash-safe recovery on next invocation</text>
+  <text x="48" y="324" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#64748B">Zero background daemon  |  Kernel-released flock locks  |  Prune recovery on next apply</text>
 </svg>

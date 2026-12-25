@@ -90,7 +90,7 @@ Some agents execute `PreToolUse` hooks outside the sandbox used for shell tool c
 `runleash hook print-config` prints the two directories that the agent's shell sandbox must allow for writing:
 
 1. **State directory**: `~/.local/state/runleash` (or `RUNLEASH_STATE_DIR`).
-2. **Resolved temp root**: `/private/tmp` on macOS, or `/tmp` (or `/var/tmp` if `/tmp` is `tmpfs`/`ramfs`) on Linux.
+2. **Resolved temp root**: explicitly configured `run.tmp_root`, or the automatic OS default (`/private/tmp` on macOS; `/tmp` or `/var/tmp` when `/tmp` is `tmpfs`/`ramfs` on Linux).
 
 ### macOS (Seatbelt) and Linux (Landlock)
 
@@ -126,10 +126,16 @@ The classifier uses a minimal, non-evaluating shell lexer covering quotes, escap
 1. **Split** the command string into simple commands.
 2. **Strip** leading `NAME=value` assignments and transparent prefixes (with their known options) until none remain. If a prefix uses an unknown option, the simple command is treated as light.
 3. **Check `runleash`**: any simple command whose program basename after stripping is `runleash` is treated as light, so wrapped `runleash run --shell -- '...'` calls never loop.
-4. **Apply overrides and exclusions**: `never_heavy` always wins (checked both before and after prefix stripping). Universal light flags (`--help`, `-h`, `--version`, and `--watch*`) apply to every command. Tool-specific exclusions handle `-V` (`pytest`, `tox`, `nox`, `mypy`, `command -V`), `-v` (`tsc`, `eslint`, `make`/`gmake`, `mvn`/`mvnw`, `gradle`/`gradlew`, `command -v`), bare `watch` subcommands/targets (`vitest watch`, `webpack watch`, `turbo run watch`, `nx`, and JS package-manager scripts), and dry-run/query flags (`make -n`/`-q`, `ninja -n`/`-t`, `gradle --dry-run`/`-m`).
+4. **Apply overrides and exclusions.** `never_heavy` wins both before and after prefix stripping. Before the first `--`, the flags `--help`, `-h`, and `--version` make a command light. The watch forms `--watch`, `--watch=<value>`, `--watchAll`, `--watch-all`, `--watch-files`, and `--watch-stdin` also count after `--`, as in `npm test -- --watch`.
 5. **Match** against the built-in heavy list and `hook.extra_heavy`. If **any** simple command in a compound command is heavy (for example `runleash check && cargo test`), the whole command is heavy.
 
 Heredoc bodies, command substitutions (`$(...)`, `` `...` ``), process substitutions, and unbalanced quotes are not analyzed. If a match would depend on them, the hook stays silent.
+
+Built-in rules also recognize tool-specific exclusions.
+
+- The classifier treats `-w` as a watch flag for Jest, Vitest, `tsc`, webpack, and `vite build`. Watch targets such as `vitest watch`, `webpack watch`, `turbo run watch`, and `nx run-many --target=watch` are light.
+- Version and lookup exclusions include `-V` for `pytest`, `tox`, `nox`, and `mypy`, `-v` for `tsc`, `eslint`, `make`/`gmake`, `mvn`/`mvnw`, and `gradle`/`gradlew`, and both `command -v` and `command -V`.
+- Dry runs and queries include `make -n` or `-q`, `ninja -n` or `-t`, and `gradle --dry-run` or `-m`.
 
 ### Transparent prefixes
 
@@ -150,10 +156,12 @@ Programs are matched by basename, so `/usr/bin/env` and `.venv/bin/python3.12` m
 ### Built-in heavy commands
 
 - **Rust**: `cargo build|test|check|clippy|doc|bench|nextest`
-- **JavaScript / TypeScript**: `npm|pnpm|yarn|bun` with `test` or `run <script>` where `<script>` is `test`, `build`, `lint`, `typecheck`, or `check` (including colon/hyphen suffixes such as `test:unit`); plus `jest`, `vitest`, `playwright test`, `cypress run`, `tsc`, `eslint`, `webpack`, `next build`, `vite build`, `turbo run`, `nx run-many`, `node --test`
+- **Package scripts.** `npm`, `pnpm`, `yarn`, and `bun` match `test`, `run <script>`, and `run-script <script>`. The classifier also recognizes direct scripts such as `pnpm lint` and `yarn build`, plus `bun build`. Script names match `test`, `build`, `lint`, `typecheck`, or `check`, optionally followed by a suffix separated by `:`, `-`, `_`, or `.`. A segment equal to `watch`, `dev`, `serve`, `preview`, or `start` excludes the script. For example, `test:unit` is heavy and `test:unit:watch` is light.
+- **JavaScript / TypeScript tools.** The classifier recognizes `jest`, `vitest`, `playwright test`, `cypress run`, `tsc`, `eslint`, `webpack`, `next build`, `vite build`, `turbo run` with heavy tasks, `nx run-many`, and `node --test`.
 - **Python**: `pytest`, `tox`, `nox`, `mypy`
 - **Go / C++ / Bazel**: `go build|test|vet`, `cmake --build`, `bazel build|test`
-- **Make / Ninja / JVM**: `make` and `gmake` with no target or with targets matching `all`, `build`, `test`, `tests`, `check`, `lint`, `typecheck`, `bench`, `coverage`, `ci` (including suffixes such as `test-unit`); `ninja`, `mvn`, `gradle`, and `./gradlew` unless every target/goal is one of `clean`, `help`, `tasks`, `dependencies`, `projects`, `properties`
+- **Make.** `make` and `gmake` match with no target or a target named `all`, `build`, `test`, `tests`, `check`, `lint`, `typecheck`, `bench`, `coverage`, or `ci`. The same four suffix separators apply. The segments `watch`, `dev`, `serve`, `clean`, `help`, `fmt`, and `format` exclude that target.
+- **Ninja and JVM tools.** `ninja`, `mvn`, `mvnw`, `gradle`, and `gradlew` match with no goals or when any goal falls outside `clean`, `help`, `tasks`, `dependencies`, `projects`, and `properties`.
 
 ### Customizing with `extra_heavy` and `never_heavy`
 
@@ -177,8 +185,8 @@ Implementation safeguards:
 
 1. `main` inspects raw `argv` **before** invoking `clap`, routing any `hook` subcommand other than `print-config` / `-h` / `--help` directly to the fail-open hook handler.
 2. A watchdog thread starts immediately and terminates the process with `_exit(0)` after 1 second (plus up to 250 ms once writing stdout has started) so a blocked stdin or stalled NFS config read can never hang the agent.
-3. `SIGPIPE` is ignored, execution is wrapped in `panic::catch_unwind` (the release profile keeps `panic = "unwind"`), and responses larger than 8 KiB are suppressed so stdout writes never block on a full pipe buffer.
-4. Before emitting a `deny` decision, the hook verifies (without creating directories) that the state directory (or its nearest existing ancestor) is owned by the current user and writable. If not, it stays silent so the agent is never trapped in a loop.
+3. The hook ignores `SIGPIPE` and wraps execution in `panic::catch_unwind`. It suppresses responses larger than 8 KiB. The watchdog bounds the wait if a stdout write blocks.
+4. Before emitting `deny`, the hook checks the state path without creating directories. An existing directory must belong to the effective user and grant the owner write and search permissions. For a missing directory, the nearest existing ancestor must be a writable, searchable directory. If the check fails, the hook stays silent.
 
 ## Agent tool timeouts
 
@@ -191,7 +199,10 @@ For coding agents that do not support `PreToolUse` hooks, add this guidance to t
 ```text
 Run test suites, builds, linters over the whole project and type checks with `runleash run -- COMMAND`.
 It may print "waiting for a slot". That is normal: do not cancel it or start it again.
-Exit 75 means it never started, so retry later. Exits 121 to 124 are resource limits, not test failures.
+For exit 75 or 121 to 124, check outcome and reason in the run receipt before classifying the result.
+Use runleash run --json -- COMMAND to capture a receipt even when a command never starts.
+Retry later for not_started with QUEUE_TIMEOUT or CAPACITY_HOLD. Check DISK_FLOOR before retrying.
+An outcome of limit identifies a resource limit. A failed workload can return the same exit codes.
 ```
 
 ## Verified hook protocol details
