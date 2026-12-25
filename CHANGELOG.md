@@ -4,14 +4,14 @@ All notable changes to `runleash` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-26
 
 Initial v0.1.0 release of `runleash`, a single-binary CLI for macOS (13+) and Linux (5.4+) that governs heavy commands from parallel coding agents and safely removes leftover build artifacts.
 
 ### Added
 
 - **`runleash run`**:
-  - Cross-process FIFO slot queue using `flock` locks in `<state>/slots/` with `--queue-timeout`. A nested run reuses the enclosing slot and outer limits (validating config before ignoring nested limit flags) and rejects nested `--json`.
+  - Cross-process FIFO slot queue using `flock` locks in `<state>/slots/` with `--queue-timeout`. A nested run reuses the enclosing slot and outer limits, ignores nested limit flags, and rejects nested `--json`.
   - Physical memory cap enforcement (`ri_phys_footprint` and `ri_lifetime_max_phys_footprint` on macOS; `smaps_rollup` `Pss_Anon + Pss_Shmem + SwapPss` on Linux) with adaptive sampling.
   - Wall-clock timeout (`--timeout`), disk-space floor (`--disk-floor`), output log cap (`--log-cap` with `truncate` or `kill`), thread-count environment caps (`--threads`), and private short-path `TMPDIR` lifecycle cleanup.
   - Isolated process session (`setsid`), identity-verified (PID and start time) graceful-to-hard reap sequence (`SIGINT` -> `SIGTERM` + `SIGCONT` -> `SIGKILL`), guardian-backed orphan cleanup when the supervisor dies unexpectedly, and stale leftover recovery.
@@ -34,4 +34,4 @@ Initial v0.1.0 release of `runleash`, a single-binary CLI for macOS (13+) and Li
   - Prebuilt release workflow for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl` with `SHA256SUMS` and build provenance attestations.
   - Crates.io publishing workflow in dependency order (`runleash-core`, `runleash-sys`, `runleash-governor`, `runleash-prune`, `runleash-hook`, `runleash`).
   - `deny.toml` and scheduled `cargo-deny` audit workflow.
-  - User documentation (`docs/configuration.md`, `docs/agents.md`, `docs/prune-safety.md`, `docs/limitations.md`) and measured Linux x86_64 VM binary size (`4.78 MB` stripped) and runtime overhead budgets.
+  - User documentation (`docs/configuration.md`, `docs/agents.md`, `docs/prune-safety.md`, `docs/limitations.md`), curated presets and Colab playground (`examples/`), and measured Linux x86_64 VM binary size (`4.78 MB` stripped) and runtime overhead budgets.
