@@ -101,7 +101,9 @@ pub fn execute(cli: &Cli, args: &RunArgs) -> i32 {
         }
         Ok(NestedMode::StaleLeftover { run_id, reason }) => {
             emit_startup_warnings(cli, args, &paths.warnings);
-            emit_error(format_args!("refusing to start inside dead run `{run_id}` ({reason})"));
+            emit_error(format_args!(
+                "refusing to start inside dead run `{run_id}` ({reason})"
+            ));
             return exit_code::INTERNAL;
         }
         Ok(NestedMode::ReexecLoop { run_id }) => {
@@ -659,7 +661,9 @@ fn reexec_without_stale_marker() -> i32 {
 
     let err = cmd.exec();
     let name = exe.display();
-    emit_error(format_args!("failed to re-exec `{name}` with clean environment: {err}"));
+    emit_error(format_args!(
+        "failed to re-exec `{name}` with clean environment: {err}"
+    ));
     exit_code::INTERNAL
 }
 
