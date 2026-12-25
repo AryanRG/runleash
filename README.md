@@ -1,16 +1,54 @@
-# runleash
+<div align="center">
 
-**Run many coding agents on one laptop without freezing it.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/hero-light.svg">
+  <img alt="runleash: Local resource governor and safe workspace reaper for parallel coding agents" src="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/hero-light.svg" width="100%">
+</picture>
+
+<br>
+
+[![CI](https://github.com/AryanRG/runleash/actions/workflows/ci.yml/badge.svg)](https://github.com/AryanRG/runleash/actions/workflows/ci.yml)
+[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Platform: macOS & Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-0F172A?style=flat-square)](#install)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-10B981?style=flat-square)](#license)
+[![Zero Telemetry](https://img.shields.io/badge/telemetry-none-38BDF8?style=flat-square)](#limits-and-non-goals)
+
+**[Quickstart](#quickstart) · [Architecture](#architecture) · [Live Walkthrough](#concurrent-runs-in-action) · [Install](#install) · [Agent Hooks](#agent-hook-setup) · [Benchmarks](#measured-performance-and-binary-size) · [Docs](#documentation)**
+
+</div>
+
+---
+
+Coding agents are cheap while they type. They get expensive when four of them launch `cargo test`, `pytest`, and `npm test` at the same time on one laptop.
+
+**`runleash`** gives heavy commands a shared FIFO slot queue, a sampled process-tree memory cap, a wall-clock timeout, guardian process-tree reaping, and atomic run receipts. It also finds `.venv`, `node_modules`, `target/`, and Git worktrees left behind by finished tasks, and deletes only what it can prove is regenerable, unused, and pushed.
+
+One static Rust binary. macOS and Linux. No daemon, no account, no telemetry.
+
+## Quickstart
 
 ```sh
-runleash run -- cargo test       # waits for a slot, then runs under limits
-runleash check                   # GO or HOLD: is there room for more work?
-runleash prune ~/code            # what could be deleted safely (dry run)
+runleash run -- cargo test       # waits for a slot, then runs under memory & time caps
+runleash check                   # GO or HOLD: is there headroom for another heavy run?
+runleash status                  # live slots, queued waiters, memory, swap, and disk
+runleash prune ~/code            # inspect safe-to-delete build caches and worktrees (dry run)
 ```
 
-Agents are cheap while they type. They get expensive when four of them run the test suite at once. `runleash` gives heavy commands a shared queue, a memory cap, a timeout and guaranteed cleanup. It also finds the `.venv`, `node_modules`, `target/` and worktrees that finished tasks left behind, and deletes only what it can show is regenerable, unused and pushed.
+| Capability | What `runleash` enforces |
+| --- | --- |
+| **Shared FIFO Queue** | Kernel-released `flock` slot locks serialize heavy builds across shells and agents with zero background daemon. |
+| **Tree Limits & Reaping** | Runs workloads in an isolated session (`setsid`) with a private `TMPDIR`, 500 ms tree memory sampler, timeout, disk floor, and guardian reaping. |
+| **Agent Hooks** | Fail-open `PreToolUse` hook for Claude Code and Codex steers unwrapped heavy commands into `runleash run`. Always exits `0` and never emits `allow`. |
+| **Verified Prune (`P1` to `P5`)** | Descriptor-based `SafeFs` deletion, hardened Git worktree checks with rescue refs, and a 7-edge dependency graph before removing a single byte. |
 
-One binary. macOS and Linux. No daemon, no account, no telemetry.
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/architecture-light.svg">
+  <img alt="runleash execution, guardian reaping, and workspace pruning architecture" src="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/architecture-light.svg" width="100%">
+</picture>
 
 ## Concurrent runs in action
 
@@ -23,7 +61,7 @@ $ runleash run --memory 4GiB -- cargo test
 runleash: stopped: MEMORY_CAP. The process tree reached 4.2 GiB (cap 4.0 GiB) after 14s.
 runleash: this is a resource limit, not a test failure. Lower the worker count or run fewer tests, then retry.
 runleash: receipt: ~/.local/state/runleash/runs/20260410T142201Z-a8c3f1/receipt.json
-# exits 121 after reaping the entire process tree and private TMPDIR
+# exits 121 after reaping the tracked process tree and private TMPDIR
 
 # Terminal 2 (agent B, acquires slot 1)
 $ runleash run -- pytest
@@ -45,6 +83,23 @@ ACTIVE (2 of 2 slots)
 WAITING (1)
   1       01JFW3Q7  npm test          8s              ~/code/web
 ```
+
+## Measured performance and binary size
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/benchmarks-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/benchmarks-light.svg">
+  <img alt="runleash v0.1 measured performance versus release budgets on Linux x86_64 VM" src="https://raw.githubusercontent.com/AryanRG/runleash/main/assets/benchmarks-light.svg" width="100%">
+</picture>
+
+Section 2.4 of [docs/design.md](docs/design.md) sets quantitative release budgets for v0.1. Measurements above and below are from a **Linux x86_64 VM** (Ubuntu 24.04, kernel `6.18.65`, release build without `test-hooks`); macOS binary sizes and release smoke results are recorded in the GitHub release notes.
+
+| Metric | v0.1 budget | Measured (Linux x86_64 VM) | Headroom |
+| --- | --- | --- | --- |
+| Stripped release binary size | `< 6 MB` | `4.78 MB` (`4,782,600` bytes; `5.64 MB` unstripped) | `-20.3%` |
+| `runleash run -- true` median overhead (`tmpfs`) | `<= 100 ms` | `45.46 ms` | `-54.5%` |
+| `runleash run -- true` median overhead (`overlayfs`) | `<= 100 ms` | `70.45 ms` | `-29.6%` |
+| 20-process tree sampling CPU at 500 ms | `< 2%` of 1 core | `1.58%` of 1 core | `-21.0%` |
 
 ## Install
 
@@ -71,19 +126,11 @@ install -m 0755 runleash ~/.local/bin/runleash
 
 ### Cargo (MSRV 1.85)
 
+v0.1 release binaries are not Apple-notarized, so `cargo install` is recommended on macOS (a Homebrew tap formula is planned):
+
 ```sh
 cargo install runleash
 ```
-
-### Homebrew (macOS)
-
-v0.1 release binaries are not Apple-notarized, so Homebrew or `cargo install` is recommended on macOS:
-
-```sh
-brew install AryanRG/tap/runleash
-```
-
-(The Homebrew tap formula is published alongside `v0.1.0`.)
 
 ## Configuration
 
@@ -105,13 +152,11 @@ older_than = "7d"
 consumer_roots = ["~/code"]
 ```
 
-Inspect effective settings and where each value came from with `runleash config show` and `runleash config validate`.
+Inspect effective settings and provenance with `runleash config show` and `runleash config validate`.
 
 ## Agent hook setup
 
 `runleash hook` integrates with Claude Code and Codex `PreToolUse` hooks to steer unwrapped heavy commands (such as `cargo test`, `pytest`, or `npm test`) into `runleash run`. The hook always exits `0`, fails open on errors, and never emits `allow`.
-
-Print the exact JSON snippet with a stable binary path and sandbox write allowlist:
 
 ```sh
 runleash hook print-config --agent claude
@@ -120,35 +165,27 @@ runleash hook print-config --agent codex
 
 Paste the snippet into `~/.claude/settings.json` (Claude Code) or `~/.codex/hooks.json` (Codex). See [docs/agents.md](docs/agents.md) for `steer` vs `observe` modes and Seatbelt/Landlock writable-path setup.
 
-## Measured performance and binary size
+## Limits and non-goals
 
-Section 2.4 of [docs/design.md](docs/design.md) sets quantitative release budgets for v0.1. Measurements below are from a **Linux x86_64 VM** (Ubuntu 24.04, kernel `6.18.65`, release build without `test-hooks`); macOS binary sizes and runtime overheads are measured on macOS release runners and recorded in the release notes.
-
-| Metric | v0.1 budget | Measured (Linux x86_64 VM) |
-| --- | --- | --- |
-| Stripped release binary size | `< 6 MB` | `4.78 MB` (`4,782,600` bytes; `5.64 MB` unstripped) |
-| `runleash run -- true` median overhead | `<= 100 ms` | `70.45 ms` on overlayfs (`45.46 ms` on `tmpfs`) |
-| 20-process tree sampling CPU at 500 ms | `< 2%` of 1 core | `1.58%` of 1 core |
-
-## Documentation
-
-- [docs/configuration.md](docs/configuration.md): full configuration reference, precedence, `[policy]` ceilings, and state directory layout
-- [docs/agents.md](docs/agents.md): Claude Code and Codex `PreToolUse` hook setup, modes, and sandbox allowlists
-- [docs/prune-safety.md](docs/prune-safety.md): `prune` invariants P1 to P5, artifact signatures, 7-edge dependency graph, hardened Git checks, and worktree rescue refs
-- [docs/limitations.md](docs/limitations.md): architectural limits, build-tool daemon caveats, and detailed measurements
-- [docs/design.md](docs/design.md): complete v0.1 architecture and design specification
-- [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)
-
-## Limits of this tool
-
-- The memory cap is enforced by sampling. A process can exceed it briefly between samples.
-- `runleash` is not a sandbox and does not contain hostile code.
-- Only commands started through `runleash` are governed.
-- On macOS, a process that detaches itself completely within one sampling interval can escape cleanup (see [docs/limitations.md](docs/limitations.md)).
+- **Sampled memory enforcement:** the memory cap is checked on a sampling interval, so a fast allocator can briefly exceed the cap between samples.
+- **Not a sandbox:** `runleash` governs cooperative workloads and does not contain hostile code.
+- **Opt-in execution:** only commands started through `runleash` (or steered by `runleash hook`) are governed.
+- **macOS detached escapees:** on macOS, a child process that completely detaches itself (new session, closed inherited pipes, scrubbed environment) within one sampling interval can escape cleanup (see [docs/limitations.md](docs/limitations.md)).
 
 ## Related tools
 
 `runleash` builds on ideas from earlier tools in this space, including `heavy-gate` and `agent-throttle`, combining slot-based heavy-command queueing with process-tree memory caps, guardian reaping, agent hooks, and safe workspace pruning in one binary.
+
+## Documentation
+
+| Guide | Covers |
+| --- | --- |
+| [docs/configuration.md](docs/configuration.md) | Configuration reference, precedence, `[policy]` ceilings, and state layout |
+| [docs/agents.md](docs/agents.md) | Claude Code and Codex `PreToolUse` hooks, `steer` vs `observe`, and sandbox allowlists |
+| [docs/prune-safety.md](docs/prune-safety.md) | Invariants `P1` to `P5`, artifact signatures, 7-edge dependency graph, Git checks, and rescue refs |
+| [docs/limitations.md](docs/limitations.md) | Architectural limits, build-tool daemon caveats, and detailed VM measurements |
+| [docs/design.md](docs/design.md) | Complete v0.1 architecture and design specification |
+| Project docs | [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) |
 
 ## License
 

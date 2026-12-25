@@ -154,22 +154,22 @@ jobs:
           fi
 
           if [ "$KIND" = "linux-musl" ] && command -v docker >/dev/null 2>&1; then
-            docker run --rm --user 65432:65432 \
+            check_out=$(docker run --rm --user 65432:65432 \
               -e HOME=/tmp \
               -v "${BIN}:/usr/local/bin/runleash:ro" \
               alpine:3.21 \
               sh -eu -c '
-                runleash --version
+                runleash --version >&2
                 check_rc=0
                 check_out=$(runleash --no-project-config check --json) || check_rc=$?
                 if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
                   echo "error: unmapped-UID check --json exited with ${check_rc}" >&2
                   exit 1
                 fi
-                echo "$check_out" | grep -Fq "\"schema\":\"runleash.check/v1\""
-                echo "$check_out" | grep -Fq "\"home_from_env\""
-                runleash --no-project-config run -- true
-              '
+                printf "%s\n" "$check_out"
+                runleash --no-project-config run -- true >&2
+              ')
+            jq -e '.schema == "runleash.check/v1" and ((.warnings // []) | index("home_from_env") != null)' <<<"$check_out" >/dev/null
             echo "unmapped_uid_smoke=pass" >> "dist/meta-${TARGET}.txt"
           fi
 
