@@ -1477,19 +1477,20 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     }
 
     // 5. Owning project resolution + manifest/lockfile mtimes for `last_activity` & `RECENT`.
-    let base_owner_resolved = cand.owning_project.as_ref().and_then(|path| {
-        match fs.resolve(path) {
-            Ok(resolved) => Some(resolved),
-            Err(err) => {
-                push_reason(
-                    &mut reasons,
-                    PruneReason::CheckFailed,
-                    format!("failed to resolve project {}: {err}", path.display()),
-                );
-                None
-            }
-        }
-    });
+    let base_owner_resolved =
+        cand.owning_project
+            .as_ref()
+            .and_then(|path| match fs.resolve(path) {
+                Ok(resolved) => Some(resolved),
+                Err(err) => {
+                    push_reason(
+                        &mut reasons,
+                        PruneReason::CheckFailed,
+                        format!("failed to resolve project {}: {err}", path.display()),
+                    );
+                    None
+                }
+            });
     let widest_enclosing = base_owner_resolved.as_ref().and_then(|base| {
         seen_ok_repos
             .values()
@@ -1626,7 +1627,13 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
         }
     };
 
-    check_outer_worktree_indexes(fs, git, &resolved.path, ctx.options.current_uid, &mut reasons);
+    check_outer_worktree_indexes(
+        fs,
+        git,
+        &resolved.path,
+        ctx.options.current_uid,
+        &mut reasons,
+    );
 
     // 1. Path & ownership & mount & nested-repo checks.
     let mut dir_docs = Vec::new();
@@ -2685,7 +2692,10 @@ pub(crate) fn checked_repositories<'a, F: SafeFs>(
             push_reason(
                 reasons,
                 PruneReason::CheckFailed,
-                format!("enclosing repository `{}` failed check: {message}", root.display()),
+                format!(
+                    "enclosing repository `{}` failed check: {message}",
+                    root.display()
+                ),
             );
         }
     }
@@ -2733,7 +2743,10 @@ pub(crate) fn check_tracked_files<G: GitInspector>(
         Ok(true) => push_reason(
             reasons,
             PruneReason::TrackedFiles,
-            format!("repository `{}` tracks files inside this directory", root.display()),
+            format!(
+                "repository `{}` tracks files inside this directory",
+                root.display()
+            ),
         ),
         Ok(false) => {}
         Err(err) => push_reason(

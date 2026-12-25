@@ -145,7 +145,10 @@ fn read_signal<F: SafeFs>(fs: &F, path: &Path) -> io::Result<Option<(FileId, i12
     match stat_path_entry(fs, path) {
         Ok(st) => Ok(Some((st.id, st.mtime_ns))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(io::Error::other(format!("checking {}: {err}", path.display()))),
+        Err(err) => Err(io::Error::other(format!(
+            "checking {}: {err}",
+            path.display()
+        ))),
     }
 }
 

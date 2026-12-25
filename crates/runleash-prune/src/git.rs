@@ -412,6 +412,33 @@ impl<F: SafeFs> CliGitInspector<F> {
         Ok((reflog_tips, worktree_refs))
     }
 
+    /// Git's icase uses byte comparisons. For non-ASCII components let the
+    /// filesystem decide whether an index prefix denotes the same directory.
+    fn index_has_directory_alias(
+        &self,
+        root: &Path,
+        relative: &Path,
+        index: &[u8],
+    ) -> Result<bool, GitError> {
+        let target_path = root.join(relative);
+        let target = self.fs.open_root(&target_path).map_err(GitError::Io)?;
+        let id = self.fs.identity(&target).map_err(GitError::Io)?;
+        let depth = relative.components().count();
+        let mut seen = HashSet::new();
+        for entry in index.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let path = Path::new(OsStr::from_bytes(entry));
+            let prefix: PathBuf = path.components().take(depth).collect();
+            if prefix.components().count() < depth || !seen.insert(prefix.clone()) {
+                continue;
+            }
+            let resolved = self.fs.resolve(&root.join(prefix)).map_err(GitError::Io)?;
+            if resolved.ids.first() == Some(&id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Counts commits in `HEAD` not reachable from any local remote-tracking ref.
     pub fn unpushed_commit_count(&self, worktree: &Path) -> Result<usize, GitError> {
         let verified = self.verified_repo(worktree)?;
@@ -619,18 +646,29 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
             })?
         };
 
-        // A directory name may itself contain Git pathspec magic or glob characters.
-        let mut args: Vec<&OsStr> = vec![
-            OsStr::new("--literal-pathspecs"),
-            OsStr::new("ls-files"),
-            OsStr::new("-z"),
-            OsStr::new("--"),
-        ];
-        if !rel_dir.as_os_str().is_empty() {
-            args.push(rel_dir.as_os_str());
+        // Git's global literal and icase switches conflict. Per-path magic keeps
+        // the entire repository-relative name literal, including its first byte.
+        let (magic, literal) = if PathMatchOptions::platform_default().case_insensitive {
+            // Narrow the listing as far as Git can fold case reliably.
+            let ascii = rel_dir
+                .ancestors()
+                .find(|path| path.as_os_str().as_bytes().is_ascii())
+                .unwrap_or(Path::new(""));
+            (":(literal,icase)", ascii)
+        } else {
+            (":(literal)", rel_dir.as_path())
+        };
+        let mut pathspec = OsString::from(magic);
+        let mut args = vec![OsStr::new("ls-files"), OsStr::new("-z"), OsStr::new("--")];
+        if !literal.as_os_str().is_empty() {
+            pathspec.push(literal.as_os_str());
+            args.push(pathspec.as_os_str());
         }
         let out = self.run_git_hardened(wt_root, &args, Some(self.timeout))?;
-        Ok(!out.is_empty())
+        if literal == rel_dir.as_path() {
+            return Ok(!out.is_empty());
+        }
+        self.index_has_directory_alias(wt_root, &rel_dir, &out)
     }
 
     fn head_is_pushed(&self, worktree: &Path) -> Result<bool, GitError> {
@@ -883,7 +921,9 @@ impl<F: SafeFs> BranchInspector for CliGitInspector<F> {
             ));
         }
 
-        // Worktree porcelain and status both supply short branch names.
+        // Both porcelain commands supply short branch names. The exact, quiet
+        // lookup works on Git 2.39 and newer ref backends. Only status 1 means
+        // missing. Fatal errors (including 128) must reach the receipt.
         let full_ref = format!("refs/heads/{branch}");
         match self.run_git_hardened(
             common,

@@ -23,7 +23,7 @@ use runleash_core::traits::{
 
 use crate::activity::Activity;
 use crate::git::BranchInspector;
-use crate::graph::DependencyGraph;
+use crate::graph::WorktreeConsumers;
 use crate::journal::most_severe_recovery_kind;
 use crate::plan::compute_totals;
 use crate::scan::{
@@ -114,7 +114,8 @@ impl RecoveryReport {
     fn protect(&mut self, rec: &JournalRecord) {
         for entry in &rec.directories {
             self.protected_paths.push(entry.original_path.clone());
-            self.protected_paths.extend(entry.trash_path.iter().cloned());
+            self.protected_paths
+                .extend(entry.trash_path.iter().cloned());
         }
     }
 }
@@ -731,6 +732,25 @@ fn recover_deleting_item<F: SafeFs, J: Journal>(
     Ok(())
 }
 
+/// Detached worktrees have no branch to check. Preserve Git failures separately
+/// from an exact lookup that successfully established a branch is absent.
+fn branch_problem(
+    git: &impl BranchInspector,
+    common: Option<&Path>,
+    expected_id: Option<FileId>,
+    branch: Option<&str>,
+) -> Option<String> {
+    let branch = branch?;
+    let Some(common) = common else {
+        return Some("missing common Git directory for branch check".to_owned());
+    };
+    match git.branch_exists(common, expected_id, branch) {
+        Ok(true) => None,
+        Ok(false) => Some(format!("branch refs/heads/{branch} is missing")),
+        Err(err) => Some(format!("failed to check refs/heads/{branch}: {err}")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recover_worktree_item<F: SafeFs, J: Journal>(
     fs: &F,
@@ -775,15 +795,14 @@ fn recover_worktree_item<F: SafeFs, J: Journal>(
         None => (false, None),
     };
 
-    let branch_ok = match (rec.worktree_branch.as_deref(), common_dir_opt.as_deref()) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(branch), Some(common_dir)) => {
-            git.branch_exists(common_dir, None, branch).unwrap_or(false)
-        }
-    };
+    let branch_issue = branch_problem(
+        git,
+        common_dir_opt.as_deref(),
+        None,
+        rec.worktree_branch.as_deref(),
+    );
 
-    let (final_kind, msg) = if dir_gone && admin_gone && branch_ok {
+    let (final_kind, msg) = if dir_gone && admin_gone && branch_issue.is_none() {
         (
             JournalRecordKind::Done,
             format!(
@@ -799,8 +818,8 @@ fn recover_worktree_item<F: SafeFs, J: Journal>(
         if !admin_gone {
             problems.push("worktree administrative entry still exists");
         }
-        if !branch_ok {
-            problems.push("branch ref could not be confirmed");
+        if let Some(problem) = &branch_issue {
+            problems.push(problem.as_str());
         }
         let repo_hint = common_dir_opt
             .as_deref()
@@ -1277,7 +1296,10 @@ where
             Ok(true) => None,
             Ok(false) => Some((
                 PruneReason::ChangedSincePlan,
-                format!("{} or its activity changed before rename", target.path.display()),
+                format!(
+                    "{} or its activity changed before rename",
+                    target.path.display()
+                ),
             )),
             Err(err) => Some((
                 PruneReason::CheckFailed,
@@ -1975,16 +1997,12 @@ where
     };
 
     // Check worktree list (not main, not bare, not locked) and collect registered worktrees for graph.
-    let mut registered_wts: Vec<PathBuf> = Vec::new();
+    let mut consumers = WorktreeConsumers::default();
     let mut wt_branch: Option<String> = None;
     if let Some(ref id) = identity {
         match git.worktrees(&id.worktree_root) {
             Ok(wts) => {
-                for w in &wts {
-                    if !w.is_bare && !w.is_prunable {
-                        registered_wts.push(w.path.clone());
-                    }
-                }
+                consumers.include(id, &wts);
                 let matched = wts.iter().find(|info| {
                     fs.resolve(&info.path).is_ok_and(|r| {
                         components_inside(&r, &wt_resolved, ctx.opts)
@@ -2132,10 +2150,11 @@ where
     // Fresh external dependency check.
     check_external_dependencies_fresh(
         fs,
+        git,
         ArtifactKind::Worktree,
         wt_slice,
         None,
-        &registered_wts,
+        consumers,
         ctx,
         &mut reasons,
     );
@@ -2649,18 +2668,14 @@ where
         Err(_) => false,
     };
     let admin_gone = is_path_gone_safefs(fs, &snap_identity.git_dir);
-    let branch_ok = match wt_branch.as_deref() {
-        None => true,
-        Some(branch) => git
-            .branch_exists(
-                &snap_identity.common_dir,
-                Some(snap_identity.common_dir_id),
-                branch,
-            )
-            .unwrap_or(false),
-    };
+    let branch_issue = branch_problem(
+        git,
+        Some(&snap_identity.common_dir),
+        Some(snap_identity.common_dir_id),
+        wt_branch.as_deref(),
+    );
 
-    if remove_res.is_ok() && dir_gone && admin_gone && branch_ok {
+    if remove_res.is_ok() && dir_gone && admin_gone && branch_issue.is_none() {
         let done_rec = JournalRecord {
             apply_id: ctx.options.apply_id.clone(),
             item_id: item.id.clone(),
@@ -2686,8 +2701,8 @@ where
         if !admin_gone {
             probs.push("worktree administrative entry still exists".to_owned());
         }
-        if !branch_ok {
-            probs.push("branch ref could not be verified after worktree removal".to_owned());
+        if let Some(problem) = branch_issue {
+            probs.push(problem);
         }
         let msg = format!(
             "worktree removal failed for `{}` ({}); inspect with `git -C {} worktree list`",
@@ -3041,7 +3056,7 @@ where
     // across every enclosing repository (fail closed on any check failure, invariant P4).
     let mut baseline_repos: Vec<(RepoIdentity, StatusReport)> = Vec::new();
     let mut seen_baseline_roots: HashSet<PathBuf> = HashSet::new();
-    let mut registered_wts: Vec<PathBuf> = Vec::new();
+    let mut consumers = WorktreeConsumers::default();
     let mut enclosing_wt_resolved: Option<ResolvedPath> = None;
 
     for (d, identity) in checked_repositories(
@@ -3057,17 +3072,14 @@ where
             continue;
         }
         match git.worktrees(root) {
-            Ok(wts) => {
-                for w in wts {
-                    if !w.is_bare && !w.is_prunable && !registered_wts.contains(&w.path) {
-                        registered_wts.push(w.path);
-                    }
-                }
-            }
+            Ok(wts) => consumers.include(&identity, &wts),
             Err(err) => push_reason(
                 &mut reasons,
                 PruneReason::CheckFailed,
-                format!("failed to list worktrees for repository {}: {err}", root.display()),
+                format!(
+                    "failed to list worktrees for repository {}: {err}",
+                    root.display()
+                ),
             ),
         }
         match fs.resolve(root) {
@@ -3082,7 +3094,10 @@ where
             Err(err) => push_reason(
                 &mut reasons,
                 PruneReason::CheckFailed,
-                format!("failed to resolve enclosing repository {}: {err}", root.display()),
+                format!(
+                    "failed to resolve enclosing repository {}: {err}",
+                    root.display()
+                ),
             ),
         }
         match git.status(root) {
@@ -3135,10 +3150,11 @@ where
     // Fresh external dependency check.
     check_external_dependencies_fresh(
         fs,
+        git,
         item.kind,
         &dir_resolved,
         base_owner.as_ref(),
-        &registered_wts,
+        consumers,
         ctx,
         &mut reasons,
     );
@@ -3165,54 +3181,25 @@ where
     }
 }
 
-fn check_external_dependencies_fresh<F: SafeFs>(
+#[allow(clippy::too_many_arguments)]
+fn check_external_dependencies_fresh<F: SafeFs, G: GitInspector>(
     fs: &F,
+    git: &G,
     kind: ArtifactKind,
     dir_resolved: &[ResolvedPath],
     own_project: Option<&ResolvedPath>,
-    registered_wts: &[PathBuf],
+    consumers: WorktreeConsumers,
     ctx: &ApplyContext<'_, F::Dir>,
     reasons: &mut Vec<PruneReasonEntry>,
 ) {
-    let mut graph_roots: Vec<PathBuf> =
-        ctx.open_roots.iter().map(|(r, _)| r.path.clone()).collect();
-    for wt in registered_wts {
-        if !graph_roots.contains(wt) {
-            graph_roots.push(wt.clone());
-        }
-    }
-    for cr in &ctx.options.scan_options.consumer_roots {
-        match fs.resolve(cr) {
-            Ok(r) if r.ids.len() == r.path.components().count() => {
-                if !graph_roots.contains(&r.path) {
-                    graph_roots.push(r.path);
-                }
-            }
-            Ok(_) => {
-                push_reason(
-                    reasons,
-                    PruneReason::CheckFailed,
-                    format!(
-                        "configured consumer_roots path `{}` does not exist",
-                        cr.to_string_lossy()
-                    ),
-                );
-                return;
-            }
-            Err(err) => {
-                push_reason(
-                    reasons,
-                    PruneReason::CheckFailed,
-                    format!(
-                        "failed to resolve configured consumer_roots path `{}`: {err}",
-                        cr.to_string_lossy()
-                    ),
-                );
-                return;
-            }
-        }
-    }
-    match DependencyGraph::build(fs, &graph_roots).and_then(|g| g.resolve(fs)) {
+    let options = &ctx.options.scan_options;
+    match consumers.recheck(
+        fs,
+        git,
+        ctx.open_roots,
+        options.current_uid,
+        &options.consumer_roots,
+    ) {
         Ok(resolved) => {
             for dep in resolved.external_dependents(kind, dir_resolved, own_project, ctx.opts) {
                 push_reason(reasons, PruneReason::ExternalDependency, dep);
@@ -3729,7 +3716,9 @@ mod tests {
             expected_id: Option<FileId>,
             branch: &str,
         ) -> Result<bool, GitError> {
-            self.inner.borrow().branch_exists(common, expected_id, branch)
+            self.inner
+                .borrow()
+                .branch_exists(common, expected_id, branch)
         }
     }
 
@@ -4052,7 +4041,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(scan.totals.remove_count, 0);
-            assert!(scan.items[0].reasons.iter().any(|r| r.code == PruneReason::Kept));
+            assert!(
+                scan.items[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == PruneReason::Kept)
+            );
             // Both directories exist untouched!
             assert_eq!(
                 fs.lstat_at(&parent, OsStr::new(".venv")).unwrap().id,
@@ -5713,6 +5707,93 @@ mod tests {
     }
 
     #[test]
+    fn p4_apply_refreshes_worktrees_registered_by_a_sibling_repository() {
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/code"), 1, 1000, 100);
+        make_venv(&fs, "/code/app");
+        let sibling = PathBuf::from("/code/sibling");
+        let worktree_id = fs.add_dir(&sibling, 1, 1000, 100);
+        let common = sibling.join(".git");
+        let common_dir_id = fs.add_dir(&common, 1, 1000, 100);
+        let mut git = FakeGitInspector::new();
+        git.identities.insert(
+            sibling.clone(),
+            Ok(RepoIdentity {
+                worktree_root: sibling.clone(),
+                worktree_id,
+                git_dir: common.clone(),
+                git_dir_id: common_dir_id,
+                common_dir: common,
+                common_dir_id,
+                is_linked_worktree: false,
+                is_partial_clone: false,
+            }),
+        );
+        git.worktrees.insert(sibling.clone(), Ok(Vec::new()));
+        let opts = ApplyOptions {
+            apply_id: "sibling".to_owned(),
+            roots: vec![PathBuf::from("/code")],
+            scan_options: base_scan_opts(),
+        };
+        let handles = FakeHandleProbe::default();
+        let plan = scan_roots_with_options(
+            &fs,
+            &handles,
+            &git,
+            &EmptyLiveRuns,
+            &opts.roots,
+            &opts.scan_options,
+        )
+        .unwrap();
+        assert_eq!(plan.totals.remove_count, 1);
+
+        // A new registration after the scan is only visible through the sibling.
+        let outside = PathBuf::from("/outside");
+        fs.add_dir(&outside, 1, 1000, 100);
+        fs.add_symlink(
+            &outside.join(".venv"),
+            1,
+            1000,
+            100,
+            PathBuf::from("/code/app/.venv"),
+        );
+        let consumer = WorktreeInfo {
+            path: outside,
+            git_dir: None,
+            head: None,
+            branch: None,
+            is_main: false,
+            is_bare: false,
+            is_detached: true,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+        };
+        for (registration, reason) in [
+            (Ok(vec![consumer]), PruneReason::ExternalDependency),
+            (Err(FakeGitError::Timeout), PruneReason::CheckFailed),
+        ] {
+            git.worktrees.insert(sibling.clone(), registration);
+            let mut journal = FakeJournal::default();
+            let out = apply_plan_with_options(
+                &fs,
+                &handles,
+                &git,
+                &EmptyLiveRuns,
+                &mut journal,
+                &plan,
+                &opts,
+            )
+            .unwrap();
+            let item = &out.report.items[0];
+            assert_eq!(item.result, Some(PruneApplyResult::Refused));
+            assert!(item.reasons.iter().any(|r| r.code == reason));
+            assert!(journal.records.is_empty());
+            assert!(fs.open_root(Path::new("/code/app/.venv")).is_ok());
+        }
+    }
+
+    #[test]
     fn p4_incomplete_consumer_metadata_blocks_both_scan_and_apply() {
         let fs = Rc::new(FakeSafeFs::new());
         fs.add_dir(Path::new("/code"), 1, 1000, 100);
@@ -5747,8 +5828,11 @@ mod tests {
         };
         let plan = scan();
         assert_eq!(plan.totals.remove_count, 1);
-        *hooked.fail_open_dir_beneath_matching.lock().unwrap() =
-            Some(("site-packages".to_owned(), 1, io::ErrorKind::PermissionDenied));
+        *hooked.fail_open_dir_beneath_matching.lock().unwrap() = Some((
+            "site-packages".to_owned(),
+            1,
+            io::ErrorKind::PermissionDenied,
+        ));
         let unreadable = scan();
         fs.add_file(
             &site.join("editable.pth"),
@@ -6304,7 +6388,10 @@ mod tests {
                 PathBuf::from("/code/mono"),
                 PathBuf::from("/code/mono/packages/sub/node_modules"),
             );
-            git_rc.borrow_mut().tracked_dirs.insert(outer_key.clone(), Ok(true));
+            git_rc
+                .borrow_mut()
+                .tracked_dirs
+                .insert(outer_key.clone(), Ok(true));
             let nested = scan_roots_with_options(
                 fs.as_ref(),
                 &handles,
@@ -6315,7 +6402,9 @@ mod tests {
             )
             .unwrap();
             let tracked = |item: &PruneItemDoc| {
-                item.reasons.iter().any(|r| r.code == PruneReason::TrackedFiles)
+                item.reasons
+                    .iter()
+                    .any(|r| r.code == PruneReason::TrackedFiles)
             };
             assert!(tracked(&nested.items[0]));
 
@@ -6338,7 +6427,10 @@ mod tests {
             .unwrap();
             assert!(tracked(&refused.report.items[0]));
             assert!(journal.records.is_empty());
-            git_rc.borrow_mut().tracked_dirs.insert(outer_key, Ok(false));
+            git_rc
+                .borrow_mut()
+                .tracked_dirs
+                .insert(outer_key, Ok(false));
 
             let git_for_hook = git_rc.clone();
             let mut hook = |pt: ApplyFaultPoint<'_>| {

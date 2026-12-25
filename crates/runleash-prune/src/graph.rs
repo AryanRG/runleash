@@ -9,7 +9,7 @@
 //! 6. `node_modules` item to linked packages (top-level and `@scope/*` symlinks)
 //! 7. Cargo project to shared target (`build.target-dir` in `.cargo/config.toml`)
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -17,9 +17,13 @@ use std::path::{Path, PathBuf};
 
 use runleash_core::paths::{PathMatchOptions, is_inside_for_protection};
 use runleash_core::reason::ArtifactKind;
-use runleash_core::traits::{FileId, FileKind, ReadError, ResolvedPath, SafeFs};
+use runleash_core::traits::{
+    FileId, FileKind, GitInspector, ReadError, RepoIdentity, ResolvedPath, SafeFs, WorktreeInfo,
+};
 
-use crate::repo::parse_gitdir_pointer;
+use crate::repo::{
+    enclosing_repositories, find_and_verify_fs_identity, parse_gitdir_pointer, resolved_paths_equal,
+};
 use crate::signatures::venv::{PyvenvCfg, parse_direct_url};
 use crate::{MAX_READ_BYTES, read_dir_sorted};
 
@@ -60,32 +64,103 @@ pub struct ResolvedDependencyGraph {
     pub cargo_target_dirs: Vec<(PathBuf, PathBuf)>,
 }
 
+#[derive(Debug, Default)]
+struct DependencyWalk {
+    visited: HashSet<FileId>,
+    repositories: BTreeSet<PathBuf>,
+}
+
+/// Registrations read during one item's recheck. A single verified Git common
+/// directory covers its main checkout and every linked worktree.
+#[derive(Debug, Default)]
+pub(crate) struct WorktreeConsumers {
+    common_dirs: HashSet<FileId>,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl WorktreeConsumers {
+    pub(crate) fn include(&mut self, repo: &RepoIdentity, worktrees: &[WorktreeInfo]) {
+        self.common_dirs.insert(repo.common_dir_id);
+        for wt in worktrees {
+            if !wt.is_bare && !wt.is_prunable {
+                self.paths.insert(wt.path.clone());
+            }
+        }
+    }
+
+    /// Rediscover the repositories under and above the requested roots. Resolve
+    /// their current registrations before scanning the additional consumers.
+    pub(crate) fn recheck<F: SafeFs, G: GitInspector>(
+        mut self,
+        fs: &F,
+        git: &G,
+        roots: &[(ResolvedPath, F::Dir)],
+        uid: u32,
+        configured: &[PathBuf],
+    ) -> io::Result<ResolvedDependencyGraph> {
+        let mut graph = DependencyGraph::default();
+        let mut walk = DependencyWalk::default();
+        for (root, dir) in roots {
+            let id = fs.identity(dir)?;
+            if !resolved_paths_equal(root, &fs.resolve(&root.path)?, id) {
+                return Err(io::Error::other("dependency root changed since scan"));
+            }
+            walk_for_dependencies(fs, &root.path, dir, id, &mut walk, &mut graph)?;
+            let enclosing = enclosing_repositories(fs, &root.path, uid).map_err(io::Error::other)?;
+            walk.repositories
+                .extend(enclosing.into_iter().map(|repo| repo.worktree_root));
+        }
+
+        for root in &walk.repositories {
+            let repo = find_and_verify_fs_identity(fs, root, uid)
+                .map_err(io::Error::other)?
+                .filter(|repo| repo.worktree_root == *root)
+                .ok_or_else(|| io::Error::other("consumer repository disappeared"))?;
+            if self.common_dirs.contains(&repo.common_dir_id) {
+                continue;
+            }
+            let id = git.verify_identity(root).map_err(io::Error::other)?;
+            if repo.into_repo_identity(id.is_partial_clone) != id {
+                return Err(io::Error::other("consumer repository identity changed"));
+            }
+            let worktrees = git.worktrees(root).map_err(io::Error::other)?;
+            self.include(&id, &worktrees);
+        }
+
+        self.paths.extend(configured.iter().cloned());
+        for path in self.paths {
+            graph.add_root(fs, &path, &mut walk)?;
+        }
+        graph.resolve(fs)
+    }
+}
+
 impl DependencyGraph {
     /// Builds the dependency graph across `roots` (requested scan roots, registered
     /// worktrees, and configured `prune.consumer_roots`) strictly via `SafeFs`.
     pub fn build<F: SafeFs>(fs: &F, roots: &[PathBuf]) -> io::Result<Self> {
         let mut graph = Self::default();
-        let mut visited_dirs: HashSet<FileId> = HashSet::new();
-
+        let mut walk = DependencyWalk::default();
         for root in roots {
-            let resolved_root = fs.resolve(root)?;
-            let root_dir = fs.open_root(&resolved_root.path)?;
-            let root_id = fs.identity(&root_dir)?;
-            if resolved_root.ids.first() != Some(&root_id) {
-                return Err(io::Error::other("dependency root changed during scan"));
-            }
-            walk_for_dependencies(
-                fs,
-                &resolved_root.path,
-                &root_dir,
-                root_id,
-                &mut visited_dirs,
-                &mut graph,
-            )
-            .map_err(|err| io::Error::other(format!("scanning {}: {err}", root.display())))?;
+            graph.add_root(fs, root, &mut walk)?;
         }
-
         Ok(graph)
+    }
+
+    fn add_root<F: SafeFs>(
+        &mut self,
+        fs: &F,
+        root: &Path,
+        walk: &mut DependencyWalk,
+    ) -> io::Result<()> {
+        let resolved = fs.resolve(root)?;
+        let dir = fs.open_root(&resolved.path)?;
+        let id = fs.identity(&dir)?;
+        if resolved.ids.first() != Some(&id) {
+            return Err(io::Error::other("dependency root changed during scan"));
+        }
+        walk_for_dependencies(fs, &resolved.path, &dir, id, walk, self)
+            .map_err(|err| io::Error::other(format!("scanning {}: {err}", root.display())))
     }
 
     /// Resolves all consumer and target paths in the graph through `SafeFs::resolve`
@@ -202,16 +277,17 @@ fn walk_for_dependencies<F: SafeFs>(
     dir_path: &Path,
     dir: &F::Dir,
     dir_id: FileId,
-    visited_dirs: &mut HashSet<FileId>,
+    walk: &mut DependencyWalk,
     graph: &mut DependencyGraph,
 ) -> io::Result<()> {
-    if !visited_dirs.insert(dir_id) {
+    if !walk.visited.insert(dir_id) {
         return Ok(());
     }
 
     let entries = read_dir_sorted(fs, dir)?;
     let has = |name: &str| entries.iter().any(|e| e == OsStr::new(name));
     if has(".git") {
+        walk.repositories.insert(dir_path.to_path_buf());
         collect_git_edges(fs, dir_path, dir, graph)?;
     }
     if has("pyvenv.cfg") {
@@ -251,18 +327,22 @@ fn walk_for_dependencies<F: SafeFs>(
         let child_dir = fs.open_dir_beneath(dir, Path::new(&entry))?;
         let child_id = fs.identity(&child_dir)?;
         if child_id != stat.id {
-            return Err(io::Error::other("dependency directory changed while opening"));
+            return Err(io::Error::other(
+                "dependency directory changed while opening",
+            ));
         }
 
         // Cargo output is not a consumer project.
+        // Preserve repositories at the output root, as discovery does.
         if optional(fs.lstat_at(&child_dir, OsStr::new(".rustc_info.json")))?.is_some()
             && optional(fs.lstat_at(&child_dir, OsStr::new("CACHEDIR.TAG")))?.is_some()
+            && optional(fs.lstat_at(&child_dir, OsStr::new(".git")))?.is_none()
         {
-            visited_dirs.insert(child_id);
+            walk.visited.insert(child_id);
             continue;
         }
 
-        walk_for_dependencies(fs, &child_path, &child_dir, child_id, visited_dirs, graph)?;
+        walk_for_dependencies(fs, &child_path, &child_dir, child_id, walk, graph)?;
     }
     Ok(())
 }

@@ -480,18 +480,24 @@ pub fn execute(cli: &Cli, args: &PruneArgs) -> i32 {
         interrupted_warnings: extra_warnings,
     };
 
-    let fresh_report =
-        match scan_roots_for_apply(&fs, &handles, &git, &live_runs, &raw_roots, &mut scan_options) {
-            Ok(report) => report,
-            Err(err) => {
-                emit_error(&format!("prune scan failed: {err}"));
-                return if err.kind() == io::ErrorKind::InvalidInput {
-                    exit_code::USAGE
-                } else {
-                    exit_code::INTERNAL
-                };
-            }
-        };
+    let fresh_report = match scan_roots_for_apply(
+        &fs,
+        &handles,
+        &git,
+        &live_runs,
+        &raw_roots,
+        &mut scan_options,
+    ) {
+        Ok(report) => report,
+        Err(err) => {
+            emit_error(&format!("prune scan failed: {err}"));
+            return if err.kind() == io::ErrorKind::InvalidInput {
+                exit_code::USAGE
+            } else {
+                exit_code::INTERNAL
+            };
+        }
+    };
 
     // 4. If `--plan FILE` was provided, intersect fresh scan with saved plan (invariant P5).
     let effective_plan = match saved_plan {
