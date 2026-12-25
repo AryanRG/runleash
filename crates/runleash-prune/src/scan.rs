@@ -1428,11 +1428,21 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     }
 
     // 5. Owning project resolution + manifest/lockfile mtimes for `last_activity` & `RECENT`.
-    let owning_project_resolved = enclosing_worktree_resolved.clone().or_else(|| {
-        cand.owning_project
-            .as_deref()
-            .and_then(|p| fs.resolve(p).ok())
+    let base_owner_resolved = cand
+        .owning_project
+        .as_deref()
+        .and_then(|p| fs.resolve(p).ok());
+    let widest_enclosing = base_owner_resolved.as_ref().and_then(|base| {
+        seen_ok_repos
+            .values()
+            .flatten()
+            .filter(|wt| is_inside_for_protection(base, wt, ctx.opts))
+            .min_by_key(|wt| wt.path.components().count())
+            .cloned()
     });
+    let owning_project_resolved = widest_enclosing
+        .or(base_owner_resolved)
+        .or(enclosing_worktree_resolved);
 
     if let Some(owner_path) = cand.owning_project.as_deref() {
         if let Some(m) = project_manifest_activity_mtime(fs, owner_path) {
@@ -3563,6 +3573,38 @@ mod tests {
                 .any(|r| r.code == PruneReason::Recent),
             "expected RECENT from member enclosing repo git activity, got: {:?}",
             report_recent.items[0].reasons
+        );
+
+        // Even with a nested member repo (`subrepo`), a live run in `/mono` must still
+        // protect the workspace item via `PROJECT_IN_USE` (never narrow scope to `subrepo`).
+        fs.add_file(
+            &subrepo.join(".git/HEAD"),
+            1,
+            1000,
+            100,
+            b"ref: refs/heads/main\n".to_vec(),
+        );
+        let live_mono = FakeLiveRuns {
+            dirs: vec![PathBuf::from("/mono")],
+            fail: false,
+        };
+        let report_in_use = scan_roots_with_options(
+            &fs,
+            &FakeHandleProbe::default(),
+            &git,
+            &live_mono,
+            &[PathBuf::from("/mono")],
+            &old_options(1000),
+        )
+        .unwrap();
+        assert_eq!(report_in_use.totals.remove_count, 0);
+        assert!(
+            report_in_use.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::ProjectInUse),
+            "expected PROJECT_IN_USE for live run in workspace root /mono, got: {:?}",
+            report_in_use.items[0].reasons
         );
     }
 
