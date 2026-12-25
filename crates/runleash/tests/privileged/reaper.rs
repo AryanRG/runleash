@@ -345,4 +345,126 @@ mod linux {
             b"t"
         );
     }
+
+    #[test]
+    #[ignore = "needs mounts or sudo"]
+    fn same_device_bind_mount_between_deleting_and_descent_fails_and_preserves_sentinel() {
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        use runleash_core::reason::PruneApplyResult;
+        use runleash_core::traits::{Journal, JournalRecordKind, LiveRuns};
+        use runleash_prune::apply::{
+            ApplyFaultPoint, ApplyOptions, FaultAction, apply_plan_with_hooks,
+        };
+        use runleash_prune::git::CliGitInspector;
+        use runleash_prune::scan::{ScanOptions, scan_roots_with_options};
+        use runleash_sys::linux::handles::LinuxHandleProbe;
+        use runleash_sys::unix::flock::current_euid;
+        use runleash_testkit::fs::FakeJournal;
+
+        struct NoLiveRuns;
+        impl LiveRuns for NoLiveRuns {
+            fn working_directories(&self) -> std::io::Result<Vec<PathBuf>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let scratch = Scratch::new();
+        let workspace = scratch.join("workspace");
+        let venv = workspace.join("app/.venv");
+        fs::create_dir_all(venv.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(venv.join("lib/inner")).expect("mkdir lib/inner");
+        fs::write(
+            venv.join("pyvenv.cfg"),
+            b"home = /usr/bin\nversion_info = 3.12.3\n",
+        )
+        .expect("write pyvenv.cfg");
+        fs::write(venv.join("bin/python"), b"#!/bin/sh\n").expect("write bin/python");
+
+        let src = scratch.join("bind-source");
+        fs::create_dir(&src).expect("mkdir bind-source");
+        fs::write(src.join("sentinel.txt"), b"must-survive").expect("write sentinel");
+
+        let fs_ = UnixSafeFs;
+        let handles = LinuxHandleProbe;
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let live = NoLiveRuns;
+        let scan_opts = ScanOptions {
+            older_than: Duration::ZERO,
+            min_size_bytes: 0,
+            current_uid: current_euid(),
+            ..ScanOptions::default()
+        };
+
+        let plan = scan_roots_with_options(
+            &fs_,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&workspace),
+            &scan_opts,
+        )
+        .expect("scan workspace");
+        assert_eq!(plan.totals.remove_count, 1);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "priv-bind-deleting".to_owned(),
+            roots: vec![workspace.clone()],
+            scan_options: scan_opts,
+        };
+
+        // Keep the bind mount alive across `remove_tree`, then unmount cleanly on drop.
+        let mount_guard: RefCell<Option<Mounted>> = RefCell::new(None);
+        let mut hook = |pt: ApplyFaultPoint<'_>| {
+            if let ApplyFaultPoint::AfterDeletingRecord { trash_paths, .. } = pt {
+                let trash_root = &trash_paths[0];
+                let mount_target = trash_root.join("lib/inner");
+                let mounted = Mounted::bind(&src, &mount_target);
+                assert_eq!(
+                    id_of(&mount_target).device,
+                    id_of(trash_root).device,
+                    "same-device bind mount must preserve device number"
+                );
+                *mount_guard.borrow_mut() = Some(mounted);
+            }
+            FaultAction::Continue
+        };
+
+        let outcome = apply_plan_with_hooks(
+            &fs_,
+            &handles,
+            &git,
+            &live,
+            &mut journal,
+            &plan,
+            &apply_opts,
+            &mut hook,
+        )
+        .expect("apply_plan_with_hooks");
+
+        // Unmount before assertions/cleanup.
+        drop(mount_guard.borrow_mut().take());
+
+        assert!(outcome.any_issue, "bind mount must fail the apply item");
+        assert_eq!(
+            outcome.report.items[0].result,
+            Some(PruneApplyResult::Failed),
+            "item result must be failed: {:?}",
+            outcome.report.items[0]
+        );
+        assert!(journal.unfinished().expect("unfinished").is_empty());
+        assert_eq!(
+            journal.records.last().map(|r| r.kind),
+            Some(JournalRecordKind::Failed),
+            "item must end with FAILED final record: {:?}",
+            journal.records
+        );
+        assert_eq!(
+            fs::read(src.join("sentinel.txt")).expect("read bind source sentinel"),
+            b"must-survive",
+            "mount source sentinel files must be completely untouched"
+        );
+    }
 }

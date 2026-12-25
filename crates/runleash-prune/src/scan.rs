@@ -362,6 +362,15 @@ where
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
         let dir = fs.open_root(&resolved.path)?;
         let id = fs.identity(&dir)?;
+        if resolved.ids.first().copied() != Some(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "scan root `{}` changed identity while opening",
+                    resolved.path.to_string_lossy()
+                ),
+            ));
+        }
         if seen_root_ids.insert(id) {
             resolved_roots.push(resolved.clone());
             open_roots.push((resolved, dir));
@@ -608,7 +617,7 @@ where
     };
 
     let eval_ctx = EvalContext {
-        resolved_roots: &resolved_roots,
+        open_roots: &open_roots,
         keep_resolved: &keep_resolved,
         resolved_graph: &resolved_graph,
         repo_identities: &repo_identities,
@@ -1091,8 +1100,8 @@ struct ResolvedHandleUse {
     resolved: Option<ResolvedPath>,
 }
 
-struct EvalContext<'a> {
-    resolved_roots: &'a [ResolvedPath],
+struct EvalContext<'a, D> {
+    open_roots: &'a [(ResolvedPath, D)],
     keep_resolved: &'a [ResolvedPath],
     resolved_graph: &'a ResolvedDependencyGraph,
     repo_identities: &'a HashMap<PathBuf, Result<RepoIdentity, String>>,
@@ -1123,7 +1132,7 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     fs: &F,
     git: &G,
     cand: &DiscoveredArtifact,
-    ctx: &EvalContext<'_>,
+    ctx: &EvalContext<'_, F::Dir>,
 ) -> EvaluatedArtifact {
     let mut reasons: Vec<PruneReasonEntry> = Vec::new();
 
@@ -1178,35 +1187,36 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
         };
 
         // Deletion permission requires BOTH resolved component match AND FileId match (section 3.5.3),
+        // strict containment below a requested root (never deleting a scan root itself),
         // AND no symlink component below the matching requested root.
-        let matching_root = ctx
-            .resolved_roots
-            .iter()
-            .find(|root| is_inside_for_deletion(&resolved, root, ctx.opts));
+        let mut dir_handle_opt: Option<DirRef<'_, F::Dir>> = None;
 
-        let mut dir_handle_opt: Option<F::Dir> = None;
-
-        if let Some(root) = matching_root {
-            match open_without_symlinks_from_root(fs, root, &resolved.path, ctx.opts) {
-                Ok(handle) => {
-                    dir_handle_opt = Some(handle);
-                }
-                Err(err) => {
-                    push_reason(
-                        &mut reasons,
-                        PruneReason::UnsafePath,
-                        format!(
-                            "`{}` cannot be opened without following symlinks below `{}`: {err}",
-                            resolved.path.to_string_lossy(),
-                            root.path.to_string_lossy()
-                        ),
-                    );
+        match find_root_for_deletion(&resolved, ctx.open_roots, ctx.opts) {
+            RootMatch::Strict(idx) | RootMatch::EqualsRoot(idx) => {
+                let (root, root_dir) = &ctx.open_roots[idx];
+                match open_without_symlinks_from_root(fs, root, root_dir, &resolved.path, ctx.opts)
+                {
+                    Ok(handle) => {
+                        dir_handle_opt = Some(handle);
+                    }
+                    Err(err) => {
+                        push_reason(
+                            &mut reasons,
+                            PruneReason::UnsafePath,
+                            format!(
+                                "`{}` cannot be opened without following symlinks below `{}`: {err}",
+                                resolved.path.to_string_lossy(),
+                                root.path.to_string_lossy()
+                            ),
+                        );
+                    }
                 }
             }
-        } else {
-            outside_member_found = true;
-            // Still open read-only to gather size/metadata for the report.
-            dir_handle_opt = fs.open_root(&resolved.path).ok();
+            RootMatch::Outside => {
+                outside_member_found = true;
+                // Still open read-only to gather size/metadata for the report.
+                dir_handle_opt = fs.open_root(&resolved.path).ok().map(DirRef::Owned);
+            }
         }
 
         // Inspect entry stat from parent for device, inode, uid, mtime_ns.
@@ -1527,7 +1537,7 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
     git: &G,
     wt_path: &Path,
     evaluated_artifacts: &[EvaluatedArtifact],
-    ctx: &EvalContext<'_>,
+    ctx: &EvalContext<'_, F::Dir>,
 ) -> EvaluatedWorktree {
     let mut reasons: Vec<PruneReasonEntry> = Vec::new();
 
@@ -1575,35 +1585,36 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
     let mut total_allocated_bytes = 0u64;
     let mut newest_activity_ns: Option<i128> = None;
 
-    let matching_root = ctx
-        .resolved_roots
-        .iter()
-        .find(|root| is_inside_for_deletion(&resolved, root, ctx.opts));
-
-    let dir_handle_opt = if let Some(root) = matching_root {
-        match open_without_symlinks_from_root(fs, root, &resolved.path, ctx.opts) {
-            Ok(h) => Some(h),
-            Err(err) => {
+    let dir_handle_opt: Option<DirRef<'_, F::Dir>> =
+        match find_root_for_deletion(&resolved, ctx.open_roots, ctx.opts) {
+            RootMatch::Strict(idx) | RootMatch::EqualsRoot(idx) => {
+                let (root, root_dir) = &ctx.open_roots[idx];
+                match open_without_symlinks_from_root(fs, root, root_dir, &resolved.path, ctx.opts)
+                {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        push_reason(
+                            &mut reasons,
+                            PruneReason::UnsafePath,
+                            format!(
+                                "worktree `{}` cannot be opened without symlinks below `{}`: {err}",
+                                resolved.path.to_string_lossy(),
+                                root.path.to_string_lossy()
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            RootMatch::Outside => {
                 push_reason(
                     &mut reasons,
                     PruneReason::UnsafePath,
-                    format!(
-                        "worktree `{}` cannot be opened without symlinks below `{}`: {err}",
-                        resolved.path.to_string_lossy(),
-                        root.path.to_string_lossy()
-                    ),
+                    "worktree lies outside the requested scan roots".to_owned(),
                 );
-                None
+                fs.open_root(&resolved.path).ok().map(DirRef::Owned)
             }
-        }
-    } else {
-        push_reason(
-            &mut reasons,
-            PruneReason::UnsafePath,
-            "worktree lies outside the requested scan roots".to_owned(),
-        );
-        fs.open_root(&resolved.path).ok()
-    };
+        };
 
     match stat_from_parent(fs, &resolved.path) {
         Ok((stat, parent_dev)) => {
@@ -2180,7 +2191,7 @@ fn collect_uncovered_in_dir<F: SafeFs>(
     }
 }
 
-fn check_keep_protection(
+pub(crate) fn check_keep_protection(
     item_dirs: &[ResolvedPath],
     keep_resolved: &[ResolvedPath],
     opts: PathMatchOptions,
@@ -2234,11 +2245,11 @@ fn check_age_threshold(
     }
 }
 
-fn check_handles_and_live_runs(
+fn check_handles_and_live_runs<D>(
     item_dirs: &[ResolvedPath],
     owning_project: Option<&ResolvedPath>,
     is_worktree: bool,
-    ctx: &EvalContext<'_>,
+    ctx: &EvalContext<'_, D>,
     reasons: &mut Vec<PruneReasonEntry>,
 ) {
     if let Some(err) = ctx.handle_error {
@@ -2415,17 +2426,17 @@ fn display_proc_name(proc_info: &ProcInfo, exe_names: &HashMap<i32, OsString>) -
         .into_owned()
 }
 
-struct SubtreeMetrics {
-    allocated_bytes: u64,
-    mount_boundary: Option<String>,
-    not_owner: Option<String>,
-    nested_repo: Option<String>,
-    check_error: Option<String>,
+pub(crate) struct SubtreeMetrics {
+    pub(crate) allocated_bytes: u64,
+    pub(crate) mount_boundary: Option<String>,
+    pub(crate) not_owner: Option<String>,
+    pub(crate) nested_repo: Option<String>,
+    pub(crate) check_error: Option<String>,
 }
 
 /// Walks a directory subtree via `SafeFs` (never following symlinks) to compute allocated
 /// bytes (counting hard-linked inodes once) and check mount boundaries, ownership, and `.git`.
-fn walk_subtree_metrics<F: SafeFs>(
+pub(crate) fn walk_subtree_metrics<F: SafeFs>(
     fs: &F,
     root_dir: &F::Dir,
     root_device: u64,
@@ -2581,7 +2592,7 @@ fn walk_bytes_only<F: SafeFs>(
 fn find_enclosing_repo_root<'a, F: SafeFs>(
     fs: &F,
     path: &Path,
-    ctx: &'a EvalContext<'a>,
+    ctx: &'a EvalContext<'a, F::Dir>,
 ) -> Option<(PathBuf, &'a Result<RepoIdentity, String>)> {
     let resolved = fs.resolve(path).ok()?;
     let mut best: Option<(usize, PathBuf, &'a Result<RepoIdentity, String>)> = None;
@@ -2599,9 +2610,9 @@ fn find_enclosing_repo_root<'a, F: SafeFs>(
     best.map(|(_, p, r)| (p, r))
 }
 
-fn lookup_worktree_branch_head<F: SafeFs>(
+fn lookup_worktree_branch_head<F: SafeFs, D>(
     fs: &F,
-    ctx: &EvalContext<'_>,
+    ctx: &EvalContext<'_, D>,
     common_dir: &Path,
     worktree_root: &Path,
 ) -> (Option<String>, Option<String>) {
@@ -2664,13 +2675,74 @@ fn project_manifest_activity_mtime<F: SafeFs>(fs: &F, project_dir: &Path) -> Opt
     newest
 }
 
-fn open_without_symlinks_from_root<F: SafeFs>(
+/// Borrowed or owned `SafeFs::Dir` handle returned when descending from a pinned root descriptor.
+pub(crate) enum DirRef<'a, D> {
+    Borrowed(&'a D),
+    Owned(D),
+}
+
+impl<D> std::ops::Deref for DirRef<'_, D> {
+    type Target = D;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(d) => d,
+            Self::Owned(d) => d,
+        }
+    }
+}
+
+/// Classification of how a candidate directory relates to the pinned requested scan roots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RootMatch {
+    /// Strictly beneath the pinned root at `index` (safe to rename/delete within that root).
+    Strict(usize),
+    /// Equal to the pinned root at `index` itself (never safe to delete as a sibling trash dir
+    /// would be created outside the requested root).
+    EqualsRoot(usize),
+    /// Outside all requested scan roots.
+    Outside,
+}
+
+/// Finds the best pinned scan root containing `target` for deletion permission.
+///
+/// Prefers a root strictly above `target` (non-empty relative path) so passing both a parent
+/// root and a child root still permits deletion beneath the parent root.
+pub(crate) fn find_root_for_deletion<D>(
+    target: &ResolvedPath,
+    open_roots: &[(ResolvedPath, D)],
+    opts: PathMatchOptions,
+) -> RootMatch {
+    let mut equal_idx: Option<usize> = None;
+    for (idx, (root, _)) in open_roots.iter().enumerate() {
+        if !is_inside_for_deletion(target, root, opts) {
+            continue;
+        }
+        match relative_components(&target.path, &root.path, opts) {
+            Some(rel) if !rel.as_os_str().is_empty() => return RootMatch::Strict(idx),
+            Some(_) => {
+                if equal_idx.is_none() {
+                    equal_idx = Some(idx);
+                }
+            }
+            None => {}
+        }
+    }
+    match equal_idx {
+        Some(idx) => RootMatch::EqualsRoot(idx),
+        None => RootMatch::Outside,
+    }
+}
+
+/// Opens `target` by walking down strictly from the pinned open `root_dir` descriptor with
+/// `O_NOFOLLOW` (never re-opening `root.path` by path).
+pub(crate) fn open_without_symlinks_from_root<'a, F: SafeFs>(
     fs: &F,
     root: &ResolvedPath,
+    root_dir: &'a F::Dir,
     target: &Path,
     opts: PathMatchOptions,
-) -> io::Result<F::Dir> {
-    let root_dir = fs.open_root(&root.path)?;
+) -> io::Result<DirRef<'a, F::Dir>> {
     let Some(rel) = relative_components(target, &root.path, opts) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2678,10 +2750,49 @@ fn open_without_symlinks_from_root<F: SafeFs>(
         ));
     };
     if rel.as_os_str().is_empty() {
-        Ok(root_dir)
+        Ok(DirRef::Borrowed(root_dir))
     } else {
-        fs.open_dir_beneath(&root_dir, &rel)
+        fs.open_dir_beneath(root_dir, &rel).map(DirRef::Owned)
     }
+}
+
+/// Opens the parent directory of `target` by walking down strictly from the pinned open
+/// `root_dir` descriptor with `O_NOFOLLOW` and returns `(parent_dir, entry_name)`.
+///
+/// Refuses when `target` is equal to `root` itself because renaming or deleting a scan root
+/// would write sibling trash outside the requested root and break crash recovery.
+pub(crate) fn open_parent_without_symlinks_from_root<'a, F: SafeFs>(
+    fs: &F,
+    root: &ResolvedPath,
+    root_dir: &'a F::Dir,
+    target: &Path,
+    opts: PathMatchOptions,
+) -> io::Result<(DirRef<'a, F::Dir>, OsString)> {
+    let Some(rel) = relative_components(target, &root.path, opts) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target is not inside root",
+        ));
+    };
+    if rel.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to delete directory that is itself a requested scan root",
+        ));
+    }
+    let Some(name) = rel.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target has no file name",
+        ));
+    };
+    let parent_dir = match rel.parent() {
+        Some(parent_rel) if !parent_rel.as_os_str().is_empty() => {
+            DirRef::Owned(fs.open_dir_beneath(root_dir, parent_rel)?)
+        }
+        _ => DirRef::Borrowed(root_dir),
+    };
+    Ok((parent_dir, name.to_os_string()))
 }
 
 fn stat_from_parent<F: SafeFs>(
@@ -2706,7 +2817,7 @@ fn stat_from_parent<F: SafeFs>(
     Ok((stat, parent_id))
 }
 
-fn lstat_relative<F: SafeFs>(
+pub(crate) fn lstat_relative<F: SafeFs>(
     fs: &F,
     root_dir: &F::Dir,
     rel: &Path,
@@ -2739,7 +2850,7 @@ fn max_mtime(current: Option<i128>, candidate: i128) -> Option<i128> {
     })
 }
 
-fn push_reason(reasons: &mut Vec<PruneReasonEntry>, code: PruneReason, message: String) {
+pub(crate) fn push_reason(reasons: &mut Vec<PruneReasonEntry>, code: PruneReason, message: String) {
     if !reasons
         .iter()
         .any(|r| r.code == code && r.message == message)
@@ -2751,6 +2862,420 @@ fn push_reason(reasons: &mut Vec<PruneReasonEntry>, code: PruneReason, message: 
 fn make_item_id(kind: ArtifactKind, path: &Path) -> String {
     let hash = fnv1a_64(&[kind.as_str().as_bytes(), path.as_os_str().as_bytes()]);
     format!("{}-{hash:016x}", kind.as_str())
+}
+
+/// Runs one fresh `HandleProbe` + `LiveRuns` pass for `target_dirs` (and optional
+/// `owning_project`), appending `IN_USE`, `PROJECT_IN_USE`, or `CHECK_FAILED` reasons.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_handles_and_live_runs_fresh<F, H, L>(
+    fs: &F,
+    handles: &H,
+    live_runs: &L,
+    target_dirs: &[ResolvedPath],
+    owning_project: Option<&ResolvedPath>,
+    is_worktree: bool,
+    options: &ScanOptions,
+    opts: PathMatchOptions,
+    reasons: &mut Vec<PruneReasonEntry>,
+) where
+    F: SafeFs,
+    H: HandleProbe,
+    L: LiveRuns,
+{
+    let mut probe_roots: Vec<PathBuf> = target_dirs.iter().map(|d| d.path.clone()).collect();
+    if let Some(owner) = owning_project {
+        if !probe_roots.contains(&owner.path) {
+            probe_roots.push(owner.path.clone());
+        }
+    }
+
+    let mut global_check_errors = Vec::new();
+    let (handle_uses, handle_error, critical_unreadable) = match handles.users_of(&probe_roots) {
+        Ok(report) => {
+            let mut critical = Vec::new();
+            for proc_info in &report.unreadable {
+                if is_critical_unreadable_proc(
+                    proc_info,
+                    &options.agent_names,
+                    &options.unreadable_exe_names,
+                ) {
+                    critical.push(format!(
+                        "pid {} {}",
+                        proc_info.id.pid,
+                        display_proc_name(proc_info, &options.unreadable_exe_names)
+                    ));
+                }
+            }
+            let mut resolved_uses = Vec::with_capacity(report.uses.len());
+            for u in report.uses {
+                let resolved = match fs.resolve(&u.path) {
+                    Ok(r) => Some(r),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        global_check_errors.push(format!(
+                            "failed to resolve open handle path `{}`: {err}",
+                            u.path.to_string_lossy()
+                        ));
+                        None
+                    }
+                };
+                resolved_uses.push(ResolvedHandleUse {
+                    handle: u,
+                    resolved,
+                });
+            }
+            (resolved_uses, None, critical)
+        }
+        Err(err) => (
+            Vec::new(),
+            Some(format!("open-handle probe failed: {err}")),
+            Vec::new(),
+        ),
+    };
+
+    let (live_run_cwds, live_runs_error) = match live_runs.working_directories() {
+        Ok(cwds) => {
+            let mut resolved_cwds = Vec::with_capacity(cwds.len());
+            let mut resolve_err = None;
+            for cwd in cwds {
+                match fs.resolve(&cwd) {
+                    Ok(r) => resolved_cwds.push(r),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        resolve_err = Some(format!(
+                            "failed to resolve live run cwd `{}`: {err}",
+                            cwd.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            (resolved_cwds, resolve_err)
+        }
+        Err(err) => (
+            Vec::new(),
+            Some(format!("failed to read live run directories: {err}")),
+        ),
+    };
+
+    for err in &global_check_errors {
+        push_reason(reasons, PruneReason::CheckFailed, err.clone());
+    }
+
+    let empty_roots: Vec<(ResolvedPath, F::Dir)> = Vec::new();
+    let empty_keep: Vec<ResolvedPath> = Vec::new();
+    let empty_graph = DependencyGraph::default().resolve(fs);
+    let empty_repos: HashMap<PathBuf, Result<RepoIdentity, String>> = HashMap::new();
+    let empty_wts: HashMap<PathBuf, Result<Vec<WorktreeInfo>, String>> = HashMap::new();
+
+    let eval_ctx = EvalContext {
+        open_roots: &empty_roots,
+        keep_resolved: &empty_keep,
+        resolved_graph: &empty_graph,
+        repo_identities: &empty_repos,
+        repo_worktrees: &empty_wts,
+        handle_uses: &handle_uses,
+        handle_error: handle_error.as_deref(),
+        critical_unreadable: &critical_unreadable,
+        live_run_cwds: &live_run_cwds,
+        live_runs_error: live_runs_error.as_deref(),
+        global_check_errors: &global_check_errors,
+        options,
+        opts,
+    };
+
+    check_handles_and_live_runs(target_dirs, owning_project, is_worktree, &eval_ctx, reasons);
+}
+
+/// Re-verifies the signature of an artifact item on disk before deletion (section 3.5.7 step 1).
+pub(crate) fn recheck_artifact_signature<F: SafeFs>(
+    fs: &F,
+    kind: ArtifactKind,
+    primary_path: &Path,
+    primary_parent_dir: &F::Dir,
+    primary_dir: &F::Dir,
+    expected_member_paths: &[PathBuf],
+    reasons: &mut Vec<PruneReasonEntry>,
+) -> Option<PathBuf> {
+    let dir_name = primary_path.file_name();
+    let parent_path = primary_path.parent().map(Path::to_path_buf);
+
+    match kind {
+        ArtifactKind::Venv => match inspect_venv(fs, primary_dir, dir_name) {
+            Ok(SignatureOutcome::Match(_)) => parent_path,
+            Ok(SignatureOutcome::Refused(msg)) => {
+                push_reason(reasons, PruneReason::Signature, msg);
+                parent_path
+            }
+            Ok(SignatureOutcome::NotCandidate) => {
+                push_reason(
+                    reasons,
+                    PruneReason::Signature,
+                    "directory no longer matches venv signature".to_owned(),
+                );
+                parent_path
+            }
+            Err(err) => {
+                push_reason(
+                    reasons,
+                    PruneReason::CheckFailed,
+                    format!("failed to recheck venv signature: {err}"),
+                );
+                parent_path
+            }
+        },
+        ArtifactKind::NodeModules => match inspect_node_modules(fs, primary_path, primary_dir) {
+            Ok(NodeModulesOutcome::Match(group)) => {
+                let mut expected_sorted: Vec<PathBuf> = expected_member_paths.to_vec();
+                let mut found_sorted: Vec<PathBuf> = group.member_dirs.clone();
+                expected_sorted.sort();
+                found_sorted.sort();
+                if expected_sorted != found_sorted {
+                    push_reason(
+                        reasons,
+                        PruneReason::ChangedSincePlan,
+                        "node_modules workspace membership changed since scan".to_owned(),
+                    );
+                }
+                Some(group.workspace_root)
+            }
+            Ok(NodeModulesOutcome::RefusedWorkspace {
+                workspace_root,
+                reason,
+                ..
+            }) => {
+                push_reason(reasons, PruneReason::Signature, reason);
+                Some(workspace_root)
+            }
+            Ok(NodeModulesOutcome::Refused(msg)) => {
+                push_reason(reasons, PruneReason::Signature, msg);
+                parent_path
+            }
+            Ok(NodeModulesOutcome::NotCandidate) => {
+                push_reason(
+                    reasons,
+                    PruneReason::Signature,
+                    "directory no longer matches node-modules signature".to_owned(),
+                );
+                parent_path
+            }
+            Err(err) => {
+                push_reason(
+                    reasons,
+                    PruneReason::CheckFailed,
+                    format!("failed to recheck node-modules signature: {err}"),
+                );
+                parent_path
+            }
+        },
+        ArtifactKind::Cache => {
+            let Some(name) = dir_name else {
+                push_reason(
+                    reasons,
+                    PruneReason::Signature,
+                    "cache directory has no name".to_owned(),
+                );
+                return parent_path;
+            };
+            match inspect_cache(fs, primary_dir, name) {
+                Ok(SignatureOutcome::Match(_)) => parent_path,
+                Ok(SignatureOutcome::Refused(msg)) => {
+                    push_reason(reasons, PruneReason::Signature, msg);
+                    parent_path
+                }
+                Ok(SignatureOutcome::NotCandidate) => {
+                    push_reason(
+                        reasons,
+                        PruneReason::Signature,
+                        "directory no longer matches cache signature".to_owned(),
+                    );
+                    parent_path
+                }
+                Err(err) => {
+                    push_reason(
+                        reasons,
+                        PruneReason::CheckFailed,
+                        format!("failed to recheck cache signature: {err}"),
+                    );
+                    parent_path
+                }
+            }
+        }
+        ArtifactKind::CargoTarget => {
+            let has_cargo_toml = matches!(
+                fs.lstat_at(primary_parent_dir, OsStr::new("Cargo.toml")),
+                Ok(st) if st.kind == FileKind::Regular
+            );
+            let cargo_lock_path = parent_path.as_deref().and_then(|parent| {
+                match fs.lstat_at(primary_parent_dir, OsStr::new("Cargo.lock")) {
+                    Ok(st) if st.kind == FileKind::Regular => Some(parent.join("Cargo.lock")),
+                    _ => None,
+                }
+            });
+            let is_cargo_project_target = has_cargo_toml && dir_name == Some(OsStr::new("target"));
+            match inspect_cargo_target(
+                fs,
+                primary_dir,
+                dir_name,
+                is_cargo_project_target,
+                cargo_lock_path,
+            ) {
+                Ok(SignatureOutcome::Match(_)) => parent_path,
+                Ok(SignatureOutcome::Refused(msg)) => {
+                    push_reason(reasons, PruneReason::Signature, msg);
+                    parent_path
+                }
+                Ok(SignatureOutcome::NotCandidate) => {
+                    push_reason(
+                        reasons,
+                        PruneReason::Signature,
+                        "directory no longer matches cargo-target signature".to_owned(),
+                    );
+                    parent_path
+                }
+                Err(err) => {
+                    push_reason(
+                        reasons,
+                        PruneReason::CheckFailed,
+                        format!("failed to recheck cargo-target signature: {err}"),
+                    );
+                    parent_path
+                }
+            }
+        }
+        ArtifactKind::Worktree => parent_path,
+    }
+}
+
+/// Discovers and evaluates every eligible artifact inside `worktree_root` regardless of
+/// `--kind` and `--min-size` (sections 3.5.5 and 3.5.8 step 3), and checks whether every
+/// path in `ignored_paths` is covered by those eligible artifacts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_worktree_inner_artifacts<F, H, G, L>(
+    fs: &F,
+    handles: &H,
+    git: &G,
+    live_runs: &L,
+    worktree_root: &Path,
+    scan_roots: &[PathBuf],
+    ignored_paths: &[PathBuf],
+    options: &ScanOptions,
+) -> io::Result<(Vec<PruneItemDoc>, Vec<PathBuf>)>
+where
+    F: SafeFs,
+    H: HandleProbe,
+    G: GitInspector,
+    L: LiveRuns,
+{
+    let mut inner_opts = options.clone();
+    inner_opts.kinds = DEFAULT_ARTIFACT_KINDS.to_vec();
+    inner_opts.min_size_bytes = 0;
+    for r in scan_roots {
+        if !inner_opts.consumer_roots.contains(r) {
+            inner_opts.consumer_roots.push(r.clone());
+        }
+    }
+
+    let report = scan_roots_with_options(
+        fs,
+        handles,
+        git,
+        live_runs,
+        &[worktree_root.to_path_buf()],
+        &inner_opts,
+    )?;
+
+    let opts = PathMatchOptions::platform_default();
+    let mut evaluated = Vec::new();
+    let mut eligible_docs = Vec::new();
+    for item in report.items {
+        if item.decision != PruneDecision::Remove {
+            continue;
+        }
+        let mut dir_resolved = Vec::with_capacity(item.directories.len());
+        let mut all_ok = true;
+        for d in &item.directories {
+            if let Ok(p) = crate::decode_path_doc(&d.path, d.path_b64.as_deref()) {
+                if let Ok(r) = fs.resolve(&p) {
+                    dir_resolved.push(r);
+                    continue;
+                }
+            }
+            all_ok = false;
+            break;
+        }
+        if all_ok {
+            eligible_docs.push(item.clone());
+            evaluated.push(EvaluatedArtifact {
+                doc: item,
+                dir_resolved,
+                eligible: true,
+            });
+        }
+    }
+
+    let uncovered =
+        find_uncovered_ignored_files(fs, worktree_root, ignored_paths, &evaluated, opts);
+    Ok((eligible_docs, uncovered))
+}
+
+/// After worktree inner artifacts are removed (section 3.5.8 step 4), verifies that
+/// every remaining ignored path is either gone or an empty directory tree.
+/// Returns any ignored path that contains files, symlinks, or unreadable entries.
+pub(crate) fn find_non_empty_ignored_paths<F: SafeFs>(
+    fs: &F,
+    worktree_root: &Path,
+    ignored_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    if ignored_paths.is_empty() {
+        return Vec::new();
+    }
+    let Ok(root_dir) = fs.open_root(worktree_root) else {
+        return ignored_paths.to_vec();
+    };
+    let mut remaining = Vec::new();
+    for raw_rel in ignored_paths {
+        let trimmed = raw_rel.to_string_lossy();
+        let trimmed = trimmed.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rel = PathBuf::from(trimmed);
+        match lstat_relative(fs, &root_dir, &rel) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => remaining.push(rel),
+            Ok(st) if st.kind != FileKind::Directory => remaining.push(rel),
+            Ok(_) => match fs.open_dir_beneath(&root_dir, &rel) {
+                Ok(dir) => {
+                    if !is_dir_only_empty_dirs(fs, &dir) {
+                        remaining.push(rel);
+                    }
+                }
+                Err(_) => remaining.push(rel),
+            },
+        }
+    }
+    remaining
+}
+
+fn is_dir_only_empty_dirs<F: SafeFs>(fs: &F, dir: &F::Dir) -> bool {
+    let Ok(entries) = read_dir_sorted(fs, dir) else {
+        return false;
+    };
+    for name in entries {
+        let Ok(st) = fs.lstat_at(dir, &name) else {
+            return false;
+        };
+        if st.kind != FileKind::Directory {
+            return false;
+        }
+        let Ok(sub) = fs.open_dir_beneath(dir, Path::new(&name)) else {
+            return false;
+        };
+        if !is_dir_only_empty_dirs(fs, &sub) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks if a path matches any directory inside `keep_dirs` for tests or callers.
@@ -3806,13 +4331,14 @@ mod tests {
             .insert(wt.to_path_buf(), Ok(StatusReport::default()));
 
         let root_res = fs.resolve(Path::new("/code")).unwrap();
-        let resolved_roots = vec![root_res];
+        let root_dir = fs.open_root(&root_res.path).unwrap();
+        let open_roots = vec![(root_res, root_dir)];
         let resolved_graph = ResolvedDependencyGraph::default();
         let empty_identities = HashMap::new();
         let empty_worktrees = HashMap::new();
         let options = old_options(1000);
         let ctx = EvalContext {
-            resolved_roots: &resolved_roots,
+            open_roots: &open_roots,
             keep_resolved: &[],
             resolved_graph: &resolved_graph,
             repo_identities: &empty_identities,
@@ -4045,8 +4571,9 @@ mod tests {
         let empty_identities = HashMap::new();
         let resolved_graph = ResolvedDependencyGraph::default();
         let options = old_options(1000);
+        let empty_open_roots: Vec<(ResolvedPath, <FakeSafeFs as SafeFs>::Dir)> = Vec::new();
         let ctx = EvalContext {
-            resolved_roots: &[],
+            open_roots: &empty_open_roots,
             keep_resolved: &[],
             resolved_graph: &resolved_graph,
             repo_identities: &empty_identities,

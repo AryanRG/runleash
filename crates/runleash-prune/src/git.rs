@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use runleash_core::paths::{PathMatchOptions, relative_components};
 use runleash_core::traits::{
-    GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport, WorktreeInfo,
+    FileKind, GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport, WorktreeInfo,
 };
 
 use crate::read_dir_sorted;
@@ -434,6 +434,15 @@ impl<F: SafeFs> CliGitInspector<F> {
 
 impl<F: SafeFs> GitInspector for CliGitInspector<F> {
     fn verify_identity(&self, worktree: &Path) -> Result<RepoIdentity, GitError> {
+        // Evict any previously cached verification for this path before re-verifying fresh.
+        if let Ok(resolved) = self.fs.resolve(worktree) {
+            let mut guard = self
+                .verified
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&resolved.path);
+        }
+
         // Step 0: Require Git >= 2.36.
         let version = self.git_version()?;
 
@@ -707,17 +716,117 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
     }
 
     fn remove_worktree(&self, worktree: &Path) -> Result<(), GitError> {
-        // Re-verify fresh before worktree removal, and run WITHOUT timeout and WITHOUT `--force`.
+        // Never follow a symlink at `worktree` or switch repositories (invariant P2 / section 3.5.8).
+        let (Some(parent), Some(name)) = (worktree.parent(), worktree.file_name()) else {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "worktree path `{}` has no parent or file name",
+                worktree.to_string_lossy()
+            )));
+        };
+
+        // Snapshot any previously cached verification BEFORE re-verifying so real-directory
+        // swaps or repository switches at the same path string cannot bypass identity pinning.
+        let previous_verified = {
+            let resolved_key = self.fs.resolve(worktree).ok().map(|r| r.path);
+            let guard = self
+                .verified
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(worktree)
+                .or_else(|| resolved_key.as_ref().and_then(|k| guard.get(k)))
+                .cloned()
+        };
+
+        let parent_dir = self.fs.open_root(parent).map_err(GitError::Io)?;
+        let before_stat = self.fs.lstat_at(&parent_dir, name).map_err(GitError::Io)?;
+        if before_stat.kind != FileKind::Directory {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove non-directory or symlink worktree `{}`",
+                worktree.to_string_lossy()
+            )));
+        }
+        if let Some(ref prev) = previous_verified {
+            if before_stat.id != prev.identity.worktree_id {
+                let mut guard = self
+                    .verified
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&prev.identity.worktree_root);
+                guard.remove(worktree);
+                return Err(GitError::IdentityCheckFailed(format!(
+                    "refusing to remove worktree `{}`: directory identity changed since previous verification",
+                    worktree.to_string_lossy()
+                )));
+            }
+        }
+
+        // Re-verify fresh before worktree removal, refuse main worktrees, and ensure
+        // no symlink redirection or repository switch changed the path or identity.
         let identity = self.verify_identity(worktree)?;
-        let _ = self.run_git_hardened(
-            &identity.worktree_root,
+        if let Some(prev) = previous_verified {
+            if identity.worktree_id != prev.identity.worktree_id
+                || identity.git_dir_id != prev.identity.git_dir_id
+                || identity.common_dir_id != prev.identity.common_dir_id
+            {
+                let mut guard = self
+                    .verified
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&identity.worktree_root);
+                guard.remove(&prev.identity.worktree_root);
+                guard.remove(worktree);
+                return Err(GitError::IdentityCheckFailed(format!(
+                    "refusing to remove worktree `{}`: repository identity changed since previous verification",
+                    worktree.to_string_lossy()
+                )));
+            }
+        }
+        if !identity.is_linked_worktree {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove main worktree `{}`",
+                identity.worktree_root.to_string_lossy()
+            )));
+        }
+        if identity.worktree_root != worktree {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove worktree `{}`: resolved root `{}` differs (possible symlink redirection)",
+                worktree.to_string_lossy(),
+                identity.worktree_root.to_string_lossy()
+            )));
+        }
+        if identity.worktree_id != before_stat.id {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove worktree `{}`: directory identity changed during verification",
+                worktree.to_string_lossy()
+            )));
+        }
+
+        // Re-check via parent descriptor immediately before invoking `git worktree remove`
+        // without `--force` and without timeout (section 3.5.8).
+        let recheck_stat = self.fs.lstat_at(&parent_dir, name).map_err(GitError::Io)?;
+        if recheck_stat.kind != FileKind::Directory || recheck_stat.id != identity.worktree_id {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove worktree `{}`: entry changed before git worktree remove",
+                worktree.to_string_lossy()
+            )));
+        }
+
+        let res = self.run_git_hardened(
+            &identity.common_dir,
             &[
                 OsStr::new("worktree"),
                 OsStr::new("remove"),
-                identity.worktree_root.as_os_str(),
+                worktree.as_os_str(),
             ],
             None,
-        )?;
+        );
+        let mut guard = self
+            .verified
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&identity.worktree_root);
+        let _ = res?;
         Ok(())
     }
 }
