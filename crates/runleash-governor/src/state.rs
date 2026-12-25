@@ -39,7 +39,7 @@ pub const TICKET_FILENAME_DIGITS: usize = 20;
 const MAX_TICKET_COUNTER_BYTES: usize = 64;
 
 /// Maximum byte size accepted when reading state JSON records (`ticket` or `run.json`).
-const MAX_STATE_JSON_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_STATE_JSON_BYTES: usize = 1024 * 1024;
 
 /// Private directory permission mode (`0o700`).
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -168,6 +168,9 @@ pub struct RunRecord {
     pub cwd_bytes: Option<Vec<u8>>,
     #[serde(default)]
     pub slot: Option<usize>,
+    /// Configured slot ceiling at admission. Older records only contain the slot index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_count: Option<usize>,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
@@ -203,6 +206,7 @@ impl RunRecord {
             cwd: cwd_lossy,
             cwd_bytes,
             slot,
+            slot_count: None,
             pid: Some(std::process::id()),
             queued_at: None,
             started_at: None,
@@ -386,12 +390,14 @@ pub fn quarantine_corrupt(path: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 /// Returns `true` if `run_id` is a safe single path component (non-empty, not `.` or `..`,
-/// and containing no `/` or NUL byte).
+/// not a reserved `.tmp.*` or `*.corrupt` name, and containing no `/` or NUL byte).
 #[must_use]
 pub fn is_valid_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
         && run_id != "."
         && run_id != ".."
+        && !run_id.starts_with(".tmp.")
+        && !run_id.ends_with(".corrupt")
         && !run_id.bytes().any(|b| b == b'/' || b == 0)
 }
 
@@ -439,6 +445,21 @@ pub fn read_ticket_record(path: &Path) -> io::Result<TicketRecord> {
             format!("corrupt ticket record `{}`: {err}", path.display()),
         )
     })
+}
+
+/// Apply the reader's cap before the atomic rename. Keep the previous recovery
+/// record intact even when mandatory metadata alone cannot fit.
+pub(crate) fn write_run_json(run_dir: &Path, record: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(record)
+        .map_err(|err| io::Error::other(format!("serialize run record: {err}")))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_STATE_JSON_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "run.json exceeds the recovery reader limit",
+        ));
+    }
+    atomic_write_file(&run_dir.join("run.json"), &bytes)
 }
 
 /// Reads and deserializes a [`RunRecord`] from `path`.
@@ -648,10 +669,7 @@ impl StateLayout {
 
     /// Atomically writes `run.json` inside `run_dir`.
     pub fn write_run_record(&self, run_dir: &Path, record: &RunRecord) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec_pretty(record)
-            .map_err(|err| io::Error::other(format!("serialize run record: {err}")))?;
-        bytes.push(b'\n');
-        atomic_write_file(&run_dir.join("run.json"), &bytes)
+        write_run_json(run_dir, record)
     }
 
     /// Reads the phase of `run_dir` in strict forward order: `running`, `reaping`, `finished`.
@@ -893,13 +911,12 @@ pub fn cleanup_claimed_stale_run<F: SafeFs>(
 
     remove_reserve(&run_dir);
 
-    let receipt = build_cleaner_supervisor_lost_receipt(
+    let receipt = build_supervisor_lost_receipt(
+        &run_dir,
         &record,
         signals_sent.clone(),
         survivors.clone(),
-        tmp_removed,
-        kept_tmp_path,
-        kept_tmp_path_b64,
+        (tmp_removed, kept_tmp_path, kept_tmp_path_b64),
         receipt_warnings,
     );
     let receipt_path = run_dir.join("receipt.json");
@@ -945,13 +962,12 @@ fn finalize_phase_finished(run_dir: &Path) {
     }
 }
 
-fn build_cleaner_supervisor_lost_receipt(
+pub(crate) fn build_supervisor_lost_receipt(
+    run_dir: &Path,
     record: &PersistedRunRecord,
     signals: Vec<Signal>,
     survivors: Vec<ReapProcessEntry>,
-    tmp_removed: bool,
-    tmp_path: Option<String>,
-    tmp_path_b64: Option<String>,
+    (tmp_removed, tmp_path, tmp_path_b64): (bool, Option<String>, Option<String>),
     warnings: Vec<RunWarning>,
 ) -> RunReceipt {
     let now = SystemTime::now();
@@ -966,14 +982,21 @@ fn build_cleaner_supervisor_lost_receipt(
         log_cap_bytes: 0,
     });
 
+    // A later cleaner can run days after the last sample. Prefer the supervisor's
+    // monotonic duration and estimate from wall time only before the first sample.
     let elapsed_ms = record
         .base
-        .started_at
-        .as_deref()
-        .and_then(parse_utc_rfc3339)
-        .and_then(|start| now.duration_since(start).ok())
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .or(record.base.elapsed_ms)
+        .elapsed_ms
+        .filter(|&ms| ms > 0)
+        .or_else(|| {
+            record
+                .base
+                .started_at
+                .as_deref()
+                .and_then(parse_utc_rfc3339)
+                .and_then(|start| now.duration_since(start).ok())
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        })
         .unwrap_or(0);
 
     let memory = record.memory.clone().map(normalize_memory_receipt);
@@ -983,7 +1006,11 @@ fn build_cleaner_supervisor_lost_receipt(
     let log = record.log_path.as_ref().map(|path| LogReceipt {
         path: path.clone(),
         path_b64: record.log_path_b64.clone(),
-        bytes: record.log_bytes,
+        // The log can advance after the latest periodic snapshot. Use only the
+        // regular file in this run directory, never a path supplied by JSON.
+        bytes: open_regular_readonly(&run_dir.join("output.log"))
+            .and_then(|file| file.metadata())
+            .map_or(record.log_bytes, |meta| meta.len()),
         truncated: record.log_truncated,
     });
 
@@ -1943,6 +1970,31 @@ mod tests {
     }
 
     #[test]
+    fn r2_run_record_never_replaces_recoverable_state_with_oversized_json() {
+        let dir = TempDir::new().unwrap();
+        let mut record = make_test_persisted("bounded", None, None, None, false);
+        record.tracked = (2..=4097)
+            .map(|pid| ProcId {
+                pid,
+                start: Some(u64::MAX),
+            })
+            .collect();
+        record.write_to_dir(dir.path()).unwrap();
+        let saved = PersistedRunRecord::read_from_dir(dir.path()).unwrap();
+        assert_eq!(saved.tracked, record.tracked);
+        record.command.push("x".repeat(MAX_STATE_JSON_BYTES));
+        record.write_to_dir(dir.path()).unwrap();
+        let compact = PersistedRunRecord::read_from_dir(dir.path()).unwrap();
+        assert_eq!(compact.tracked, saved.tracked);
+        assert_eq!(compact.command, vec!["sleep"]);
+
+        record.base.cwd = "x".repeat(MAX_STATE_JSON_BYTES);
+        assert!(record.write_to_dir(dir.path()).is_err());
+        let retained = PersistedRunRecord::read_from_dir(dir.path()).unwrap();
+        assert_eq!(retained, compact);
+    }
+
+    #[test]
     fn parse_utc_rfc3339_round_trips_and_rejects_invalid_strings() {
         for secs in [
             0u64,
@@ -1984,14 +2036,20 @@ mod tests {
             pid: 5555,
             start: Some(12345),
         };
-        let persisted = make_test_persisted(
+        let mut persisted = make_test_persisted(
             "01OLDBOOT",
             Some("boot-previous"),
             Some(leader),
             Some((&run_tmp, run_tmp_id)),
             false,
         );
+        // Recovery may happen on a later boot, long after the workload stopped.
+        persisted.base.started_at = Some("2000-01-01T00:00:00Z".to_owned());
+        persisted.base.elapsed_ms = Some(1234);
+        persisted.log_path = Some("output.log".to_owned());
+        persisted.log_bytes = 2;
         persisted.write_to_dir(&run_dir).unwrap();
+        fs::write(run_dir.join("output.log"), b"latest").unwrap();
 
         let run_lock = FileLock::try_lock_exclusive(&run_dir.join("run.lock"))
             .unwrap()
@@ -2039,6 +2097,8 @@ mod tests {
             serde_json::from_slice(&fs::read(run_dir.join("receipt.json")).unwrap()).unwrap();
         assert_eq!(receipt.outcome, RunOutcome::SupervisorLost);
         assert_eq!(receipt.reason, Some(RunReason::SupervisorLost));
+        assert_eq!(receipt.elapsed_ms, 1234);
+        assert_eq!(receipt.log.unwrap().bytes, 6);
     }
 
     #[test]

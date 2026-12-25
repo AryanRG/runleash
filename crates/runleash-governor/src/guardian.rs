@@ -7,16 +7,13 @@ use std::io;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use runleash_core::reap::{
     ReapAction, ReapState, ReapTargets, next_reap_step, plan_signal_targets,
 };
-use runleash_core::reason::{RunOutcome, RunReason, RunWarning};
-use runleash_core::schema::RUN_SCHEMA_V1;
-use runleash_core::schema::run::{
-    DiskReceipt, LogReceipt, MemoryReceipt, ReapProcessEntry, ReapReceipt, RunLimitsDoc, RunReceipt,
-};
+use runleash_core::reason::RunWarning;
+use runleash_core::schema::run::{MemoryReceipt, ReapProcessEntry, RunLimitsDoc};
 use runleash_core::traits::{
     FileId, PipeId, ProcId, ProcInfo, ProcessControl, ProcessTable, Signal,
 };
@@ -30,20 +27,16 @@ use runleash_sys::unix::spawn::{GuardianInheritedFds, boot_id, read_fd};
 use serde::{Deserialize, Serialize};
 
 use crate::receipt::{
-    encode_json_path, format_utc_rfc3339, normalize_memory_receipt, push_warning_unique,
-    remove_reserve, write_receipt_no_replace,
+    encode_json_path, push_warning_unique, remove_reserve, write_receipt_no_replace,
 };
 use crate::state::{
-    RunPhase, RunRecord, atomic_write_file, decode_path, read_phase_in_dir, read_regular_capped,
-    transition_phase,
+    MAX_STATE_JSON_BYTES, RunPhase, RunRecord, build_supervisor_lost_receipt, decode_path,
+    read_phase_in_dir, read_regular_capped, transition_phase, write_run_json,
 };
 use crate::tmpdir::remove_run_tmp_dir;
 
 /// Maximum length of a single control pipe frame (section 4.6: at most 128 bytes).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 128;
-
-/// Maximum `run.json` size read by the guardian (1 MiB, matching `state.rs`).
-const MAX_RUN_JSON_BYTES: usize = 1024 * 1024;
 
 /// Maximum number of outer recovery scan passes in case new processes appear during reap.
 const MAX_RECOVERY_PASSES: usize = 8;
@@ -125,16 +118,26 @@ impl PersistedRunRecord {
 
     /// Atomically writes this record to `<run_dir>/run.json` (mode `0600`).
     pub fn write_to_dir(&self, run_dir: &Path) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec_pretty(self)
-            .map_err(|err| io::Error::other(format!("serialize persisted run record: {err}")))?;
-        bytes.push(b'\n');
-        atomic_write_file(&run_dir.join("run.json"), &bytes)
+        match write_run_json(run_dir, self) {
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                // Prefer recovery identities over optional display data. Never
+                // silently discard a live worker to fit a long command line.
+                let mut compact = self.clone();
+                compact.command.truncate(1);
+                compact.base.label = self.base.label.chars().take(256).collect();
+                if let Some(memory) = &mut compact.memory {
+                    memory.top_at_peak.clear();
+                }
+                write_run_json(run_dir, &compact)
+            }
+            result => result,
+        }
     }
 
     /// Reads and deserializes `<run_dir>/run.json`.
     pub fn read_from_dir(run_dir: &Path) -> io::Result<Self> {
         let path = run_dir.join("run.json");
-        let bytes = read_regular_capped(&path, MAX_RUN_JSON_BYTES)?;
+        let bytes = read_regular_capped(&path, MAX_STATE_JSON_BYTES)?;
         serde_json::from_slice(&bytes).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -153,6 +156,8 @@ pub enum ControlFrame {
     LeaderIdentity(ProcId),
     /// Sent by the supervisor when a new tracked process identity is discovered.
     Proc(ProcId),
+    /// Drop only the exact identity confirmed dead by the supervisor.
+    Retired(ProcId),
     /// Sent by the supervisor when workload `execve` failed; guardian forgets leader and exits.
     SpawnFailed,
     /// Sent by the supervisor after `phase.finished` is set; guardian exits cleanly.
@@ -172,6 +177,10 @@ impl ControlFrame {
             Self::Proc(id) => match id.start {
                 Some(start) => format!("PROC {} {start}\n", id.pid),
                 None => format!("PROC {}\n", id.pid),
+            },
+            Self::Retired(id) => match id.start {
+                Some(start) => format!("RETIRED {} {start}\n", id.pid),
+                None => format!("RETIRED {}\n", id.pid),
             },
             Self::SpawnFailed => "SPAWN_FAILED\n".to_owned(),
             Self::Done => "DONE\n".to_owned(),
@@ -206,10 +215,15 @@ impl ControlFrame {
                     start: Some(start),
                 }))
             }
-            "PROC" => {
+            "PROC" | "RETIRED" => {
                 let pid = parts.next()?.parse::<i32>().ok()?;
                 let start = parts.next().and_then(|s| s.parse::<u64>().ok());
-                Some(Self::Proc(ProcId { pid, start }))
+                let id = ProcId { pid, start };
+                Some(if tag == "PROC" {
+                    Self::Proc(id)
+                } else {
+                    Self::Retired(id)
+                })
             }
             _ => None,
         }
@@ -338,6 +352,9 @@ fn run_guardian_with_fds(
                         if id.start.is_some() {
                             mem_tracked.insert(id);
                         }
+                    }
+                    ControlFrame::Retired(id) => {
+                        mem_tracked.remove(&id);
                     }
                     ControlFrame::SpawnFailed => {
                         mem_leader = None;
@@ -483,12 +500,11 @@ fn run_guardian_with_fds(
     // Never write `--receipt` from guardian (section 3.3.9 & 4.6).
     remove_reserve(run_dir);
     let receipt = build_supervisor_lost_receipt(
+        run_dir,
         &record,
         signals_sent,
         survivors,
-        tmp_removed,
-        kept_tmp_path,
-        kept_tmp_path_b64,
+        (tmp_removed, kept_tmp_path, kept_tmp_path_b64),
         warnings,
     );
     let _ = write_receipt_no_replace(&UnixSafeFs, &run_dir.join("receipt.json"), &receipt);
@@ -523,7 +539,8 @@ pub fn reap_for_recovery(
 ) -> (Vec<Signal>, Vec<ReapProcessEntry>) {
     let mut tree = TrackedTree::from_stored(leader, stored_identities.iter().copied());
     let mut all_signals: Vec<Signal> = Vec::new();
-    let mut final_survivors: Vec<ReapProcessEntry> = Vec::new();
+    let mut verified_survivors: Vec<ProcInfo> = Vec::new();
+    let mut unverified_members: Vec<ProcInfo> = Vec::new();
 
     let leader_for_ctx = leader.unwrap_or(ProcId {
         pid: 0,
@@ -531,12 +548,9 @@ pub fn reap_for_recovery(
     });
     let leader_pgid = leader.map(|l| l.pid);
 
-    for _pass in 0..MAX_RECOVERY_PASSES {
+    for pass in 1..=MAX_RECOVERY_PASSES {
         let mut reap_state = ReapState::new(interrupt_grace, terminate_grace, kill_grace, false);
         let reap_origin = Instant::now();
-        let mut pass_survivors: Vec<ProcInfo> = Vec::new();
-        let mut unverified_members: Vec<ProcInfo> = Vec::new();
-
         let mut snapshot_failed = false;
 
         loop {
@@ -558,6 +572,9 @@ pub fn reap_for_recovery(
             if recovery.should_warn_session_unconfirmed() {
                 push_warning_unique(warnings, RunWarning::SessionUnconfirmed);
             }
+            if !recovery.update.unresolved.is_empty() {
+                push_warning_unique(warnings, RunWarning::ReapIncomplete);
+            }
             unverified_members = recovery.unverified_session_members;
 
             let alive_non_zombie = recovery.update.live_non_zombie;
@@ -565,10 +582,7 @@ pub fn reap_for_recovery(
             let now = reap_origin.elapsed();
 
             match next_reap_step(&reap_state, &alive_ids, now) {
-                ReapAction::Finished => {
-                    pass_survivors.clear();
-                    break;
-                }
+                ReapAction::Finished => break,
                 ReapAction::Wait(dur) => {
                     thread::sleep(dur);
                 }
@@ -634,40 +648,13 @@ pub fn reap_for_recovery(
                     reap_state.record_signal_sent(signal, now);
                 }
                 ReapAction::Incomplete { .. } => {
-                    pass_survivors = alive_non_zombie;
+                    verified_survivors = alive_non_zombie;
                     break;
                 }
             }
         }
 
-        if !pass_survivors.is_empty() || !unverified_members.is_empty() {
-            final_survivors.clear();
-            let mut seen_pids = HashSet::new();
-            for p in &pass_survivors {
-                if seen_pids.insert(p.id.pid) {
-                    final_survivors.push(ReapProcessEntry {
-                        pid: p.id.pid,
-                        name: p.name.to_string_lossy().into_owned(),
-                        status: None,
-                    });
-                }
-            }
-            for p in &unverified_members {
-                if seen_pids.insert(p.id.pid) {
-                    final_survivors.push(ReapProcessEntry {
-                        pid: p.id.pid,
-                        name: p.name.to_string_lossy().into_owned(),
-                        status: Some("unverified".to_owned()),
-                    });
-                }
-            }
-            if !pass_survivors.is_empty() {
-                push_warning_unique(warnings, RunWarning::ReapIncomplete);
-            }
-            break;
-        }
-
-        if snapshot_failed {
+        if snapshot_failed || !verified_survivors.is_empty() || !unverified_members.is_empty() {
             break;
         }
 
@@ -686,18 +673,38 @@ pub fn reap_for_recovery(
             same_boot,
         };
         let check_rec = tree.update_for_recovery(&check_ctx, &check_snap, table, true);
-        if check_rec.update.live_non_zombie.is_empty() {
+        if !check_rec.update.unresolved.is_empty() {
+            push_warning_unique(warnings, RunWarning::ReapIncomplete);
+        }
+        // If no more passes remain, report the final scan through the same
+        // survivor path as a reap that exhausted its kill grace period.
+        if check_rec.update.live_non_zombie.is_empty() || pass == MAX_RECOVERY_PASSES {
             if check_rec.should_warn_session_unconfirmed() {
                 push_warning_unique(warnings, RunWarning::SessionUnconfirmed);
-                for p in check_rec.unverified_session_members {
-                    final_survivors.push(ReapProcessEntry {
-                        pid: p.id.pid,
-                        name: p.name.to_string_lossy().into_owned(),
-                        status: Some("unverified".to_owned()),
-                    });
-                }
             }
+            verified_survivors = check_rec.update.live_non_zombie;
+            unverified_members = check_rec.unverified_session_members;
             break;
+        }
+    }
+
+    if !verified_survivors.is_empty() {
+        push_warning_unique(warnings, RunWarning::ReapIncomplete);
+    }
+    let mut final_survivors = Vec::new();
+    let mut seen_pids = HashSet::new();
+    for (members, status) in [
+        (verified_survivors, None),
+        (unverified_members, Some("unverified")),
+    ] {
+        for p in members {
+            if seen_pids.insert(p.id.pid) {
+                final_survivors.push(ReapProcessEntry {
+                    pid: p.id.pid,
+                    name: p.name.to_string_lossy().into_owned(),
+                    status: status.map(str::to_owned),
+                });
+            }
         }
     }
 
@@ -719,79 +726,6 @@ fn resolve_leader_pid_identity(table: &dyn ProcessTable, pid: i32) -> ProcId {
 fn record_signal_once(signals: &mut Vec<Signal>, sig: Signal) {
     if !signals.contains(&sig) {
         signals.push(sig);
-    }
-}
-
-fn build_supervisor_lost_receipt(
-    record: &PersistedRunRecord,
-    signals: Vec<Signal>,
-    survivors: Vec<ReapProcessEntry>,
-    tmp_removed: bool,
-    tmp_path: Option<String>,
-    tmp_path_b64: Option<String>,
-    warnings: Vec<RunWarning>,
-) -> RunReceipt {
-    let now_rfc3339 = format_utc_rfc3339(SystemTime::now());
-    let cwd_path = record.base.cwd_path();
-    let (cwd, cwd_b64) = encode_json_path(&cwd_path);
-
-    let limits = record.limits.clone().unwrap_or(RunLimitsDoc {
-        memory_bytes: record.base.memory_cap_bytes.unwrap_or(0),
-        timeout_ms: record.base.timeout_ms,
-        disk_floor_bytes: 0,
-        log_cap_bytes: 0,
-    });
-
-    let memory = record.memory.clone().map(normalize_memory_receipt);
-    let disk = record
-        .disk_min_free_bytes
-        .map(|min_free_bytes| DiskReceipt { min_free_bytes });
-    let log = record.log_path.as_ref().map(|path| LogReceipt {
-        path: path.clone(),
-        path_b64: record.log_path_b64.clone(),
-        bytes: record.log_bytes,
-        truncated: record.log_truncated,
-    });
-
-    RunReceipt {
-        schema: RUN_SCHEMA_V1.to_owned(),
-        run_id: record.base.run_id.clone(),
-        runleash_version: if record.runleash_version.is_empty() {
-            env!("CARGO_PKG_VERSION").to_owned()
-        } else {
-            record.runleash_version.clone()
-        },
-        label: record.base.label.clone(),
-        command: record.command.clone(),
-        cwd,
-        cwd_b64,
-        outcome: RunOutcome::SupervisorLost,
-        reason: Some(RunReason::SupervisorLost),
-        exit_code: None,
-        workload: None,
-        queued_at: record
-            .base
-            .queued_at
-            .clone()
-            .unwrap_or_else(|| now_rfc3339.clone()),
-        started_at: record.base.started_at.clone(),
-        finished_at: now_rfc3339,
-        queue_ms: record.queue_ms,
-        elapsed_ms: 0,
-        slot: record.base.slot,
-        limits,
-        memory,
-        disk,
-        log,
-        reap: Some(ReapReceipt {
-            signals,
-            lingering: Vec::new(),
-            survivors,
-            tmp_removed,
-            tmp_path,
-            tmp_path_b64,
-        }),
-        warnings,
     }
 }
 
@@ -869,6 +803,10 @@ mod tests {
                 start: Some(u64::MAX),
             }),
             ControlFrame::Proc(ProcId {
+                pid: 99999,
+                start: Some(123_456_789),
+            }),
+            ControlFrame::Retired(ProcId {
                 pid: 99999,
                 start: Some(123_456_789),
             }),
@@ -1094,12 +1032,90 @@ mod tests {
     }
 
     #[test]
+    fn r2_recovery_reports_helpers_first_seen_on_the_last_confirmation_scan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LateHelpers(AtomicUsize);
+
+        impl ProcessTable for LateHelpers {
+            fn snapshot(&self) -> io::Result<Vec<ProcInfo>> {
+                // Each reap sees an empty tree. Its confirmation sees a new helper
+                // carrying our run marker, gone by the start of the next pass.
+                let scan = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                if scan % 2 == 1 {
+                    return Ok(Vec::new());
+                }
+                let pid = 500 + i32::try_from(scan / 2).unwrap();
+                Ok(vec![ProcInfo {
+                    id: ProcId {
+                        pid,
+                        start: Some(1000),
+                    },
+                    ppid: 1,
+                    pgid: pid,
+                    sid: pid,
+                    uid: 1000,
+                    name: OsString::from("helper"),
+                    zombie: false,
+                }])
+            }
+
+            fn lookup(&self, _pid: i32) -> Result<ProcInfo, ProbeError> {
+                Err(ProbeError::Gone)
+            }
+
+            fn run_marker(&self, _id: ProcId) -> RunMarker {
+                RunMarker::Value(OsString::from("late"))
+            }
+
+            fn holds_pipe(&self, _id: ProcId, _pipes: &[PipeId]) -> Result<bool, ProbeError> {
+                Ok(false)
+            }
+
+            fn command(&self, _id: ProcId) -> Option<CommandLine> {
+                None
+            }
+        }
+
+        let table = LateHelpers(AtomicUsize::new(0));
+        let mut warnings = Vec::new();
+        let (signals, survivors) = reap_for_recovery(
+            &table,
+            &FakeRecoveryOs::default(),
+            None,
+            &HashSet::new(),
+            &[],
+            Some(OsStr::new("late")),
+            &HashSet::new(),
+            true,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            &mut warnings,
+        );
+        let last_pid = 500 + i32::try_from(MAX_RECOVERY_PASSES).unwrap();
+        assert_eq!(table.0.load(Ordering::Relaxed), 2 * MAX_RECOVERY_PASSES);
+        assert!(signals.is_empty());
+        assert_eq!(warnings, [RunWarning::ReapIncomplete]);
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].pid, last_pid);
+        assert_eq!(survivors[0].name, "helper");
+        assert_eq!(survivors[0].status, None);
+    }
+
+    #[test]
     fn reap_for_recovery_reports_reap_incomplete_on_snapshot_failure() {
-        struct FailingTable;
+        struct FailingTable {
+            partial: bool,
+        }
 
         impl ProcessTable for FailingTable {
             fn snapshot(&self) -> io::Result<Vec<ProcInfo>> {
-                Err(io::Error::other("proc table unreadable"))
+                if self.partial {
+                    Ok(Vec::new())
+                } else {
+                    Err(io::Error::other("proc table unreadable"))
+                }
             }
 
             fn lookup(&self, _pid: i32) -> Result<ProcInfo, ProbeError> {
@@ -1130,21 +1146,25 @@ mod tests {
         };
         let stored = HashSet::from([leader]);
         let excluded = HashSet::from([100, 101]);
-        let mut warnings = Vec::new();
-        let (_sigs, _survivors) = reap_for_recovery(
-            &FailingTable,
-            &control,
-            Some(leader),
-            &stored,
-            &[],
-            Some(OsStr::new("run-fail")),
-            &excluded,
-            true,
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-            &mut warnings,
-        );
-        assert!(warnings.contains(&RunWarning::ReapIncomplete));
+        for partial in [false, true] {
+            let mut warnings = Vec::new();
+            let (signals, _) = reap_for_recovery(
+                &FailingTable { partial },
+                &control,
+                Some(leader),
+                &stored,
+                &[],
+                Some(OsStr::new("run-fail")),
+                &excluded,
+                true,
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                &mut warnings,
+            );
+            assert!(warnings.contains(&RunWarning::ReapIncomplete));
+            assert!(signals.is_empty());
+        }
+        assert!(control.signals.lock().unwrap().is_empty());
     }
 }

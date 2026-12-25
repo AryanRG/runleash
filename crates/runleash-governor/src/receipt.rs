@@ -232,10 +232,10 @@ pub fn write_receipt_no_replace<F: SafeFs>(
     path: &Path,
     receipt: &RunReceipt,
 ) -> io::Result<ReceiptWriteOutcome> {
-    let parent = path
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "receipt path has no parent"))?;
     let target_name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

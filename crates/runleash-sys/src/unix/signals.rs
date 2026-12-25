@@ -94,6 +94,9 @@ impl fmt::Debug for SignalPipe {
 impl SignalPipe {
     /// Installs supervisor signal handlers before joining the slot queue (section 5.4).
     pub fn install() -> io::Result<Self> {
+        // An inherited SIG_IGN auto-reaps children on Linux. Both waitid watchers
+        // need waitable children, and the leader's zombie must reserve its PID (R3).
+        default_signal(libc::SIGCHLD)?;
         ignore_signal(SIGPIPE)?;
         ignore_signal(SIGTSTP)?;
         let signals = Signals::new(SUPERVISOR_CANCEL_SIGNALS)?;

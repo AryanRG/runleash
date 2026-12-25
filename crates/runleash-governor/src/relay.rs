@@ -4,16 +4,16 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use runleash_core::config::{OnLogCap, OutputMode};
-use runleash_sys::unix::spawn::{poll_readable, read_fd, set_nonblocking};
+use runleash_sys::unix::spawn::{poll_readable, poll_writable, read_fd, set_nonblocking, write_fd};
 
 /// Ring buffer tail size preserved when `on_log_cap = "truncate"` (section 3.3.7: 256 KiB).
 pub const TRUNCATE_TAIL_BYTES: usize = 256 * 1024;
@@ -172,6 +172,10 @@ impl LogSink {
             let _ = file.flush();
             live_bytes.store(self.file_bytes, Ordering::Relaxed);
         }
+        // A thread still inside a slow caller write must not retain the cap notifier
+        // (the supervisor joins its receiver) or append any more bytes after finish.
+        self.notify_cap_hit = None;
+        self.file = None;
         RelaySummary {
             bytes_written: self.file_bytes,
             truncated: self.truncated,
@@ -180,57 +184,152 @@ impl LogSink {
     }
 }
 
-/// Which caller stream a relay forwards bytes to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CallerStream {
-    Stdout,
-    Stderr,
+/// Shared relay state. Never hold the sink or a Rust stdio lock while forwarding.
+#[derive(Debug)]
+struct RelayState {
+    sink: Mutex<LogSink>,
+    live_log_bytes: AtomicU64,
+    log_cap_hit: AtomicBool,
+    truncated: AtomicBool,
+    deadline: OnceLock<Instant>,
+    forward_to_caller: bool,
 }
 
 /// Live handle to the running stdout and stderr relay threads.
 #[derive(Debug)]
 pub struct RelayHandle {
-    sink: Arc<Mutex<LogSink>>,
-    live_log_bytes: Arc<AtomicU64>,
-    log_cap_hit: Arc<AtomicBool>,
-    drain_active: Arc<AtomicBool>,
-    drain_deadline: Arc<Mutex<Option<Instant>>>,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    state: Arc<RelayState>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl RelayHandle {
-    /// Returns the live byte count written to `output.log` so far.
     #[must_use]
     pub fn log_bytes(&self) -> u64 {
-        self.live_log_bytes.load(Ordering::Relaxed)
+        self.state.live_log_bytes.load(Ordering::Relaxed)
     }
 
-    /// Returns `true` if `on_log_cap = "kill"` reached `log_cap_bytes`.
     #[must_use]
     pub fn log_cap_hit(&self) -> bool {
-        self.log_cap_hit.load(Ordering::Acquire)
+        self.state.log_cap_hit.load(Ordering::Acquire)
     }
 
-    /// Transitions both relays to post-reap drain mode with a bounded deadline (up to 2 s,
-    /// section 5.2), joins both threads, flushes any truncation tail, and returns the
-    /// final [`RelaySummary`].
-    pub fn drain_and_finish(mut self, max_drain: Duration) -> RelaySummary {
+    pub(crate) fn truncated(&self) -> bool {
+        self.state.truncated.load(Ordering::Relaxed)
+    }
+
+    /// Open the log and configure input pipes before forking. Start threads only after exec.
+    pub(crate) fn prepare(
+        stdout_read: &OwnedFd,
+        stderr_read: &OwnedFd,
+        cfg: RelayConfig<'_>,
+    ) -> io::Result<Self> {
+        set_nonblocking(stdout_read, true)?;
+        set_nonblocking(stderr_read, true)?;
+        let log_file = if matches!(cfg.output_mode, OutputMode::Log | OutputMode::Both) {
+            #[cfg(feature = "test-hooks")]
+            if std::env::var("RUNLEASH_TEST_FAULT").as_deref() == Ok("fail_log_create") {
+                return Err(io::Error::other("injected log creation failure"));
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(cfg.log_path)?;
+            Some(file)
+        } else {
+            None
+        };
+        let sink = LogSink::new(
+            log_file,
+            cfg.log_cap_bytes,
+            cfg.on_log_cap,
+            cfg.notify_cap_hit,
+        );
+        let forward_to_caller = matches!(cfg.output_mode, OutputMode::Stream | OutputMode::Both);
+        Ok(Self {
+            state: Arc::new(RelayState {
+                sink: Mutex::new(sink),
+                live_log_bytes: AtomicU64::new(0),
+                log_cap_hit: AtomicBool::new(false),
+                truncated: AtomicBool::new(false),
+                deadline: OnceLock::new(),
+                forward_to_caller,
+            }),
+            threads: Vec::with_capacity(2),
+        })
+    }
+
+    pub(crate) fn start(mut self, stdout: OwnedFd, stderr: OwnedFd) -> io::Result<Self> {
+        self.spawn_relay("runleash-stdout", stdout, io::stdout())?;
+        if let Err(err) = self.spawn_relay("runleash-stderr", stderr, io::stderr()) {
+            self.drain_and_finish(Duration::ZERO);
+            return Err(err);
+        }
+        Ok(self)
+    }
+
+    fn spawn_relay(
+        &mut self,
+        name: &str,
+        pipe: OwnedFd,
+        output: impl AsFd + Send + 'static,
+    ) -> io::Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if name == "runleash-stderr"
+            && std::env::var("RUNLEASH_TEST_FAULT").as_deref() == Ok("fail_stderr_relay")
+        {
+            return Err(io::Error::other("injected relay startup failure"));
+        }
+        let state = Arc::clone(&self.state);
+        let handle = thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || relay_loop(pipe, output.as_fd(), &state))?;
+        self.threads.push(handle);
+        Ok(())
+    }
+
+    /// Both input and output waits share the same post-reap deadline (section 5.2).
+    pub fn drain_and_finish(self, max_drain: Duration) -> RelaySummary {
         let deadline = Instant::now() + max_drain;
-        if let Ok(mut guard) = self.drain_deadline.lock() {
-            *guard = Some(deadline);
+        let _ = self.state.deadline.set(deadline);
+        for handle in self.threads {
+            join_until(handle, deadline);
         }
-        self.drain_active.store(true, Ordering::Release);
-        if let Some(handle) = self.stdout_thread.take() {
-            let _ = handle.join();
+        let mut sink = self
+            .state
+            .sink
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        sink.finish(&self.state.live_log_bytes)
+    }
+}
+
+// Readiness can race with other writers, and some devices ignore nonblocking mode.
+// Never join an unfinished thread past the deadline, even if a syscall is still pending.
+fn join_until(handle: JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
         }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
-        match self.sink.lock() {
-            Ok(mut sink) => sink.finish(&self.live_log_bytes),
-            Err(poisoned) => poisoned.into_inner().finish(&self.live_log_bytes),
-        }
+        thread::sleep(remaining.min(Duration::from_millis(2)));
+    }
+    let _ = handle.join();
+}
+
+/// A blocked stderr must not hold the slot even when receipt storage also fails.
+pub(crate) fn write_stderr_line(mut line: String) {
+    line.push('\n');
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let writer = thread::Builder::new()
+        .name("runleash-diagnostic".to_owned())
+        .spawn(move || {
+            let stop = OnceLock::new();
+            let _ = stop.set(deadline);
+            let _ = forward(io::stderr().as_fd(), line.as_bytes(), &stop);
+        });
+    if let Ok(handle) = writer {
+        join_until(handle, deadline);
     }
 }
 
@@ -251,181 +350,85 @@ pub fn start_relays(
     stderr_read: OwnedFd,
     cfg: RelayConfig<'_>,
 ) -> io::Result<RelayHandle> {
-    set_nonblocking(&stdout_read, true)?;
-    set_nonblocking(&stderr_read, true)?;
-
-    let write_to_log = matches!(cfg.output_mode, OutputMode::Log | OutputMode::Both);
-    let forward_to_caller = matches!(cfg.output_mode, OutputMode::Stream | OutputMode::Both);
-
-    let log_file = if write_to_log {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(cfg.log_path)?;
-        Some(file)
-    } else {
-        None
-    };
-
-    let sink = Arc::new(Mutex::new(LogSink::new(
-        log_file,
-        cfg.log_cap_bytes,
-        cfg.on_log_cap,
-        cfg.notify_cap_hit,
-    )));
-    let live_log_bytes = Arc::new(AtomicU64::new(0));
-    let log_cap_hit = Arc::new(AtomicBool::new(false));
-    let drain_active = Arc::new(AtomicBool::new(false));
-    let drain_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-
-    let stdout_thread = {
-        let sink = Arc::clone(&sink);
-        let live_bytes = Arc::clone(&live_log_bytes);
-        let hit_flag = Arc::clone(&log_cap_hit);
-        let drain_flag = Arc::clone(&drain_active);
-        let deadline = Arc::clone(&drain_deadline);
-        thread::Builder::new()
-            .name("runleash-stdout".to_owned())
-            .spawn(move || {
-                relay_loop(
-                    stdout_read,
-                    CallerStream::Stdout,
-                    forward_to_caller,
-                    sink,
-                    live_bytes,
-                    hit_flag,
-                    drain_flag,
-                    deadline,
-                );
-            })?
-    };
-
-    let stderr_thread = {
-        let sink = Arc::clone(&sink);
-        let live_bytes = Arc::clone(&live_log_bytes);
-        let hit_flag = Arc::clone(&log_cap_hit);
-        let drain_flag = Arc::clone(&drain_active);
-        let deadline = Arc::clone(&drain_deadline);
-        thread::Builder::new()
-            .name("runleash-stderr".to_owned())
-            .spawn(move || {
-                relay_loop(
-                    stderr_read,
-                    CallerStream::Stderr,
-                    forward_to_caller,
-                    sink,
-                    live_bytes,
-                    hit_flag,
-                    drain_flag,
-                    deadline,
-                );
-            })?
-    };
-
-    Ok(RelayHandle {
-        sink,
-        live_log_bytes,
-        log_cap_hit,
-        drain_active,
-        drain_deadline,
-        stdout_thread: Some(stdout_thread),
-        stderr_thread: Some(stderr_thread),
-    })
+    RelayHandle::prepare(&stdout_read, &stderr_read, cfg)?.start(stdout_read, stderr_read)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn relay_loop(
-    pipe_read: OwnedFd,
-    stream: CallerStream,
-    forward_to_caller: bool,
-    sink: Arc<Mutex<LogSink>>,
-    live_bytes: Arc<AtomicU64>,
-    hit_flag: Arc<AtomicBool>,
-    drain_active: Arc<AtomicBool>,
-    drain_deadline: Arc<Mutex<Option<Instant>>>,
-) {
-    let mut buf = [0u8; RELAY_CHUNK_BYTES];
-    let mut deadline_opt: Option<Instant> = None;
+fn poll_slice(deadline: &OnceLock<Instant>) -> Option<i32> {
+    let Some(end) = deadline.get() else {
+        return Some(RELAY_POLL_MS);
+    };
+    let remaining = end.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(
+        i32::try_from(remaining.as_millis())
+            .unwrap_or(RELAY_POLL_MS)
+            .clamp(1, RELAY_POLL_MS),
+    )
+}
 
-    loop {
-        if deadline_opt.is_none() && drain_active.load(Ordering::Acquire) {
-            deadline_opt = drain_deadline.lock().ok().and_then(|g| *g);
+fn forward(
+    output: BorrowedFd<'_>,
+    mut data: &[u8],
+    deadline: &OnceLock<Instant>,
+) -> io::Result<()> {
+    // O_NONBLOCK on inherited stdio (even a dup) would also change the caller's
+    // open file description. Poll in short slices and write at most POSIX PIPE_BUF.
+    while !data.is_empty() {
+        let Some(ms) = poll_slice(deadline) else {
+            return Err(io::ErrorKind::TimedOut.into());
+        };
+        let status = poll_writable(output, ms)?;
+        if status.hup {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let poll_ms = match deadline_opt {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    break;
-                }
-                let rem_ms = dl.saturating_duration_since(now).as_millis();
-                i32::try_from(rem_ms)
-                    .unwrap_or(RELAY_POLL_MS)
-                    .clamp(1, RELAY_POLL_MS)
-            }
-            None => RELAY_POLL_MS,
-        };
+        // Some descriptors cannot be polled. Let the write distinguish EPIPE
+        // from other errors in that case.
+        if !status.ready && !status.err {
+            continue;
+        }
+        match write_fd(output, &data[..data.len().min(512)]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
 
-        let status = match poll_readable(pipe_read.as_fd(), poll_ms) {
-            Ok(s) => s,
-            Err(_) => break,
+fn relay_loop(pipe: OwnedFd, output: BorrowedFd<'_>, state: &RelayState) {
+    let mut buf = [0u8; RELAY_CHUNK_BYTES];
+    while let Some(ms) = poll_slice(&state.deadline) {
+        let Ok(status) = poll_readable(pipe.as_fd(), ms) else {
+            break;
         };
-
         if !status.ready && !status.hup && !status.err {
             continue;
         }
-
-        loop {
-            // Section 5.2: enforce the 2 s drain bound even if a surviving child
-            // (`REAP_INCOMPLETE`) continuously floods the pipe without hitting WouldBlock.
-            if deadline_opt.is_none() && drain_active.load(Ordering::Acquire) {
-                deadline_opt = drain_deadline.lock().ok().and_then(|g| *g);
-            }
-            if deadline_opt.is_some_and(|dl| Instant::now() >= dl) {
-                return;
-            }
-
-            match read_fd(pipe_read.as_fd(), &mut buf) {
-                Ok(0) => {
-                    // Clean EOF on workload pipe.
-                    return;
+        match read_fd(pipe.as_fd(), &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if let Ok(mut sink) = state.sink.lock() {
+                    sink.write_chunk(chunk, &state.live_log_bytes, &state.log_cap_hit);
+                    state.truncated.store(sink.truncated, Ordering::Relaxed);
                 }
-                Ok(n) => {
-                    let chunk = &buf[..n];
-                    if let Ok(mut guard) = sink.lock() {
-                        guard.write_chunk(chunk, &live_bytes, &hit_flag);
-                    }
-                    if forward_to_caller {
-                        let write_res = match stream {
-                            CallerStream::Stdout => {
-                                let mut out = io::stdout().lock();
-                                out.write_all(chunk).and_then(|()| out.flush())
-                            }
-                            CallerStream::Stderr => {
-                                let mut err = io::stderr().lock();
-                                err.write_all(chunk).and_then(|()| err.flush())
-                            }
-                        };
-                        if let Err(err) = write_res {
-                            if err.kind() == io::ErrorKind::BrokenPipe {
-                                // Section 3.3.6: caller closed stdout/stderr early; close the
-                                // matching workload pipe immediately so the workload sees
-                                // SIGPIPE/EPIPE and does not hang.
-                                drop(pipe_read);
-                                return;
-                            }
+                if state.forward_to_caller {
+                    if let Err(err) = forward(output, chunk, &state.deadline) {
+                        // On early close, let the matching workload pipe deliver SIGPIPE.
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
+                        ) {
+                            break;
                         }
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if status.hup || status.err {
-                        return;
-                    }
-                    break;
-                }
-                Err(_) => return,
             }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock && !status.hup && !status.err => {}
+            Err(_) => break,
         }
     }
 }

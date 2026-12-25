@@ -157,12 +157,17 @@ pub struct TreeScanOptions<'a> {
 /// Result of one process-tree tracking pass over a snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct TreeUpdate {
-    /// All live processes belonging to this run in the snapshot (including zombies), sorted by PID.
+    /// Snapshot and lookup-confirmed processes, including zombies, sorted by PID.
     pub live: Vec<ProcInfo>,
     /// Live non-zombie processes belonging to this run (for memory sampling and reap completion).
     pub live_non_zombie: Vec<ProcInfo>,
     /// Identities newly added to `TrackedTree::tracked` during this pass.
     pub newly_tracked: Vec<ProcId>,
+    /// Identities confirmed gone or replaced since the last pass.
+    pub retired: Vec<ProcId>,
+    /// Missing from the snapshot and neither verified nor confirmed gone by lookup.
+    /// Kept for retry, never used as signal targets or as evidence of a live parent.
+    pub unresolved: Vec<ProcId>,
     /// True if the live process count exceeds `FORK_BOMB_THRESHOLD` (4,096).
     pub fork_bomb: bool,
 }
@@ -271,8 +276,37 @@ impl TrackedTree {
             }
         }
 
+        // Both OS snapshots can omit individual processes. A matching lookup
+        // restores Rule 3 before expanding descendants, even outside our session.
+        let mut retired = Vec::new();
+        let mut unresolved = Vec::new();
+        self.tracked.retain(|id| {
+            let keep = if id.pid <= 1 || opts.excluded_pids.contains(&id.pid) {
+                false
+            } else if let Some(info) = live_by_pid.get(&id.pid) {
+                info.id.start.is_none() || info.id == *id
+            } else {
+                match table.lookup(id.pid) {
+                    Ok(info) if id.start.is_some() && info.id == *id => {
+                        live_by_pid.insert(id.pid, info);
+                        true
+                    }
+                    Ok(info) if id.start.is_some() && info.id.start.is_some() => false,
+                    Err(ProbeError::Gone) => false,
+                    Ok(_) | Err(ProbeError::Denied | ProbeError::Other(_)) => {
+                        unresolved.push(*id);
+                        true
+                    }
+                }
+            };
+            if !keep {
+                retired.push(*id);
+            }
+            keep
+        });
+
         // Fixed-point expansion: Rule 2 (children of currently verified live tracked processes).
-        // Because `live_by_pid` holds only processes verified in this snapshot, a previously
+        // Because `live_by_pid` holds only processes verified on this pass, a previously
         // tracked PID whose start time changed is absent from `live_by_pid` and cannot pull
         // its new children into the tree. Parent PID 1 (and <= 0) is explicitly excluded.
         loop {
@@ -294,6 +328,7 @@ impl TrackedTree {
             }
         }
 
+        unresolved.retain(|id| !live_by_pid.contains_key(&id.pid));
         let mut live: Vec<ProcInfo> = live_by_pid.into_values().collect();
         live.sort_by_key(|p| p.id.pid);
 
@@ -311,6 +346,8 @@ impl TrackedTree {
             live,
             live_non_zombie,
             newly_tracked,
+            retired,
+            unresolved,
             fork_bomb,
         }
     }
@@ -405,6 +442,8 @@ mod tests {
 
     #[derive(Default)]
     struct MockTable {
+        denied: Option<i32>,
+        omitted: Option<ProcInfo>,
         markers: HashMap<ProcId, RunMarker>,
         pipes: HashMap<ProcId, HashSet<PipeId>>,
     }
@@ -414,8 +453,15 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn lookup(&self, _pid: i32) -> Result<ProcInfo, ProbeError> {
-            Err(ProbeError::Gone)
+        fn lookup(&self, pid: i32) -> Result<ProcInfo, ProbeError> {
+            if self.denied == Some(pid) {
+                return Err(ProbeError::Denied);
+            }
+            self.omitted
+                .as_ref()
+                .filter(|p| p.id.pid == pid)
+                .cloned()
+                .ok_or(ProbeError::Gone)
         }
 
         fn run_marker(&self, id: ProcId) -> RunMarker {
@@ -723,6 +769,66 @@ mod tests {
 
         let new_pids: HashSet<i32> = update.newly_tracked.iter().map(|id| id.pid).collect();
         assert_eq!(new_pids, HashSet::from([501, 601, 602, 700, 701, 800, 801]));
+    }
+
+    #[test]
+    fn r2_lookup_restores_an_omitted_parent_before_descendant_discovery() {
+        let parent = proc_info(600, Some(2), 1, 600, 600);
+        let child = proc_info(601, Some(3), 600, 601, 601);
+        let mut tree = TrackedTree::from_stored(None, [parent.id]);
+        let mut table = MockTable {
+            omitted: Some(parent.clone()),
+            ..MockTable::default()
+        };
+        let opts = TreeScanOptions {
+            run_id: None,
+            scan_markers: false,
+            session_confirmed: false,
+            supervisor_pid: None,
+            preexisting_supervisor_children: &HashSet::new(),
+            excluded_pids: &HashSet::new(),
+        };
+        let update = tree.update(std::slice::from_ref(&child), &table, &opts);
+        assert_eq!(update.newly_tracked, [child.id]);
+        assert_eq!(update.live_non_zombie, [parent.clone(), child]);
+
+        // Lookup must still reject PID reuse, even if the replacement has children.
+        table.omitted = Some(proc_info(600, Some(4), 1, 600, 600));
+        let other = proc_info(602, Some(5), 600, 600, 600);
+        let update = tree.update(&[other], &table, &opts);
+        assert!(update.live.is_empty());
+        assert!(update.retired.contains(&parent.id));
+    }
+
+    #[test]
+    fn r2_tracking_retires_dead_workers_but_keeps_unreadable_escapees() {
+        let leader = proc_info(500, Some(1), 100, 500, 500);
+        let escapee = proc_info(501, Some(2), 1, 501, 501);
+        let mut tree = TrackedTree::from_stored(Some(leader.id), [escapee.id]);
+        let table = MockTable {
+            denied: Some(escapee.id.pid),
+            ..MockTable::default()
+        };
+        let empty = HashSet::new();
+        let opts = TreeScanOptions {
+            run_id: None,
+            scan_markers: false,
+            session_confirmed: true,
+            supervisor_pid: None,
+            preexisting_supervisor_children: &empty,
+            excluded_pids: &HashSet::new(),
+        };
+        let partial = tree.update(std::slice::from_ref(&leader), &table, &opts);
+        assert_eq!(partial.unresolved, [escapee.id]);
+        for start in 3..30_005 {
+            let worker = proc_info(502, Some(start), 500, 500, 500);
+            tree.update(&[leader.clone(), worker], &table, &opts);
+            assert_eq!(tree.tracked.len(), 3);
+        }
+        let update = tree.update(&[leader, escapee.clone()], &table, &opts);
+        assert!(update.live.contains(&escapee));
+        assert!(update.newly_tracked.is_empty());
+        assert_eq!(tree.tracked.len(), 2);
     }
 
     #[test]
