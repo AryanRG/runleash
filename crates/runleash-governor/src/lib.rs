@@ -13,3 +13,12 @@ pub mod state;
 pub mod status;
 pub mod supervisor;
 pub mod tmpdir;
+
+pub use live_runs::{
+    ActiveRunInfo, SlotReader, StateDirHealth, StateLiveRuns, StateSnapshot, WaitingTicketInfo,
+};
+pub use queue::{
+    CapacityDecision, QueueError, QueueRequest, QueueWaitReason, QueueWaitUpdate, SlotLease,
+    acquire_slot, acquire_slot_simple,
+};
+pub use state::{RunPhase, RunRecord, StateLayout, TicketRecord};
