@@ -3776,3 +3776,107 @@ fn m8_status_read_only_missing_dir_live_active_waiting_recent_receipt_missing_an
     let wait_status = child_wait.wait().expect("waiter exit");
     assert_eq!(wait_status.code(), Some(0));
 }
+
+#[test]
+fn run_unwritable_state_dir_exits_125_with_sandbox_diagnostic() {
+    let env = TestEnv::new().expect("create isolated test env");
+    let workdir = TempDir::new().expect("create workdir");
+    let ro_parent = TempDir::new().expect("create ro parent");
+    let blocked_state = ro_parent.path().join("state");
+    let marker = workdir.path().join("workload-ran");
+
+    fs::set_permissions(ro_parent.path(), fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 ro_parent");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut cmd);
+    cmd.env("RUNLEASH_STATE_DIR", &blocked_state);
+    let out = cmd
+        .current_dir(workdir.path())
+        .args([
+            "run",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch '{}'", marker.display()),
+        ])
+        .output()
+        .expect("run runleash with unwritable state_dir");
+
+    let _ = fs::set_permissions(ro_parent.path(), fs::Permissions::from_mode(0o755));
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "stderr:\n{stderr}");
+    assert!(
+        !marker.exists(),
+        "workload must never run when state_dir is unwritable"
+    );
+    assert!(
+        stderr.contains(&blocked_state.display().to_string()),
+        "stderr must name blocked state_dir `{}`:\n{stderr}",
+        blocked_state.display()
+    );
+    assert!(
+        stderr.contains("hook.mode = \"observe\""),
+        "stderr must mention hook.mode = \"observe\":\n{stderr}"
+    );
+}
+
+#[test]
+fn run_unwritable_tmp_root_exits_125_with_sandbox_diagnostic() {
+    let env = TestEnv::new().expect("create isolated test env");
+    let workdir = TempDir::new().expect("create workdir");
+    // Short path under `/tmp` satisfies the 60-byte Unix socket headroom check on both Linux and macOS.
+    let ro_tmp = tempfile::Builder::new()
+        .prefix("rl")
+        .tempdir_in("/tmp")
+        .expect("create short tmp_root");
+    let resolved_tmp = fs::canonicalize(ro_tmp.path()).expect("canonicalize tmp_root");
+    let marker = workdir.path().join("workload-ran");
+
+    let cfg_path = workdir.path().join("global.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "version = 1\n\n[run]\ntmp_root = \"{}\"\n",
+            resolved_tmp.display()
+        ),
+    )
+    .expect("write global config");
+
+    fs::set_permissions(&resolved_tmp, fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 tmp_root");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut cmd);
+    cmd.env("RUNLEASH_CONFIG", &cfg_path);
+    let out = cmd
+        .current_dir(workdir.path())
+        .args([
+            "run",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch '{}'", marker.display()),
+        ])
+        .output()
+        .expect("run runleash with unwritable tmp_root");
+
+    let _ = fs::set_permissions(&resolved_tmp, fs::Permissions::from_mode(0o755));
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "stderr:\n{stderr}");
+    assert!(
+        !marker.exists(),
+        "workload must never run when tmp_root is unwritable"
+    );
+    assert!(
+        stderr.contains(&resolved_tmp.display().to_string()),
+        "stderr must name blocked tmp_root `{}`:\n{stderr}",
+        resolved_tmp.display()
+    );
+    assert!(
+        stderr.contains("hook.mode = \"observe\""),
+        "stderr must mention hook.mode = \"observe\":\n{stderr}"
+    );
+}

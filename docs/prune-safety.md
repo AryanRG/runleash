@@ -14,9 +14,9 @@
 
 ### Forbidden scan roots and execution guards
 
-- `runleash prune` refuses `/`, system directories (`/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/lib`, `/lib64`, `/System`, `/Library`, `/Applications`, `/private`, `/proc`, `/sys`, `/dev`), and the resolved home directory itself. Subdirectories of home (such as `~/code`) are allowed.
+- `runleash prune` refuses exact top-level roots (`/`, `/var`, `/private`, `/private/var`, `/tmp`, `/private/tmp`, `/home`, `/Users`, `/Volumes`, `/opt`, `/srv`, `/snap`) and the resolved home directory itself, while allowing subdirectories beneath them (such as `~/code`). It refuses full system directory subtrees (`/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`, `/etc`, `/private/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/root`, `/run`, `/System`, `/Library`, `/Applications`, `/cores`), rejecting both the directory itself and any path inside it.
 - `--apply` requires interactive confirmation when stdin is a terminal, or `--yes` when stdin is not a terminal.
-- `runleash prune --apply` refuses to run as `root` (and `runleash` refuses to run setuid).
+- `runleash prune --apply` refuses to run as `root` (and `runleash` refuses to run setuid or setgid).
 - `runleash prune --apply` acquires an exclusive lock on `<state>/prune.lock` for the full duration of recovery and deletion; a concurrent `--apply` exits with `1` without touching anything.
 
 ## Artifact signatures

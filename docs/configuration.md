@@ -56,14 +56,14 @@ The global `[policy]` table defines hard bounds so an agent or project file cann
 | Key | Default | Effect |
 | --- | --- | --- |
 | `max_memory` | `75%` of smallest memory scope RAM | Upper bound on `run.memory`. |
-| `max_timeout` | `2h` | Upper bound on `run.timeout`. A timeout of `0` (unlimited) always exceeds any finite `max_timeout`. |
+| `max_timeout` | `2h` | Upper bound on `run.timeout` (must be positive, `> 0`). Because `policy.max_timeout` is always finite, `run.timeout = "0"` (unlimited) is always clamped to `policy.max_timeout` in a project file or rejected with exit `2` in a global file, environment variable, or CLI flag. |
 | `min_disk_floor` | `5GiB` | Lower bound on `run.disk_floor`. |
 | `allow_project_env` | `false` | When `false`, `[run.env]` entries in a project `runleash.toml` are ignored. |
 
 How ceiling violations are handled depends on where the value came from:
 
-- **Project `runleash.toml`**: the value is clamped to the policy ceiling and a warning is printed.
-- **Environment variable or CLI flag**: rejected with exit code `2` (usage/config error) before anything is started.
+- **Project `runleash.toml`** (or machine defaults): the value is clamped to the policy ceiling and a warning is printed.
+- **Explicit global `runleash.toml` value, environment variable, or CLI flag**: rejected with exit code `2` (usage/config error) before anything is started.
 
 `[policy]` is a guardrail against mistakes and runaway agents, not a security boundary: an agent running under your user account has filesystem access to edit your global config unless restricted by an external sandbox.
 
@@ -101,7 +101,7 @@ count = 2                    # default: clamp(round(RAM_GiB / 8), 1, 4)
 
 [run]
 memory = "4GiB"              # default: (RAM * 0.5) / slots.count
-timeout = "30m"              # wall-clock limit after workload start; "0" disables
+timeout = "30m"              # wall-clock limit after workload start (capped by policy.max_timeout; "0" is rejected in global config/env/CLI)
 queue_timeout = "30m"        # max wait in slot queue; "0" tries once
 disk_floor = "10GiB"         # min free space on cwd, tmp_root, and state_dir volumes
 log_cap = "64MiB"            # max output.log size
@@ -166,12 +166,12 @@ keep = ["fixtures/venv"]
 
 ### `[slots]`
 
-- `count`: maximum concurrent governed runs for this user. Each active run records its configured slot count; if concurrent invocations disagree (for example due to `--config` or `--no-global-config`), the lower slot count applies and a warning is printed.
+- `count`: maximum concurrent governed runs for this user. Each waiter counts all currently held slot files in `<state>/slots/` against its configured `slots.count` before acquiring a free slot, so lowering `slots.count` while higher-numbered slots are active still prevents new runs from exceeding the lower limit.
 
 ### `[run]`
 
 - `memory`: physical memory cap across the entire process tree.
-- `timeout`: monotonic wall-clock timeout after the workload starts (pauses during system sleep). `"0"` disables timeout if permitted by `policy.max_timeout`.
+- `timeout`: monotonic wall-clock timeout after the workload starts (pauses during system sleep). Because `policy.max_timeout` must be positive (`> 0`), `run.timeout = "0"` (unlimited) is always clamped to `policy.max_timeout` in a project file or rejected with exit `2` in a global file, environment variable, or CLI flag.
 - `queue_timeout`: maximum time to wait for a slot and capacity. `"0"` fails immediately with exit `75` if no slot or capacity is available.
 - `disk_floor`: minimum free space for the current user (`f_bavail`) on the volumes hosting the working directory, temp root, and state directory. Below floor fails immediately with exit `122`.
 - `log_cap` and `on_log_cap`: caps `<state>/runs/<run_id>/output.log`. `"truncate"` stops appending at the cap, buffers the final 256 KiB in memory, and appends that tail with a truncation marker at exit while continuing to stream to the caller. `"kill"` stops the workload with exit `123` (`LOG_CAP`).

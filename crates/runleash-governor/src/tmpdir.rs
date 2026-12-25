@@ -36,6 +36,16 @@ pub struct RunTmpDir {
     pub in_memory: bool,
 }
 
+/// Returns `true` when an I/O error indicates a write or access block such as a read-only
+/// filesystem or sandbox/permission denial (section 3.8.6).
+#[must_use]
+pub(crate) fn is_write_blocked_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
 /// Error returned when validating or creating a private per-run temp directory.
 #[derive(Debug)]
 pub enum TmpDirError {
@@ -43,14 +53,18 @@ pub enum TmpDirError {
     /// socket headroom). Maps to exit code 2.
     Config(String),
     /// Filesystem or OS error while resolving or creating the directory. Maps to exit 125.
-    Io(io::Error),
+    Io { path: PathBuf, source: io::Error },
 }
 
 impl fmt::Display for TmpDirError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(msg) => f.write_str(msg),
-            Self::Io(err) => write!(f, "failed to create private temp directory: {err}"),
+            Self::Io { path, source } => write!(
+                f,
+                "failed to create private temp directory under `{}`: {source}",
+                path.display()
+            ),
         }
     }
 }
@@ -59,7 +73,7 @@ impl std::error::Error for TmpDirError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Config(_) => None,
-            Self::Io(err) => Some(err),
+            Self::Io { source, .. } => Some(source),
         }
     }
 }
@@ -88,16 +102,30 @@ pub fn validate_configured_tmp_root(tmp_root: &TmpRoot) -> Result<Option<PathBuf
         return Ok(None);
     };
     let resolved = fs::canonicalize(raw).map_err(|err| {
-        TmpDirError::Config(format!(
-            "run.tmp_root `{}` cannot be resolved: {err}",
-            raw.to_string_lossy()
-        ))
+        if is_write_blocked_error(&err) {
+            TmpDirError::Io {
+                path: raw.clone(),
+                source: err,
+            }
+        } else {
+            TmpDirError::Config(format!(
+                "run.tmp_root `{}` cannot be resolved: {err}",
+                raw.to_string_lossy()
+            ))
+        }
     })?;
     let meta = fs::metadata(&resolved).map_err(|err| {
-        TmpDirError::Config(format!(
-            "run.tmp_root `{}` is not accessible: {err}",
-            resolved.to_string_lossy()
-        ))
+        if is_write_blocked_error(&err) {
+            TmpDirError::Io {
+                path: resolved.clone(),
+                source: err,
+            }
+        } else {
+            TmpDirError::Config(format!(
+                "run.tmp_root `{}` is not accessible: {err}",
+                resolved.to_string_lossy()
+            ))
+        }
     })?;
     if !meta.is_dir() {
         return Err(TmpDirError::Config(format!(
@@ -151,7 +179,10 @@ pub fn create_run_tmp_dir(tmp_root: &TmpRoot) -> Result<RunTmpDir, TmpDirError> 
             let resolved = validate_configured_tmp_root(tmp_root)?
                 .ok_or_else(|| TmpDirError::Config("missing resolved tmp_root".to_owned()))?;
             let in_memory = is_in_memory_fs(&resolved).unwrap_or(false);
-            create_in_root(&resolved, in_memory).map_err(TmpDirError::Io)
+            create_in_root(&resolved, in_memory).map_err(|source| TmpDirError::Io {
+                path: resolved,
+                source,
+            })
         }
         TmpRoot::Auto => create_auto_tmp_dir(),
     }
@@ -171,14 +202,18 @@ fn create_auto_tmp_dir() -> Result<RunTmpDir, TmpDirError> {
             }
         }
 
-        let mut last_err: Option<io::Error> = None;
+        let mut first_err: Option<(PathBuf, io::Error)> = None;
 
         // Pass 1: prefer the first writable root that is NOT tmpfs/ramfs (section 3.3.4).
         for (root, in_mem) in &resolved_candidates {
             if !*in_mem {
                 match create_in_root(root, false) {
                     Ok(dir) => return Ok(dir),
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some((root.clone(), err));
+                        }
+                    }
                 }
             }
         }
@@ -189,23 +224,38 @@ fn create_auto_tmp_dir() -> Result<RunTmpDir, TmpDirError> {
             if *in_mem {
                 match create_in_root(root, true) {
                     Ok(dir) => return Ok(dir),
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some((root.clone(), err));
+                        }
+                    }
                 }
             }
         }
 
-        Err(TmpDirError::Io(last_err.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "neither /tmp nor /var/tmp is writable",
-            )
-        })))
+        if let Some((path, source)) = first_err {
+            Err(TmpDirError::Io { path, source })
+        } else {
+            Err(TmpDirError::Io {
+                path: PathBuf::from("/tmp"),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "neither /tmp nor /var/tmp is writable",
+                ),
+            })
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let resolved = fs::canonicalize("/tmp").map_err(TmpDirError::Io)?;
-        create_in_root(&resolved, false).map_err(TmpDirError::Io)
+        let resolved = fs::canonicalize("/tmp").map_err(|source| TmpDirError::Io {
+            path: PathBuf::from("/tmp"),
+            source,
+        })?;
+        create_in_root(&resolved, false).map_err(|source| TmpDirError::Io {
+            path: resolved,
+            source,
+        })
     }
 }
 
@@ -344,5 +394,35 @@ mod tests {
         fs::create_dir_all(&long_root).unwrap();
         let err = validate_configured_tmp_root(&TmpRoot::Path(long_root)).unwrap_err();
         assert!(matches!(err, TmpDirError::Config(_)));
+    }
+
+    #[test]
+    fn unwritable_tmp_root_returns_io_error_with_path() {
+        // Keep path short enough for macOS `/private/tmp/rlXXXXXX` socket headroom (>= 60 bytes).
+        let dir = tempfile::Builder::new()
+            .prefix("rl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let resolved = fs::canonicalize(dir.path()).unwrap();
+        fs::set_permissions(&resolved, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = create_run_tmp_dir(&TmpRoot::Path(resolved.clone()));
+
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        let _ = fs::set_permissions(&resolved, fs::Permissions::from_mode(0o755));
+
+        let err = result.unwrap_err();
+        match &err {
+            TmpDirError::Io { path, source } => {
+                assert_eq!(path, &resolved);
+                assert!(is_write_blocked_error(source), "unexpected err: {source}");
+            }
+            TmpDirError::Config(msg) => panic!("expected TmpDirError::Io, got Config({msg})"),
+        }
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains(&resolved.display().to_string()),
+            "Display should include blocked path: {rendered}"
+        );
     }
 }

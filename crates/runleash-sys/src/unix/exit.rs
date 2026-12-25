@@ -34,3 +34,40 @@ pub fn write_stdout_single(buf: &[u8]) -> io::Result<usize> {
         return Err(err);
     }
 }
+
+/// Returns `true` if real and effective user IDs or group IDs differ, indicating
+/// setuid or setgid execution (section 5.9).
+#[must_use]
+pub fn is_setuid_or_setgid() -> bool {
+    ids_indicate_setuid_or_setgid(
+        rustix::process::getuid().as_raw(),
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    )
+}
+
+/// Pure comparison helper for [`is_setuid_or_setgid`].
+#[must_use]
+pub const fn ids_indicate_setuid_or_setgid(uid: u32, euid: u32, gid: u32, egid: u32) -> bool {
+    uid != euid || gid != egid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_process_is_not_setuid_or_setgid() {
+        assert!(!is_setuid_or_setgid());
+    }
+
+    #[test]
+    fn ids_check_detects_mismatched_uid_or_gid() {
+        assert!(!ids_indicate_setuid_or_setgid(1000, 1000, 1000, 1000));
+        assert!(ids_indicate_setuid_or_setgid(1000, 0, 1000, 1000));
+        assert!(ids_indicate_setuid_or_setgid(0, 1000, 1000, 1000));
+        assert!(ids_indicate_setuid_or_setgid(1000, 1000, 1000, 0));
+        assert!(ids_indicate_setuid_or_setgid(1000, 1000, 500, 1000));
+    }
+}
