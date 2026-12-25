@@ -329,10 +329,10 @@ pub fn sigkill_direct_child(pid: i32) -> io::Result<()> {
 fn convert_waitid_status(status: rustix::process::WaitidStatus) -> Option<ChildWaitStatus> {
     if let Some(code) = status.exit_status() {
         Some(ChildWaitStatus::Exited(code as i32))
-    } else if let Some(sig) = status.terminating_signal() {
-        Some(ChildWaitStatus::Signaled(sig as i32))
     } else {
-        None
+        status
+            .terminating_signal()
+            .map(|sig| ChildWaitStatus::Signaled(sig as i32))
     }
 }
 
