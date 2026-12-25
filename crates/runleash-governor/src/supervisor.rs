@@ -1,14 +1,2458 @@
-//! Supervisor lifecycle orchestrating queue, guardian, workload, sampling, and reap
-//! (section 3.3.2).
+//! Supervisor lifecycle orchestrating signal setup, FIFO slot queue, private temp
+//! directory, guardian startup, workload spawn, adaptive sampling, graceful-to-hard reap,
+//! output relays, disk-full-safe receipts, and clean slot release (sections 3.3, 4.5, 4.6,
+//! 5.2, 5.4, and 5.5).
 
-use std::io;
+use core::fmt;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
 
-use runleash_core::schema::run::RunReceipt;
+use runleash_core::capacity::{
+    CheckFor, CheckPolicy, Readings, decide_capacity, resolve_max_agents, scope_pressure_level,
+    smallest_scope_total,
+};
+use runleash_core::config::{Config, OnLogCap, OutputMode};
+#[cfg(target_os = "linux")]
+use runleash_core::limits::{FastEstimateContext, may_skip_full_reading};
+use runleash_core::limits::{
+    FullMemoryReading, LimitReason, RunPolicy, RunState, TreeSample, decide_limits,
+    next_sample_interval,
+};
+use runleash_core::reap::{
+    LINGERING_WAIT, ReapAction, ReapState, next_reap_step, plan_signal_targets,
+};
+use runleash_core::reason::{
+    CheckReason, CheckVerdict, RunOutcome, RunReason, RunWarning, exit_code,
+};
+use runleash_core::schema::RUN_SCHEMA_V1;
+use runleash_core::schema::run::{
+    DiskReceipt, LogReceipt, MemoryReceipt, ProcessMemoryEntry, ReapProcessEntry, ReapReceipt,
+    RunLimitsDoc, RunReceipt, WorkloadExit,
+};
+use runleash_core::traits::{
+    MemoryProbe, PipeId, PressureLevel, ProbeError, ProcId, ProcInfo, ProcessControl, ProcessTable,
+    Signal, SlotCounts, SystemProbe,
+};
+use runleash_core::tree::{TrackedTree, TreeScanOptions};
+use runleash_core::units::{format_duration, format_size};
+use runleash_sys::unix::flock::FileLock;
+use runleash_sys::unix::safe_fs::UnixSafeFs;
+use runleash_sys::unix::signals::{SignalPipe, SignalPipeHandle};
+use runleash_sys::unix::spawn::{
+    ChildWaitStatus, SpawnError, WorkloadSpawnConfig, boot_id, cloexec_pipe, is_stdin_tty,
+    pipe_id_for_fd, poll_readable, poll_writable, read_fd, reap_child_pid, set_child_subreaper,
+    set_nonblocking, sigkill_direct_child, spawn_guardian_process, spawn_workload_in_session,
+    wait_child_nowait, write_fd,
+};
 
-/// Runs the supervisor state machine for a governed workload.
-pub fn run_supervisor() -> io::Result<RunReceipt> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "governor::supervisor not yet implemented",
-    ))
+use crate::environment::{WorkloadEnvInput, available_cpus, build_workload_env};
+use crate::guardian::{ControlFrame, PersistedRunRecord, dispatch_signal_targets};
+use crate::queue::{CapacityDecision, QueueError, QueueRequest, QueueWaitReason, acquire_slot};
+use crate::receipt::{
+    ReceiptWriteOutcome, build_not_started_receipt, create_reserve, encode_json_path,
+    format_stderr_fallback_receipt, format_utc_rfc3339, generate_run_id, normalize_memory_receipt,
+    push_warning_unique, remove_reserve, validate_receipt_copy_path, write_receipt_no_replace,
+};
+use crate::relay::{POST_REAP_DRAIN_LIMIT, RelayConfig, start_relays};
+use crate::state::{
+    RunPhase, RunRecord, StateLayout, encode_path, transition_phase, write_initial_phase,
+};
+use crate::tmpdir::{
+    TmpDirError, create_run_tmp_dir, probe_tmp_root_for_disk, remove_run_tmp_dir,
+    validate_configured_tmp_root,
+};
+
+/// Timeout waiting for the guardian's 1-byte readiness signal (section 4.6: 5 s).
+const GUARDIAN_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Stall duration on the guardian control pipe before emitting `GUARDIAN_STALLED` (section 4.6: 5 s).
+const DEFAULT_GUARDIAN_STALL_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// Maximum time the supervisor waits for the guardian to flush `DONE` and exit cleanly
+/// before sending `SIGKILL` to the uncollected guardian child (section 4.6: 5 s).
+const DEFAULT_GUARDIAN_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// Interval between Rule 4 `RUNLEASH_RUN_ID` marker scans (section 4.5: 1 s).
+const MARKER_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Minimum interval between repeated queue waiting progress lines (section 3.3.3: 60 s).
+const WAIT_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Number of top processes recorded in `memory.top_at_peak`.
+const TOP_AT_PEAK_COUNT: usize = 5;
+
+/// Fallback RAM size if system memory scopes are unavailable.
+const FALLBACK_RAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Inputs required to execute a governed `runleash run` invocation.
+#[derive(Clone, Debug)]
+pub struct SupervisorRequest {
+    pub state_dir: PathBuf,
+    pub cwd: PathBuf,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    /// Display command recorded in the receipt (truncated to program name if `!record_args`).
+    pub display_command: Vec<String>,
+    pub label: String,
+    pub config: Config,
+    pub keep_tmp: bool,
+    pub json_output: bool,
+    pub quiet: bool,
+    pub receipt_copy_path: Option<PathBuf>,
+    pub runleash_version: String,
+}
+
+/// Completed outcome returned to the CLI command handler for rendering and exit.
+#[derive(Clone, Debug)]
+pub struct SupervisorResult {
+    pub receipt: RunReceipt,
+    pub exit_code: i32,
+    pub receipt_path: Option<PathBuf>,
+}
+
+/// Error classifying pre-queue usage/config failures vs internal failures.
+#[derive(Debug)]
+pub enum SupervisorError {
+    Usage(String),
+    Internal(String),
+}
+
+impl fmt::Display for SupervisorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(msg) | Self::Internal(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {}
+
+/// Events delivered asynchronously to the supervisor main loop.
+#[derive(Clone, Copy, Debug)]
+enum SupervisorEvent {
+    CancelSignal(i32),
+    LeaderExited(ChildWaitStatus),
+    GuardianExited,
+    GuardianStalled,
+    GuardianLost,
+    LogCapReached,
+}
+
+/// Shared state for the non-blocking guardian control pipe writer thread (section 4.6).
+#[derive(Debug)]
+struct ControlWriterShared {
+    queue: VecDeque<String>,
+    queued_procs: HashSet<ProcId>,
+    closing_done: bool,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct GuardianWriterHandle {
+    shared: Arc<(Mutex<ControlWriterShared>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GuardianWriterHandle {
+    fn spawn(
+        ctrl_write: OwnedFd,
+        event_tx: mpsc::Sender<SupervisorEvent>,
+        stall_threshold: Duration,
+        initial_leader: Option<ProcId>,
+    ) -> io::Result<Self> {
+        let mut initial_queue = VecDeque::new();
+        if let Some(leader) = initial_leader {
+            initial_queue.push_back(ControlFrame::LeaderIdentity(leader).encode());
+        }
+        let shared = Arc::new((
+            Mutex::new(ControlWriterShared {
+                queue: initial_queue,
+                queued_procs: HashSet::new(),
+                closing_done: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared_bg = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("runleash-guardian-io".to_owned())
+            .spawn(move || {
+                control_writer_loop(ctrl_write, shared_bg, event_tx, stall_threshold);
+            })?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Enqueues newly discovered process identities (deduplicated so memory stays bounded).
+    fn send_procs(&self, ids: &[ProcId]) {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+        if guard.closing_done || guard.closed {
+            return;
+        }
+        let mut added = false;
+        for &id in ids {
+            if id.start.is_some() && guard.queued_procs.insert(id) {
+                guard.queue.push_back(ControlFrame::Proc(id).encode());
+                added = true;
+            }
+        }
+        if added {
+            cv.notify_one();
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn enqueue_noop_burst(&self, count: usize) {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+        if guard.closing_done || guard.closed {
+            return;
+        }
+        // 120-byte benign frame (< 128-byte max, ignored by guardian parser) to reliably
+        // fill the kernel pipe buffer (64 KiB on Linux, 16 KiB on macOS) when guardian is
+        // SIGSTOPped in the GUARDIAN_STALLED backpressure test.
+        let pad = "x".repeat(114);
+        let frame = format!("NOOP {pad}\n");
+        for _ in 0..count {
+            guard.queue.push_back(frame.clone());
+        }
+        cv.notify_one();
+    }
+
+    /// Queues `DONE\n`, waits up to `timeout` for the queue to drain, and closes the pipe.
+    fn finish_with_done(mut self, timeout: Duration) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            if !guard.closed {
+                guard.queue.push_back(ControlFrame::Done.encode());
+                guard.closing_done = true;
+                cv.notify_one();
+                let deadline = Instant::now() + timeout;
+                while !guard.closed {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    match cv.wait_timeout(guard, rem) {
+                        Ok((g, _)) => guard = g,
+                        Err(poisoned) => guard = poisoned.into_inner().0,
+                    }
+                }
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            // The writer loop respects its own 5s DONE deadline and exits promptly.
+            let _ = handle.join();
+        }
+    }
+}
+
+fn control_writer_loop(
+    ctrl_write: OwnedFd,
+    shared: Arc<(Mutex<ControlWriterShared>, Condvar)>,
+    event_tx: mpsc::Sender<SupervisorEvent>,
+    stall_threshold: Duration,
+) {
+    let (lock, cv) = &*shared;
+    let mut stalled_since: Option<Instant> = None;
+    let mut stall_warned = false;
+    let mut done_deadline: Option<Instant> = None;
+
+    loop {
+        let (front_frame, is_closing) = {
+            let Ok(mut guard) = lock.lock() else {
+                break;
+            };
+            while guard.queue.is_empty() && !guard.closing_done {
+                match cv.wait_timeout(guard, Duration::from_millis(200)) {
+                    Ok((g, _)) => guard = g,
+                    Err(poisoned) => guard = poisoned.into_inner().0,
+                }
+            }
+            if guard.queue.is_empty() && guard.closing_done {
+                guard.closed = true;
+                cv.notify_all();
+                return;
+            }
+            (guard.queue.front().cloned(), guard.closing_done)
+        };
+
+        if is_closing && done_deadline.is_none() {
+            done_deadline = Some(Instant::now() + guardian_shutdown_wait());
+        }
+        if let Some(dl) = done_deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+
+        let Some(frame) = front_frame else {
+            continue;
+        };
+
+        // Single atomic write (<= 128 bytes < PIPE_BUF).
+        match write_fd(ctrl_write.as_fd(), frame.as_bytes()) {
+            Ok(_) => {
+                stalled_since = None;
+                if let Ok(mut guard) = lock.lock() {
+                    let _ = guard.queue.pop_front();
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                // CRITICAL (section 4.6): NEVER close the guardian pipe on EAGAIN!
+                let now = Instant::now();
+                let start = *stalled_since.get_or_insert(now);
+                if !stall_warned && now.saturating_duration_since(start) >= stall_threshold {
+                    stall_warned = true;
+                    let _ = event_tx.send(SupervisorEvent::GuardianStalled);
+                }
+
+                // Wait for POLLOUT (or POLLERR/POLLHUP indicating dead reader).
+                let poll_ms = match done_deadline {
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                        if rem == 0 {
+                            break;
+                        }
+                        i32::try_from(rem).unwrap_or(100).clamp(1, 100)
+                    }
+                    None => 100,
+                };
+                match poll_writable(ctrl_write.as_fd(), poll_ms) {
+                    Ok(status) if status.err || status.hup => {
+                        let _ = event_tx.send(SupervisorEvent::GuardianLost);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        let _ = event_tx.send(SupervisorEvent::GuardianLost);
+                        break;
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                let _ = event_tx.send(SupervisorEvent::GuardianLost);
+                break;
+            }
+            Err(_) => {
+                let _ = event_tx.send(SupervisorEvent::GuardianLost);
+                break;
+            }
+        }
+    }
+
+    drop(ctrl_write);
+    if let Ok(mut guard) = lock.lock() {
+        guard.closed = true;
+        cv.notify_all();
+    }
+}
+
+/// Runs the complete `runleash run` supervisor lifecycle (section 3.3.2).
+pub fn run_supervisor(req: SupervisorRequest) -> Result<SupervisorResult, SupervisorError> {
+    #[cfg(target_os = "linux")]
+    let table = runleash_sys::linux::process::LinuxProcessTable;
+    #[cfg(target_os = "linux")]
+    let control = runleash_sys::linux::process::LinuxProcessControl;
+    #[cfg(target_os = "linux")]
+    let memory_probe = runleash_sys::linux::memory::LinuxMemoryProbe;
+    #[cfg(target_os = "linux")]
+    let system = runleash_sys::linux::system::LinuxSystemProbe;
+
+    #[cfg(target_os = "macos")]
+    let table = runleash_sys::macos::process::MacOsProcessTable;
+    #[cfg(target_os = "macos")]
+    let control = runleash_sys::macos::process::MacOsProcessControl;
+    #[cfg(target_os = "macos")]
+    let memory_probe = runleash_sys::macos::memory::MacOsMemoryProbe;
+    #[cfg(target_os = "macos")]
+    let system = runleash_sys::macos::system::MacOsSystemProbe;
+
+    run_supervisor_with_probes(req, &table, &control, &memory_probe, &system)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_supervisor_with_probes(
+    req: SupervisorRequest,
+    table: &dyn ProcessTable,
+    control: &dyn ProcessControl,
+    memory_probe: &dyn MemoryProbe,
+    system: &dyn SystemProbe,
+) -> Result<SupervisorResult, SupervisorError> {
+    // Step 1: Pre-queue validations (exit 2 without queueing).
+    if let Some(ref copy_path) = req.receipt_copy_path {
+        validate_receipt_copy_path(copy_path).map_err(SupervisorError::Usage)?;
+    }
+    if let Err(err) = validate_configured_tmp_root(&req.config.run.tmp_root) {
+        return match err {
+            TmpDirError::Config(msg) => Err(SupervisorError::Usage(msg)),
+            TmpDirError::Io(io_err) => Err(SupervisorError::Internal(io_err.to_string())),
+        };
+    }
+
+    // Step 2: Install supervisor self-pipe signal handlers BEFORE joining the queue (section 5.4).
+    let mut signal_pipe = SignalPipe::install().map_err(|err| {
+        SupervisorError::Internal(format!("failed to install signal handlers: {err}"))
+    })?;
+
+    // Best-effort Linux child subreaper before starting any child (section 4.4).
+    let _ = set_child_subreaper();
+
+    let supervisor_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    let preexisting_children = collect_direct_children(table, supervisor_pid);
+
+    let run_id = generate_run_id()
+        .map_err(|err| SupervisorError::Internal(format!("failed to generate run ID: {err}")))?;
+    let queued_at = format_utc_rfc3339(SystemTime::now());
+    let queue_start = Instant::now();
+
+    let limits_doc = RunLimitsDoc {
+        memory_bytes: req.config.run.memory_bytes,
+        timeout_ms: req
+            .config
+            .run
+            .timeout
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        disk_floor_bytes: req.config.run.disk_floor_bytes,
+        log_cap_bytes: req.config.run.log_cap_bytes,
+    };
+
+    let receipt_command = if req.config.receipts.record_args {
+        req.display_command.clone()
+    } else {
+        req.display_command.iter().take(1).cloned().collect()
+    };
+
+    // Immediate pre-queue disk floor check (section 3.3.3 step 4: fails at once with exit 122).
+    let pre_watch_paths = build_watched_disk_paths(
+        &req.cwd,
+        &req.state_dir,
+        probe_tmp_root_for_disk(&req.config.run.tmp_root).as_deref(),
+    );
+    if req.config.run.disk_floor_bytes > 0 {
+        if let Some((path, free)) =
+            check_disk_floor_violation(system, &pre_watch_paths, req.config.run.disk_floor_bytes)
+        {
+            if !req.quiet && !req.json_output {
+                let _ = writeln!(
+                    io::stderr(),
+                    "runleash: disk floor reached on `{}` ({} free, floor {})",
+                    path.display(),
+                    format_size(free),
+                    format_size(req.config.run.disk_floor_bytes),
+                );
+            }
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::DiskFloor,
+                exit_code::DISK_FLOOR,
+                queued_at,
+                0,
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+    }
+
+    // Step 3: Join FIFO slot queue.
+    let queue_req = QueueRequest::new(
+        req.state_dir.clone(),
+        req.config.slots.count,
+        req.config.run.queue_timeout,
+        run_id.clone(),
+        req.label.clone(),
+        req.cwd.clone(),
+    );
+
+    let mut queued_cancel_sig: Option<i32> = None;
+    let mut printed_wait_notice = false;
+    let mut last_wait_notice: Option<Instant> = None;
+
+    let slot_lease = match acquire_slot(
+        &queue_req,
+        || {
+            if let Some(sig) = signal_pipe.try_recv() {
+                queued_cancel_sig.get_or_insert(sig);
+                true
+            } else {
+                queued_cancel_sig.is_some()
+            }
+        },
+        || evaluate_admission_capacity(system, &pre_watch_paths, &req.config),
+        |update| {
+            if req.quiet || req.json_output {
+                return;
+            }
+            let now = Instant::now();
+            let should_print = last_wait_notice
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= WAIT_NOTICE_INTERVAL);
+            if should_print {
+                printed_wait_notice = true;
+                last_wait_notice = Some(now);
+                match &update.reason {
+                    QueueWaitReason::CapacityHold { message } => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "runleash: waiting for capacity (position {}, HOLD: {message}). Do not cancel or retry.",
+                            update.position
+                        );
+                    }
+                    QueueWaitReason::QueuedBehind { .. } | QueueWaitReason::SlotsBusy { .. } => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "runleash: waiting for a slot ({} of {} busy, position {}). Do not cancel or retry.",
+                            update.active_slots,
+                            update.total_slots,
+                            update.position
+                        );
+                    }
+                }
+            }
+        },
+    ) {
+        Ok(lease) => lease,
+        Err(QueueError::Cancelled) => {
+            let sig = queued_cancel_sig.unwrap_or(15);
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::Cancelled,
+                exit_code::from_signal(sig),
+                queued_at,
+                u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+        Err(QueueError::DiskFloor { .. }) => {
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::DiskFloor,
+                exit_code::DISK_FLOOR,
+                queued_at,
+                u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+        Err(QueueError::QueueTimeout { .. }) => {
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::QueueTimeout,
+                exit_code::NOT_STARTED,
+                queued_at,
+                u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+        Err(QueueError::CapacityHoldTimeout { .. }) => {
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::CapacityHold,
+                exit_code::NOT_STARTED,
+                queued_at,
+                u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+        Err(QueueError::FlockUnsupported { source, .. } | QueueError::Io { source, .. }) => {
+            let _ = writeln!(io::stderr(), "runleash: {source}");
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::Internal,
+                exit_code::INTERNAL,
+                queued_at,
+                u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+    };
+
+    let queue_ms = u64::try_from(slot_lease.waited.as_millis()).unwrap_or(u64::MAX);
+
+    // Emit any non-fatal queue warnings (e.g. network FS).
+    if !req.quiet && !req.json_output {
+        for w in &slot_lease.warnings {
+            let _ = writeln!(io::stderr(), "runleash: warning: {w}");
+        }
+    }
+
+    // Section 5.4: If a signal arrived between acquiring a slot and starting the workload,
+    // return without starting!
+    if let Some(sig) = signal_pipe.try_recv().or(queued_cancel_sig) {
+        drop(slot_lease);
+        return Ok(finish_not_started(
+            &req,
+            run_id,
+            receipt_command,
+            RunReason::Cancelled,
+            exit_code::from_signal(sig),
+            queued_at,
+            queue_ms,
+            limits_doc,
+            Vec::new(),
+        ));
+    }
+
+    // Step 4: Create run directory, run.lock, 64 KiB reserve, private temp dir, output pipes,
+    // `run.json`, and `phase.running`.
+    let layout = StateLayout::new(req.state_dir.clone());
+    let run_dir = layout.runs_dir().join(&run_id);
+    if let Err(err) = DirBuilder::new().mode(0o700).create(&run_dir) {
+        drop(slot_lease);
+        let _ = writeln!(
+            io::stderr(),
+            "runleash: failed to create run directory `{}`: {err}",
+            run_dir.display()
+        );
+        return Ok(finish_not_started(
+            &req,
+            run_id,
+            receipt_command,
+            RunReason::Internal,
+            exit_code::INTERNAL,
+            queued_at,
+            queue_ms,
+            limits_doc,
+            Vec::new(),
+        ));
+    }
+
+    let run_lock = match FileLock::try_lock_exclusive_create_new(&run_dir.join("run.lock")) {
+        Ok(lock) => lock,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&run_dir);
+            drop(slot_lease);
+            let _ = writeln!(io::stderr(), "runleash: failed to lock run.lock: {err}");
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::Internal,
+                exit_code::INTERNAL,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                Vec::new(),
+            ));
+        }
+    };
+
+    // Section 5.5: Preallocate 64 KiB non-zero reserve; failure exits with 122 before starting.
+    if let Err(err) = create_reserve(&run_dir) {
+        drop(run_lock);
+        let _ = fs::remove_dir_all(&run_dir);
+        drop(slot_lease);
+        let _ = writeln!(
+            io::stderr(),
+            "runleash: failed to preallocate receipt reserve (disk full?): {err}"
+        );
+        return Ok(finish_not_started(
+            &req,
+            run_id,
+            receipt_command,
+            RunReason::DiskFloor,
+            exit_code::DISK_FLOOR,
+            queued_at,
+            queue_ms,
+            limits_doc,
+            Vec::new(),
+        ));
+    }
+
+    let mut warnings: Vec<RunWarning> = Vec::new();
+    let run_tmp = match create_run_tmp_dir(&req.config.run.tmp_root) {
+        Ok(dir) => dir,
+        Err(err) => {
+            remove_reserve(&run_dir);
+            drop(run_lock);
+            let _ = fs::remove_dir_all(&run_dir);
+            drop(slot_lease);
+            let _ = writeln!(io::stderr(), "runleash: {err}");
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::Internal,
+                exit_code::INTERNAL,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+            ));
+        }
+    };
+    if run_tmp.in_memory {
+        push_warning_unique(&mut warnings, RunWarning::TmpInMemory);
+    }
+
+    let log_path = run_dir.join("output.log");
+    let (log_path_lossy, log_path_b64) = encode_json_path(&log_path);
+
+    let ((stdout_read, stdout_write), (stderr_read, stderr_write)) =
+        match (cloexec_pipe(), cloexec_pipe()) {
+            (Ok(out_p), Ok(err_p)) => (out_p, err_p),
+            (Err(err), _) | (_, Err(err)) => {
+                let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
+                remove_reserve(&run_dir);
+                drop(run_lock);
+                let _ = fs::remove_dir_all(&run_dir);
+                drop(slot_lease);
+                let _ = writeln!(
+                    io::stderr(),
+                    "runleash: failed to create output pipes: {err}"
+                );
+                return Ok(finish_not_started(
+                    &req,
+                    run_id,
+                    receipt_command,
+                    RunReason::Internal,
+                    exit_code::INTERNAL,
+                    queued_at,
+                    queue_ms,
+                    limits_doc,
+                    warnings,
+                ));
+            }
+        };
+
+    let mut output_pipes: Vec<PipeId> = Vec::new();
+    if let Ok(id) = pipe_id_for_fd(&stdout_write) {
+        output_pipes.push(id);
+    }
+    if let Ok(id) = pipe_id_for_fd(&stderr_write) {
+        output_pipes.push(id);
+    }
+
+    let (tmp_lossy, tmp_bytes) = encode_path(&run_tmp.path);
+    let mut base_record = RunRecord::new(
+        run_id.clone(),
+        req.label.clone(),
+        &req.cwd,
+        Some(slot_lease.slot_index),
+    );
+    base_record.queued_at = Some(queued_at.clone());
+    base_record.boot_id = boot_id().ok();
+    base_record.keep_tmp = req.keep_tmp;
+    base_record.tmp_dir = Some(tmp_lossy);
+    base_record.tmp_dir_bytes = tmp_bytes;
+    base_record.memory_cap_bytes = Some(req.config.run.memory_bytes);
+    base_record.timeout_ms = limits_doc.timeout_ms;
+
+    let mut persisted = PersistedRunRecord {
+        base: base_record,
+        runleash_version: req.runleash_version.clone(),
+        command: receipt_command.clone(),
+        supervisor_pid,
+        guardian_pid: None,
+        tmp_file_id: Some(run_tmp.id),
+        tmp_in_memory: run_tmp.in_memory,
+        output_pipes: output_pipes.clone(),
+        grace_interrupt_ms: u64::try_from(req.config.run.grace.interrupt.as_millis())
+            .unwrap_or(2_000),
+        grace_terminate_ms: u64::try_from(req.config.run.grace.terminate.as_millis())
+            .unwrap_or(3_000),
+        grace_kill_ms: u64::try_from(req.config.run.grace.kill.as_millis()).unwrap_or(5_000),
+        limits: Some(limits_doc.clone()),
+        queue_ms,
+        leader: None,
+        tracked: Vec::new(),
+        memory: None,
+        disk_min_free_bytes: None,
+        log_path: Some(log_path_lossy.clone()),
+        log_path_b64: log_path_b64.clone(),
+        log_bytes: 0,
+        log_truncated: false,
+        warnings: warnings.clone(),
+    };
+
+    if let Err(err) = persisted
+        .write_to_dir(&run_dir)
+        .and_then(|()| write_initial_phase(&run_dir))
+    {
+        let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
+        remove_reserve(&run_dir);
+        drop(run_lock);
+        let _ = fs::remove_dir_all(&run_dir);
+        drop(slot_lease);
+        let _ = writeln!(
+            io::stderr(),
+            "runleash: failed to initialize run record: {err}"
+        );
+        return Ok(finish_not_started(
+            &req,
+            run_id,
+            receipt_command,
+            RunReason::Internal,
+            exit_code::INTERNAL,
+            queued_at,
+            queue_ms,
+            limits_doc,
+            warnings,
+        ));
+    }
+
+    // Step 5: Start guardian in its own session and wait up to 5s for readiness byte (R4).
+    let (ctrl_read, ctrl_write) = match cloexec_pipe() {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok(abort_setup_after_run_dir(
+                &req,
+                &run_dir,
+                &run_tmp,
+                run_lock,
+                slot_lease,
+                run_id,
+                receipt_command,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+                &format!("failed to create guardian control pipe: {err}"),
+            ));
+        }
+    };
+    let (ready_read, ready_write) = match cloexec_pipe() {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok(abort_setup_after_run_dir(
+                &req,
+                &run_dir,
+                &run_tmp,
+                run_lock,
+                slot_lease,
+                run_id,
+                receipt_command,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+                &format!("failed to create guardian ready pipe: {err}"),
+            ));
+        }
+    };
+
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok(abort_setup_after_run_dir(
+                &req,
+                &run_dir,
+                &run_tmp,
+                run_lock,
+                slot_lease,
+                run_id,
+                receipt_command,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+                &format!("failed to determine current executable: {err}"),
+            ));
+        }
+    };
+
+    let guardian_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let guardian_pid = match spawn_guardian_process(
+        &current_exe,
+        &run_dir,
+        ctrl_read.as_fd(),
+        ready_write.as_fd(),
+        slot_lease.lock().as_fd(),
+        run_lock.as_fd(),
+        &guardian_env,
+    ) {
+        Ok(pid) => pid,
+        Err(err) => {
+            return Ok(abort_setup_after_run_dir(
+                &req,
+                &run_dir,
+                &run_tmp,
+                run_lock,
+                slot_lease,
+                run_id,
+                receipt_command,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+                &format!("failed to spawn guardian: {err}"),
+            ));
+        }
+    };
+
+    // CRITICAL (section 4.6): Close supervisor's copies of ctrl_read and ready_write immediately.
+    drop(ctrl_read);
+    drop(ready_write);
+
+    // Wait up to 5 seconds for 1 readiness byte from guardian.
+    match wait_for_guardian_ready(ready_read.as_fd(), GUARDIAN_READY_TIMEOUT, &mut signal_pipe) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = sigkill_direct_child(guardian_pid);
+            let _ = reap_child_pid(guardian_pid, false);
+            drop(ctrl_write);
+            drop(ready_read);
+            return Ok(abort_setup_after_run_dir(
+                &req,
+                &run_dir,
+                &run_tmp,
+                run_lock,
+                slot_lease,
+                run_id,
+                receipt_command,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+                &format!("guardian failed to become ready: {err}"),
+            ));
+        }
+    }
+    drop(ready_read);
+
+    persisted.guardian_pid = Some(guardian_pid);
+    let _ = persisted.write_to_dir(&run_dir);
+
+    #[cfg(feature = "test-hooks")]
+    if let Some(pid_file) = std::env::var_os("RUNLEASH_TEST_GUARDIAN_PID_FILE") {
+        let _ = fs::write(pid_file, format!("{guardian_pid}\n"));
+    }
+
+    // Check cancellation one more time right before starting the workload (section 5.4).
+    if let Some(sig) = signal_pipe.try_recv() {
+        let _ = write_fd(
+            ctrl_write.as_fd(),
+            ControlFrame::SpawnFailed.encode().as_bytes(),
+        );
+        drop(ctrl_write);
+        wait_or_kill_guardian(guardian_pid, guardian_shutdown_wait());
+        let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
+        remove_reserve(&run_dir);
+        drop(run_lock);
+        let _ = fs::remove_dir_all(&run_dir);
+        drop(slot_lease);
+        return Ok(finish_not_started(
+            &req,
+            run_id,
+            receipt_command,
+            RunReason::Cancelled,
+            exit_code::from_signal(sig),
+            queued_at,
+            queue_ms,
+            limits_doc,
+            warnings,
+        ));
+    }
+
+    // Print "started after ..." notice if we printed a waiting notice earlier (section 3.3.3).
+    if printed_wait_notice && !req.quiet && !req.json_output {
+        let timeout_str = req
+            .config
+            .run
+            .timeout
+            .map_or_else(|| "none".to_owned(), format_duration);
+        let _ = writeln!(
+            io::stderr(),
+            "runleash: started after {} (slot {}, cap {}, timeout {timeout_str})",
+            format_duration(slot_lease.waited),
+            slot_lease.slot_index,
+            format_size(req.config.run.memory_bytes),
+        );
+    }
+
+    // Step 6: Spawn workload in a new session (single-threaded across fork!).
+    let base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let workload_env = build_workload_env(&WorkloadEnvInput {
+        base_env: &base_env,
+        threads: req.config.run.threads,
+        slots: req.config.slots.count,
+        available_cpus: available_cpus(),
+        tmp_dir: &run_tmp.path,
+        run_id: &run_id,
+        overrides: &req.config.run.env,
+    });
+
+    let spawn_result = spawn_workload_in_session(&WorkloadSpawnConfig {
+        program: &req.program,
+        args: &req.args,
+        cwd: &req.cwd,
+        env: &workload_env,
+        stdin_to_dev_null: is_stdin_tty(),
+        stdout_write: stdout_write.as_fd(),
+        stderr_write: stderr_write.as_fd(),
+        guardian_ctrl_write: ctrl_write.as_fd(),
+    });
+
+    // Close supervisor's copies of workload stdout/stderr write ends immediately so EOF works.
+    drop(stdout_write);
+    drop(stderr_write);
+
+    let leader_pid = match spawn_result {
+        Ok(spawned) => spawned.pid,
+        Err(SpawnError::Exec {
+            exit_code: spawn_exit,
+            source,
+            ..
+        }) => {
+            // Section 3.3.9 & 4.6: Tell guardian SPAWN_FAILED, wait for guardian exit,
+            // remove tmpdir and run_dir, return `not_started` `SPAWN_FAILED` (127 or 126).
+            let _ = write_fd(
+                ctrl_write.as_fd(),
+                ControlFrame::SpawnFailed.encode().as_bytes(),
+            );
+            drop(ctrl_write);
+            wait_or_kill_guardian(guardian_pid, guardian_shutdown_wait());
+            drop(stdout_read);
+            drop(stderr_read);
+            let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
+            remove_reserve(&run_dir);
+            drop(run_lock);
+            let _ = fs::remove_dir_all(&run_dir);
+            drop(slot_lease);
+            if !req.quiet && !req.json_output {
+                let _ = writeln!(
+                    io::stderr(),
+                    "runleash: failed to start `{}`: {source}",
+                    req.program.to_string_lossy()
+                );
+            }
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::SpawnFailed,
+                spawn_exit,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+            ));
+        }
+        Err(SpawnError::Setup(err)) => {
+            let _ = write_fd(
+                ctrl_write.as_fd(),
+                ControlFrame::SpawnFailed.encode().as_bytes(),
+            );
+            drop(ctrl_write);
+            wait_or_kill_guardian(guardian_pid, guardian_shutdown_wait());
+            drop(stdout_read);
+            drop(stderr_read);
+            return Ok(abort_setup_after_run_dir(
+                &req,
+                &run_dir,
+                &run_tmp,
+                run_lock,
+                slot_lease,
+                run_id,
+                receipt_command,
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+                &format!("workload setup failed before exec: {err}"),
+            ));
+        }
+    };
+
+    let started_at = format_utc_rfc3339(SystemTime::now());
+    let run_start = Instant::now();
+
+    // Leader's zombie is still reserved (we haven't called waitpid), so lookup succeeds.
+    let leader_id = match table.lookup(leader_pid) {
+        Ok(info) => info.id,
+        Err(_) => ProcId {
+            pid: leader_pid,
+            start: None,
+        },
+    };
+    persisted.base.started_at = Some(started_at.clone());
+    persisted.leader = Some(leader_id);
+    if leader_id.start.is_some() {
+        persisted.tracked.push(leader_id);
+    }
+    let _ = persisted.write_to_dir(&run_dir);
+
+    #[cfg(feature = "test-hooks")]
+    if let Some(ready_file) = std::env::var_os("RUNLEASH_TEST_SUPERVISOR_READY_FILE") {
+        let _ = fs::write(
+            ready_file,
+            format!(
+                "{supervisor_pid} {leader_pid} {run_id} {}\n",
+                run_tmp.path.display()
+            ),
+        );
+    }
+
+    // Step 7: Now that all forks are complete, set ctrl_write non-blocking and start the
+    // background threads: signal listener, guardian writer, guardian exit watcher, leader
+    // exit watcher, and stdout/stderr output relays.
+    let _ = set_nonblocking(&ctrl_write, true);
+    let (event_tx, event_rx) = mpsc::channel::<SupervisorEvent>();
+
+    let signal_handle: SignalPipeHandle = signal_pipe.handle();
+    let (sig_tx, sig_rx_bridge) = mpsc::channel::<i32>();
+    let signal_thread = signal_pipe.spawn_listener(sig_tx).ok();
+    let event_tx_sig = event_tx.clone();
+    let sig_bridge_thread = thread::Builder::new()
+        .name("runleash-sig-bridge".to_owned())
+        .spawn(move || {
+            for sig in sig_rx_bridge {
+                if event_tx_sig
+                    .send(SupervisorEvent::CancelSignal(sig))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    let guardian_writer = GuardianWriterHandle::spawn(
+        ctrl_write,
+        event_tx.clone(),
+        guardian_stall_threshold(),
+        Some(leader_id),
+    )
+    .ok();
+
+    // Dedicated waitid(P_PID, guardian, WEXITED | WNOWAIT) thread (section 4.6).
+    let event_tx_guard = event_tx.clone();
+    let guardian_watch_thread = thread::Builder::new()
+        .name("runleash-guard-wait".to_owned())
+        .spawn(move || {
+            let _ = wait_child_nowait(guardian_pid);
+            let _ = event_tx_guard.send(SupervisorEvent::GuardianExited);
+        })
+        .ok();
+
+    // Dedicated waitid(P_PID, leader, WEXITED | WNOWAIT) thread (section 5.2).
+    // Keeps leader zombie reserved until the process group is empty!
+    let event_tx_leader = event_tx.clone();
+    let leader_watch_thread = thread::Builder::new()
+        .name("runleash-leader-wait".to_owned())
+        .spawn(move || {
+            if let Ok(status) = wait_child_nowait(leader_pid) {
+                let _ = event_tx_leader.send(SupervisorEvent::LeaderExited(status));
+            }
+        })
+        .ok();
+
+    // Output relays (stdout + stderr).
+    let (log_cap_tx, log_cap_rx) = mpsc::channel::<()>();
+    let event_tx_log = event_tx.clone();
+    let log_bridge_thread = thread::Builder::new()
+        .name("runleash-log-bridge".to_owned())
+        .spawn(move || {
+            if log_cap_rx.recv().is_ok() {
+                let _ = event_tx_log.send(SupervisorEvent::LogCapReached);
+            }
+        })
+        .ok();
+
+    let output_mode = if req.json_output {
+        OutputMode::Log
+    } else {
+        req.config.run.output
+    };
+    let relay_handle = start_relays(
+        stdout_read,
+        stderr_read,
+        RelayConfig {
+            log_path: &log_path,
+            output_mode,
+            log_cap_bytes: req.config.run.log_cap_bytes,
+            on_log_cap: req.config.run.on_log_cap,
+            notify_cap_hit: Some(log_cap_tx),
+        },
+    )
+    .ok();
+
+    // Step 8: Main sampling & event loop.
+    let excluded_pids = HashSet::from([supervisor_pid, guardian_pid]);
+    let watched_disk_paths =
+        build_watched_disk_paths(&req.cwd, &req.state_dir, Some(&run_tmp.path));
+    let mut tree = TrackedTree::new(leader_id);
+    let mut run_state = RunState::default();
+    let run_policy = RunPolicy {
+        memory_cap_bytes: req.config.run.memory_bytes,
+        timeout: req.config.run.timeout,
+        disk_floor_bytes: req.config.run.disk_floor_bytes,
+        log_cap_bytes: req.config.run.log_cap_bytes,
+        on_log_cap: req.config.run.on_log_cap,
+    };
+
+    let mut full_samples: u64 = 0;
+    let mut peak_enforced_bytes: Option<u64> = None;
+    let mut peak_sum_bytes: Option<u64> = None;
+    let mut peak_process_bytes: Option<u64> = None;
+    let mut top_at_peak: Vec<ProcessMemoryEntry> = Vec::new();
+    #[allow(unused_mut)]
+    let mut probe_name = memory_probe.name().to_owned();
+    let mut memory_degraded = false;
+
+    let mut prev_full_reading: Option<FullMemoryReading> = None;
+    let mut curr_full_reading: Option<FullMemoryReading> = None;
+    #[cfg(target_os = "linux")]
+    let mut last_full_time: Option<Instant> = None;
+    #[cfg(target_os = "linux")]
+    let mut last_full_duration = Duration::ZERO;
+    #[cfg(target_os = "linux")]
+    let mut last_full_estimate: u64 = 0;
+    #[cfg(target_os = "linux")]
+    let mut last_full_pids: HashSet<ProcId> = HashSet::new();
+
+    let mut last_marker_scan = Instant::now()
+        .checked_sub(MARKER_SCAN_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut disk_min_free_bytes: Option<u64> = None;
+
+    let mut leader_exit: Option<ChildWaitStatus> = None;
+    let mut limit_hit: Option<LimitReason> = None;
+    let mut first_cancel_sig: Option<i32> = None;
+    let mut second_cancel = false;
+    let mut guardian_reaped = false;
+
+    let mut next_sample_at = Instant::now(); // First sample immediately after exec (section 3.3.7).
+
+    loop {
+        // Drain any immediately queued events first.
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                SupervisorEvent::CancelSignal(sig) => {
+                    if first_cancel_sig.is_none() {
+                        first_cancel_sig = Some(sig);
+                    } else {
+                        second_cancel = true;
+                    }
+                }
+                SupervisorEvent::LeaderExited(status) => {
+                    leader_exit = Some(status);
+                }
+                SupervisorEvent::GuardianExited => {
+                    if !guardian_reaped {
+                        let _ = reap_child_pid(guardian_pid, true);
+                        guardian_reaped = true;
+                    }
+                    push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                }
+                SupervisorEvent::GuardianLost => {
+                    push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                }
+                SupervisorEvent::GuardianStalled => {
+                    push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
+                }
+                SupervisorEvent::LogCapReached => {
+                    if req.config.run.on_log_cap == OnLogCap::Kill && limit_hit.is_none() {
+                        limit_hit = Some(LimitReason {
+                            code: RunReason::LogCap,
+                            immediate_kill: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        if first_cancel_sig.is_some() || limit_hit.is_some() || leader_exit.is_some() {
+            break;
+        }
+
+        let now = Instant::now();
+        if now < next_sample_at {
+            let wait_dur = next_sample_at.saturating_duration_since(now);
+            match event_rx.recv_timeout(wait_dur) {
+                Ok(ev) => match ev {
+                    SupervisorEvent::CancelSignal(sig) => {
+                        if first_cancel_sig.is_none() {
+                            first_cancel_sig = Some(sig);
+                        } else {
+                            second_cancel = true;
+                        }
+                        break;
+                    }
+                    SupervisorEvent::LeaderExited(status) => {
+                        leader_exit = Some(status);
+                        break;
+                    }
+                    SupervisorEvent::GuardianExited => {
+                        if !guardian_reaped {
+                            let _ = reap_child_pid(guardian_pid, true);
+                            guardian_reaped = true;
+                        }
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                        continue;
+                    }
+                    SupervisorEvent::GuardianLost => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                        continue;
+                    }
+                    SupervisorEvent::GuardianStalled => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
+                        continue;
+                    }
+                    SupervisorEvent::LogCapReached => {
+                        if req.config.run.on_log_cap == OnLogCap::Kill {
+                            limit_hit = Some(LimitReason {
+                                code: RunReason::LogCap,
+                                immediate_kill: false,
+                            });
+                            break;
+                        }
+                        continue;
+                    }
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        // Take a process snapshot and update tracked tree (section 4.5).
+        let elapsed = run_start.elapsed();
+        let scan_markers = last_marker_scan.elapsed() >= MARKER_SCAN_INTERVAL;
+        if scan_markers {
+            last_marker_scan = Instant::now();
+        }
+
+        let snapshot = match table.snapshot() {
+            Ok(s) => s,
+            Err(_) => {
+                next_sample_at = Instant::now() + req.config.run.sample_interval;
+                continue;
+            }
+        };
+
+        let scan_opts = TreeScanOptions {
+            run_id: Some(OsStr::new(&run_id)),
+            scan_markers,
+            session_confirmed: true,
+            supervisor_pid: cfg!(target_os = "linux").then_some(supervisor_pid),
+            preexisting_supervisor_children: &preexisting_children,
+            excluded_pids: &excluded_pids,
+        };
+        let update = tree.update(&snapshot, table, &scan_opts);
+
+        // On Linux, collect any adopted zombie children by specific PID (never leader or guardian).
+        #[cfg(target_os = "linux")]
+        reap_adopted_zombies(&update.live, supervisor_pid, leader_pid, guardian_pid);
+
+        // Section 4.5: Record newly discovered processes at once to guardian AND run.json.
+        if !update.newly_tracked.is_empty() {
+            if let Some(ref writer) = guardian_writer {
+                writer.send_procs(&update.newly_tracked);
+            }
+            for &id in &update.newly_tracked {
+                if id.start.is_some() && !persisted.tracked.contains(&id) {
+                    persisted.tracked.push(id);
+                }
+            }
+            persisted.warnings = warnings.clone();
+            let _ = persisted.write_to_dir(&run_dir);
+        }
+
+        #[cfg(feature = "test-hooks")]
+        if let Some(ref writer) = guardian_writer {
+            if let Ok(n_str) = std::env::var("RUNLEASH_TEST_GUARDIAN_PIPE_FLOOD") {
+                if let Ok(n) = n_str.parse::<usize>() {
+                    if n > 0 && full_samples == 1 {
+                        writer.enqueue_noop_burst(n);
+                    }
+                }
+            }
+        }
+
+        // Disk floor reading across watched volumes.
+        let sample_disk_min = measure_min_disk_free(system, &watched_disk_paths);
+        if let Some(free) = sample_disk_min {
+            disk_min_free_bytes = Some(match disk_min_free_bytes {
+                Some(prev) => prev.min(free),
+                None => free,
+            });
+        }
+
+        // Memory sampling (zombies are already excluded from `update.live_non_zombie`).
+        let mut sum_now: u64 = 0;
+        let mut peak_one: Option<u64> = None;
+        let mut probe_failed = false;
+        let mut took_full_reading = true;
+
+        // Linux cheap-estimate skip heuristic (section 4.4): only when all 4 conditions hold.
+        #[cfg(target_os = "linux")]
+        let skip_full = {
+            let current_pids: HashSet<ProcId> =
+                update.live_non_zombie.iter().map(|p| p.id).collect();
+            let same_set = !current_pids.is_empty() && current_pids == last_full_pids;
+            if let Some(last_t) = last_full_time {
+                if last_full_duration > Duration::from_millis(25) && same_set {
+                    let mut est_sum: u64 = 0;
+                    let mut est_ok = true;
+                    let linux_probe = runleash_sys::linux::memory::LinuxMemoryProbe;
+                    for proc in &update.live_non_zombie {
+                        match linux_probe.sample_fast_estimate(proc.id) {
+                            Ok(bytes) => est_sum = est_sum.saturating_add(bytes),
+                            Err(ProbeError::Gone) => {}
+                            Err(_) => {
+                                est_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    est_ok
+                        && may_skip_full_reading(&FastEstimateContext {
+                            last_full_duration,
+                            elapsed,
+                            since_last_full: last_t.elapsed(),
+                            estimate_bytes: est_sum,
+                            last_full_estimate_bytes: last_full_estimate,
+                            cap_bytes: req.config.run.memory_bytes,
+                            same_process_set: true,
+                        })
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let skip_full = false;
+
+        if skip_full {
+            took_full_reading = false;
+        } else if !update.live_non_zombie.is_empty() {
+            #[cfg(target_os = "linux")]
+            let full_start = Instant::now();
+            let mut per_proc: Vec<ProcessMemoryEntry> =
+                Vec::with_capacity(update.live_non_zombie.len());
+
+            for proc in &update.live_non_zombie {
+                if proc.id.start.is_none() {
+                    // Section 4.5: tracked process with no start time counts as a denied probe.
+                    probe_failed = true;
+                    continue;
+                }
+                match memory_probe.sample(proc.id) {
+                    Ok(sample) => {
+                        sum_now = sum_now.saturating_add(sample.physical_now);
+                        if let Some(lp) = sample.lifetime_peak {
+                            peak_one = Some(peak_one.map_or(lp, |cur| cur.max(lp)));
+                        }
+                        if sample.degraded {
+                            memory_degraded = true;
+                            #[cfg(target_os = "linux")]
+                            {
+                                probe_name = runleash_sys::linux::memory::PROBE_PSS_SWAP.to_owned();
+                            }
+                        }
+                        let proc_peak = sample.lifetime_peak.unwrap_or(sample.physical_now);
+                        peak_process_bytes =
+                            Some(peak_process_bytes.map_or(proc_peak, |cur| cur.max(proc_peak)));
+                        per_proc.push(ProcessMemoryEntry {
+                            pid: proc.id.pid,
+                            name: proc.name.to_string_lossy().into_owned(),
+                            bytes: sample.physical_now,
+                        });
+                    }
+                    Err(ProbeError::Gone) => {
+                        // Section 3.3.7: Gone contributes 0 and never counts toward MEMORY_PROBE.
+                    }
+                    Err(ProbeError::Denied | ProbeError::Other(_)) => {
+                        probe_failed = true;
+                    }
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                last_full_duration = full_start.elapsed();
+                last_full_time = Some(Instant::now());
+                last_full_pids = update.live_non_zombie.iter().map(|p| p.id).collect();
+                let mut est_sum = 0u64;
+                let linux_probe = runleash_sys::linux::memory::LinuxMemoryProbe;
+                for proc in &update.live_non_zombie {
+                    if let Ok(b) = linux_probe.sample_fast_estimate(proc.id) {
+                        est_sum = est_sum.saturating_add(b);
+                    }
+                }
+                last_full_estimate = est_sum;
+            }
+
+            full_samples = full_samples.saturating_add(1);
+            let enforced = sum_now.max(peak_one.unwrap_or(0));
+
+            let is_new_enforced_peak = peak_enforced_bytes.is_none_or(|prev| enforced > prev);
+            peak_enforced_bytes =
+                Some(peak_enforced_bytes.map_or(enforced, |prev| prev.max(enforced)));
+            peak_sum_bytes = Some(peak_sum_bytes.map_or(sum_now, |prev| prev.max(sum_now)));
+
+            if is_new_enforced_peak {
+                per_proc.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.pid.cmp(&b.pid)));
+                per_proc.truncate(TOP_AT_PEAK_COUNT);
+                top_at_peak = per_proc;
+            }
+
+            prev_full_reading = curr_full_reading;
+            curr_full_reading = Some(FullMemoryReading {
+                elapsed,
+                sum_now_bytes: sum_now,
+            });
+        }
+
+        // Only evaluate memory cap against full readings (never cheap estimates, section 3.3.7).
+        let enforced_for_decision = if took_full_reading {
+            sum_now.max(peak_one.unwrap_or(0))
+        } else {
+            0
+        };
+        let critical_pressure = if enforced_for_decision > req.config.run.memory_bytes {
+            is_system_pressure_critical(system)
+        } else {
+            false
+        };
+
+        run_state.elapsed = elapsed;
+        run_state.log_bytes = relay_handle.as_ref().map_or(0, |r| r.log_bytes());
+
+        let tree_sample = TreeSample {
+            sum_now_bytes: if took_full_reading { sum_now } else { 0 },
+            peak_one_bytes: if took_full_reading { peak_one } else { None },
+            process_count: update.live.len(),
+            min_disk_free_bytes: sample_disk_min.unwrap_or(u64::MAX),
+            probe_failed: took_full_reading && probe_failed,
+            critical_system_pressure: critical_pressure,
+        };
+
+        if let Some(reason) = decide_limits(&run_state, &tree_sample, &run_policy) {
+            run_state.advance_probe(tree_sample.probe_failed);
+            limit_hit = Some(reason);
+            // Persist latest memory snapshot to run.json before entering reap.
+            persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
+                peak_enforced_bytes,
+                peak_sum_bytes,
+                peak_process_bytes,
+                samples: full_samples,
+                probe: probe_name.clone(),
+                degraded: memory_degraded,
+                top_at_peak: top_at_peak.clone(),
+            }));
+            persisted.disk_min_free_bytes = disk_min_free_bytes;
+            let _ = persisted.write_to_dir(&run_dir);
+            break;
+        }
+        run_state.advance_probe(tree_sample.probe_failed);
+
+        let enforced_for_interval = curr_full_reading
+            .map_or(0, |r| r.sum_now_bytes)
+            .max(peak_one.unwrap_or(0));
+        let sampling = next_sample_interval(
+            elapsed,
+            req.config.run.memory_bytes,
+            req.config.run.sample_interval,
+            prev_full_reading,
+            curr_full_reading,
+            enforced_for_interval,
+        );
+        next_sample_at = Instant::now() + sampling.next_interval;
+    }
+
+    // Step 9: Reap phase (section 3.3.8).
+    let mut signals_sent: Vec<Signal> = Vec::new();
+    let mut lingering_entries: Vec<ReapProcessEntry> = Vec::new();
+    let mut survivor_entries: Vec<ReapProcessEntry> = Vec::new();
+
+    let need_reap = if first_cancel_sig.is_some() || limit_hit.is_some() {
+        true
+    } else {
+        // Normal leader exit: check if any live non-zombie descendants remain; if so,
+        // wait up to 500 ms before reaping them and recording `lingering` (section 3.3.8).
+        let remaining = scan_live_non_zombie(
+            table,
+            &mut tree,
+            &run_id,
+            supervisor_pid,
+            &preexisting_children,
+            &excluded_pids,
+            true,
+        );
+        if remaining.is_empty() {
+            false
+        } else {
+            let linger_deadline = Instant::now() + LINGERING_WAIT;
+            let mut after_wait = remaining;
+            while Instant::now() < linger_deadline {
+                let rem = linger_deadline.saturating_duration_since(Instant::now());
+                match event_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+                    Ok(SupervisorEvent::CancelSignal(sig)) => {
+                        if first_cancel_sig.is_none() {
+                            first_cancel_sig = Some(sig);
+                        } else {
+                            second_cancel = true;
+                        }
+                        break;
+                    }
+                    Ok(SupervisorEvent::GuardianExited) => {
+                        if !guardian_reaped {
+                            let _ = reap_child_pid(guardian_pid, true);
+                            guardian_reaped = true;
+                        }
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                    }
+                    Ok(SupervisorEvent::GuardianLost) => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                    }
+                    Ok(SupervisorEvent::GuardianStalled) => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
+                    }
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                after_wait = scan_live_non_zombie(
+                    table,
+                    &mut tree,
+                    &run_id,
+                    supervisor_pid,
+                    &preexisting_children,
+                    &excluded_pids,
+                    false,
+                );
+                if after_wait.is_empty() {
+                    break;
+                }
+            }
+            if after_wait.is_empty() {
+                false
+            } else {
+                // Record lingering descendants (exclude leader itself).
+                for p in &after_wait {
+                    if p.id.pid != leader_pid {
+                        lingering_entries.push(ReapProcessEntry {
+                            pid: p.id.pid,
+                            name: p.name.to_string_lossy().into_owned(),
+                            status: None,
+                        });
+                    }
+                }
+                true
+            }
+        }
+    };
+
+    if need_reap {
+        let immediate_kill = second_cancel || limit_hit.is_some_and(|r| r.immediate_kill);
+        let mut reap_state = ReapState::new(
+            req.config.run.grace.interrupt,
+            req.config.run.grace.terminate,
+            req.config.run.grace.kill,
+            immediate_kill,
+        );
+        let reap_origin = Instant::now();
+        let mut first_reap_scan = true;
+
+        loop {
+            // Drain any pending signals (a second cancel signal escalates immediately to SIGKILL!).
+            while let Ok(ev) = event_rx.try_recv() {
+                match ev {
+                    SupervisorEvent::CancelSignal(sig) => {
+                        if first_cancel_sig.is_none() {
+                            first_cancel_sig = Some(sig);
+                        } else {
+                            reap_state.escalate_to_kill();
+                        }
+                    }
+                    SupervisorEvent::LeaderExited(status) => {
+                        leader_exit = Some(status);
+                    }
+                    SupervisorEvent::GuardianExited => {
+                        if !guardian_reaped {
+                            let _ = reap_child_pid(guardian_pid, true);
+                            guardian_reaped = true;
+                        }
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                    }
+                    SupervisorEvent::GuardianLost => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                    }
+                    SupervisorEvent::GuardianStalled => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
+                    }
+                    SupervisorEvent::LogCapReached => {}
+                }
+            }
+
+            let live_non_zombie = scan_live_non_zombie(
+                table,
+                &mut tree,
+                &run_id,
+                supervisor_pid,
+                &preexisting_children,
+                &excluded_pids,
+                first_reap_scan,
+            );
+            first_reap_scan = false;
+
+            let alive_ids: Vec<ProcId> = live_non_zombie.iter().map(|p| p.id).collect();
+            let now = reap_origin.elapsed();
+
+            match next_reap_step(&reap_state, &alive_ids, now) {
+                ReapAction::Finished => {
+                    // Section 4.5: Run Rule 4 marker scan once after reap to ensure no
+                    // escaped process was missed.
+                    let post_check = scan_live_non_zombie(
+                        table,
+                        &mut tree,
+                        &run_id,
+                        supervisor_pid,
+                        &preexisting_children,
+                        &excluded_pids,
+                        true,
+                    );
+                    if post_check.is_empty() {
+                        break;
+                    }
+                    // Found a newly visible escapee; continue reaping it.
+                    continue;
+                }
+                ReapAction::Wait(dur) => match event_rx.recv_timeout(dur) {
+                    Ok(SupervisorEvent::CancelSignal(sig)) => {
+                        if first_cancel_sig.is_none() {
+                            first_cancel_sig = Some(sig);
+                        } else {
+                            reap_state.escalate_to_kill();
+                        }
+                    }
+                    Ok(SupervisorEvent::LeaderExited(status)) => {
+                        leader_exit = Some(status);
+                    }
+                    Ok(SupervisorEvent::GuardianExited) => {
+                        if !guardian_reaped {
+                            let _ = reap_child_pid(guardian_pid, true);
+                            guardian_reaped = true;
+                        }
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                    }
+                    Ok(SupervisorEvent::GuardianLost) => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
+                    }
+                    Ok(SupervisorEvent::GuardianStalled) => {
+                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
+                    }
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                },
+                ReapAction::SendSignal {
+                    signal,
+                    follow_with_cont,
+                    stop_before_kill,
+                } => {
+                    let targets = plan_signal_targets(
+                        &live_non_zombie,
+                        Some(leader_pid),
+                        true,
+                        &excluded_pids,
+                    );
+
+                    if stop_before_kill {
+                        record_signal_once(&mut signals_sent, Signal::Stop);
+                        dispatch_signal_targets(control, &targets, Signal::Stop, &excluded_pids);
+                        let fresh = scan_live_non_zombie(
+                            table,
+                            &mut tree,
+                            &run_id,
+                            supervisor_pid,
+                            &preexisting_children,
+                            &excluded_pids,
+                            true,
+                        );
+                        let fresh_targets =
+                            plan_signal_targets(&fresh, Some(leader_pid), true, &excluded_pids);
+                        record_signal_once(&mut signals_sent, Signal::Kill);
+                        dispatch_signal_targets(
+                            control,
+                            &fresh_targets,
+                            Signal::Kill,
+                            &excluded_pids,
+                        );
+                    } else {
+                        record_signal_once(&mut signals_sent, signal);
+                        dispatch_signal_targets(control, &targets, signal, &excluded_pids);
+                        if follow_with_cont {
+                            record_signal_once(&mut signals_sent, Signal::Continue);
+                            dispatch_signal_targets(
+                                control,
+                                &targets,
+                                Signal::Continue,
+                                &excluded_pids,
+                            );
+                        }
+                    }
+                    reap_state.record_signal_sent(signal, now);
+                }
+                ReapAction::Incomplete { .. } => {
+                    for p in &live_non_zombie {
+                        survivor_entries.push(ReapProcessEntry {
+                            pid: p.id.pid,
+                            name: p.name.to_string_lossy().into_owned(),
+                            status: None,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Collect the leader's zombie now that the process group is empty (section 5.2).
+    if let Ok(Some(status)) = reap_child_pid(
+        leader_pid,
+        survivor_entries.iter().any(|s| s.pid == leader_pid),
+    ) {
+        leader_exit = Some(status);
+    }
+    if leader_exit.is_some() {
+        if let Some(handle) = leader_watch_thread {
+            let _ = handle.join();
+        }
+    }
+
+    // Reap any remaining adopted subreaper zombies on Linux by specific PID.
+    #[cfg(target_os = "linux")]
+    if let Ok(snap) = table.snapshot() {
+        reap_adopted_zombies(&snap, supervisor_pid, leader_pid, guardian_pid);
+    }
+
+    let elapsed_ms = u64::try_from(run_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    // Step 10: Drain output relays (<= 2 s, section 5.2).
+    let relay_summary = relay_handle
+        .map(|h| h.drain_and_finish(POST_REAP_DRAIN_LIMIT))
+        .unwrap_or_default();
+
+    // Fault-injection point: swap tmpdir with a new directory and self-SIGKILL before cleanup.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("RUNLEASH_TEST_FAULT").as_deref() == Ok("replace_tmpdir_then_kill") {
+        let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
+        let _ = fs::create_dir(&run_tmp.path);
+        let _ = fs::write(run_tmp.path.join("sentinel.txt"), b"keep-me\n");
+        let _ = sigkill_direct_child(supervisor_pid);
+    }
+
+    // Step 11: Remove private temp directory unless `--keep-tmp` is set (section 3.3.4, R7).
+    let (tmp_removed, kept_tmp_path, kept_tmp_path_b64) = if req.keep_tmp {
+        let (p, b64) = encode_json_path(&run_tmp.path);
+        (false, Some(p), b64)
+    } else {
+        match remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id) {
+            Ok(()) => (true, None, None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (true, None, None),
+            Err(_) => {
+                push_warning_unique(&mut warnings, RunWarning::CleanupFailed);
+                (false, None, None)
+            }
+        }
+    };
+
+    // Determine authoritative outcome, reason, and exit code (section 3.3.9 table).
+    let workload_doc = leader_exit.map(|st| match st {
+        ChildWaitStatus::Exited(code) => WorkloadExit {
+            exit_code: Some(code),
+            signal: None,
+        },
+        ChildWaitStatus::Signaled(sig) => WorkloadExit {
+            exit_code: None,
+            signal: Some(sig),
+        },
+    });
+
+    let has_survivors = !survivor_entries.is_empty();
+    let (outcome, reason, final_exit) = if let Some(limit) = limit_hit {
+        if has_survivors {
+            push_warning_unique(&mut warnings, RunWarning::ReapIncomplete);
+        }
+        match limit.code {
+            RunReason::MemoryCap => (
+                RunOutcome::Limit,
+                Some(RunReason::MemoryCap),
+                exit_code::MEMORY_CAP,
+            ),
+            RunReason::Timeout => (
+                RunOutcome::Limit,
+                Some(RunReason::Timeout),
+                exit_code::TIMEOUT,
+            ),
+            RunReason::DiskFloor => (
+                RunOutcome::Limit,
+                Some(RunReason::DiskFloor),
+                exit_code::DISK_FLOOR,
+            ),
+            RunReason::LogCap => (
+                RunOutcome::Limit,
+                Some(RunReason::LogCap),
+                exit_code::LOG_CAP,
+            ),
+            RunReason::MemoryProbe => (
+                RunOutcome::InternalError,
+                Some(RunReason::MemoryProbe),
+                exit_code::INTERNAL,
+            ),
+            other => (RunOutcome::InternalError, Some(other), exit_code::INTERNAL),
+        }
+    } else if let Some(sig) = first_cancel_sig {
+        if has_survivors {
+            push_warning_unique(&mut warnings, RunWarning::ReapIncomplete);
+        }
+        (
+            RunOutcome::Cancelled,
+            Some(RunReason::Cancelled),
+            exit_code::from_signal(sig),
+        )
+    } else if has_survivors {
+        (
+            RunOutcome::InternalError,
+            Some(RunReason::ReapIncomplete),
+            exit_code::INTERNAL,
+        )
+    } else {
+        match leader_exit {
+            Some(ChildWaitStatus::Exited(0)) => (RunOutcome::Success, None, exit_code::OK),
+            Some(ChildWaitStatus::Exited(code)) => (RunOutcome::Failed, None, code),
+            Some(ChildWaitStatus::Signaled(sig)) => {
+                (RunOutcome::Signaled, None, exit_code::from_signal(sig))
+            }
+            None => (
+                RunOutcome::InternalError,
+                Some(RunReason::Internal),
+                exit_code::INTERNAL,
+            ),
+        }
+    };
+
+    let (cwd_lossy, cwd_b64) = encode_json_path(&req.cwd);
+    let memory_doc = normalize_memory_receipt(MemoryReceipt {
+        peak_enforced_bytes,
+        peak_sum_bytes,
+        peak_process_bytes,
+        samples: full_samples,
+        probe: probe_name,
+        degraded: memory_degraded,
+        top_at_peak,
+    });
+    let disk_doc = disk_min_free_bytes.map(|min_free_bytes| DiskReceipt { min_free_bytes });
+    let log_doc = LogReceipt {
+        path: log_path_lossy,
+        path_b64: log_path_b64,
+        bytes: relay_summary.bytes_written,
+        truncated: relay_summary.truncated,
+    };
+    let reap_doc = ReapReceipt {
+        signals: signals_sent,
+        lingering: lingering_entries,
+        survivors: survivor_entries,
+        tmp_removed,
+        tmp_path: kept_tmp_path,
+        tmp_path_b64: kept_tmp_path_b64,
+    };
+
+    let mut receipt = RunReceipt {
+        schema: RUN_SCHEMA_V1.to_owned(),
+        run_id,
+        runleash_version: req.runleash_version,
+        label: req.label,
+        command: receipt_command,
+        cwd: cwd_lossy,
+        cwd_b64,
+        outcome,
+        reason,
+        exit_code: Some(final_exit),
+        workload: workload_doc,
+        queued_at,
+        started_at: Some(started_at),
+        finished_at: format_utc_rfc3339(SystemTime::now()),
+        queue_ms,
+        elapsed_ms,
+        slot: Some(slot_lease.slot_index),
+        limits: limits_doc,
+        memory: Some(memory_doc),
+        disk: disk_doc,
+        log: Some(log_doc),
+        reap: Some(reap_doc),
+        warnings,
+    };
+
+    // Step 12: Write optional `--receipt` copy (supervisor only; failure adds warning, section 5.5).
+    if let Some(ref copy_path) = req.receipt_copy_path {
+        if write_receipt_no_replace(&UnixSafeFs, copy_path, &receipt)
+            .map(|o| o != ReceiptWriteOutcome::Written)
+            .unwrap_or(true)
+        {
+            push_warning_unique(&mut receipt.warnings, RunWarning::ReceiptCopyFailed);
+        }
+    }
+
+    // Step 13: Free reserve, write `run_dir/receipt.json` (or stderr fallback on disk full, R5).
+    remove_reserve(&run_dir);
+    let receipt_path = run_dir.join("receipt.json");
+
+    #[cfg(feature = "test-hooks")]
+    let inject_receipt_fail =
+        std::env::var("RUNLEASH_TEST_FAULT").as_deref() == Ok("fail_receipt_write");
+    #[cfg(not(feature = "test-hooks"))]
+    let inject_receipt_fail = false;
+
+    let stored_receipt_path = if inject_receipt_fail {
+        if let Ok(line) = format_stderr_fallback_receipt(&receipt) {
+            let _ = writeln!(io::stderr(), "{line}");
+        }
+        None
+    } else {
+        match write_receipt_no_replace(&UnixSafeFs, &receipt_path, &receipt) {
+            Ok(_) => Some(receipt_path),
+            Err(_) => {
+                // Section 5.5 & R5: print single-line JSON receipt on stderr with prefix.
+                if let Ok(line) = format_stderr_fallback_receipt(&receipt) {
+                    let _ = writeln!(io::stderr(), "{line}");
+                }
+                None
+            }
+        }
+    };
+
+    // Fault-injection point: kill supervisor AFTER writing receipt, BEFORE phase.finished/DONE.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("RUNLEASH_TEST_FAULT").as_deref() == Ok("kill_after_receipt_before_done") {
+        let _ = sigkill_direct_child(supervisor_pid);
+    }
+
+    // Step 14: Transition phase to `finished` whether or not the receipt was stored (section 5.5).
+    let _ = transition_phase(&run_dir, RunPhase::Running, RunPhase::Finished);
+
+    // Fault-injection point: kill supervisor AFTER `phase.finished`, BEFORE sending `DONE`.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("RUNLEASH_TEST_FAULT").as_deref() == Ok("kill_after_finished_before_done") {
+        let _ = sigkill_direct_child(supervisor_pid);
+    }
+
+    // Step 15: Send `DONE`, wait up to 5s for queue flush + pipe close, then wait up to 5s
+    // for guardian exit (SIGKILLing uncollected guardian if still stuck, e.g. SIGSTOPped, §4.6).
+    let shutdown_wait = guardian_shutdown_wait();
+    if let Some(writer) = guardian_writer {
+        writer.finish_with_done(shutdown_wait);
+    }
+    if !guardian_reaped {
+        wait_or_kill_guardian(guardian_pid, shutdown_wait);
+    }
+    if let Some(handle) = guardian_watch_thread {
+        let _ = handle.join();
+    }
+
+    // Stop signal listener and bridge threads cleanly.
+    signal_handle.close();
+    if let Some(handle) = signal_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = sig_bridge_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = log_bridge_thread {
+        let _ = handle.join();
+    }
+
+    // Step 16: Release locks LAST so the next waiter starts on a clean machine (R2).
+    drop(run_lock);
+    drop(slot_lease);
+
+    Ok(SupervisorResult {
+        receipt,
+        exit_code: final_exit,
+        receipt_path: stored_receipt_path,
+    })
+}
+
+fn guardian_stall_threshold() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(ms_str) = std::env::var("RUNLEASH_TEST_STALL_THRESHOLD_MS") {
+        if let Ok(ms) = ms_str.parse::<u64>() {
+            return Duration::from_millis(ms);
+        }
+    }
+    DEFAULT_GUARDIAN_STALL_THRESHOLD
+}
+
+fn guardian_shutdown_wait() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(ms_str) = std::env::var("RUNLEASH_TEST_GUARDIAN_WAIT_MS") {
+        if let Ok(ms) = ms_str.parse::<u64>() {
+            return Duration::from_millis(ms);
+        }
+    }
+    DEFAULT_GUARDIAN_SHUTDOWN_WAIT
+}
+
+fn wait_for_guardian_ready(
+    ready_read: std::os::fd::BorrowedFd<'_>,
+    timeout: Duration,
+    signal_pipe: &mut SignalPipe,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if signal_pipe.try_recv().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled while waiting for guardian readiness",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "guardian did not signal readiness within 5s",
+            ));
+        }
+        let rem_ms = deadline.saturating_duration_since(now).as_millis();
+        let slice = i32::try_from(rem_ms).unwrap_or(50).clamp(1, 50);
+        let status = poll_readable(ready_read, slice)?;
+        if status.ready || status.hup || status.err {
+            let mut byte = [0u8; 1];
+            let n = read_fd(ready_read, &mut byte)?;
+            if n == 1 {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "guardian closed ready pipe before signalling ready",
+            ));
+        }
+    }
+}
+
+fn wait_or_kill_guardian(guardian_pid: i32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match reap_child_pid(guardian_pid, true) {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(_) => return,
+        }
+        if Instant::now() >= deadline {
+            let _ = sigkill_direct_child(guardian_pid);
+            let _ = reap_child_pid(guardian_pid, false);
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn abort_setup_after_run_dir(
+    req: &SupervisorRequest,
+    run_dir: &Path,
+    run_tmp: &crate::tmpdir::RunTmpDir,
+    run_lock: FileLock,
+    slot_lease: crate::queue::SlotLease,
+    run_id: String,
+    receipt_command: Vec<String>,
+    queued_at: String,
+    queue_ms: u64,
+    limits_doc: RunLimitsDoc,
+    mut warnings: Vec<RunWarning>,
+    msg: &str,
+) -> SupervisorResult {
+    let _ = writeln!(io::stderr(), "runleash: {msg}");
+    if !req.keep_tmp && remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id).is_err() {
+        push_warning_unique(&mut warnings, RunWarning::CleanupFailed);
+    }
+    remove_reserve(run_dir);
+    let mut receipt = build_not_started_receipt(
+        run_id,
+        req.runleash_version.clone(),
+        req.label.clone(),
+        receipt_command,
+        &req.cwd,
+        RunReason::Internal,
+        exit_code::INTERNAL,
+        queued_at,
+        format_utc_rfc3339(SystemTime::now()),
+        queue_ms,
+        limits_doc,
+        warnings,
+    );
+    if let Some(ref copy_path) = req.receipt_copy_path {
+        if write_receipt_no_replace(&UnixSafeFs, copy_path, &receipt)
+            .map(|o| o != ReceiptWriteOutcome::Written)
+            .unwrap_or(true)
+        {
+            push_warning_unique(&mut receipt.warnings, RunWarning::ReceiptCopyFailed);
+        }
+    }
+    let receipt_path = run_dir.join("receipt.json");
+    let stored = match write_receipt_no_replace(&UnixSafeFs, &receipt_path, &receipt) {
+        Ok(_) => Some(receipt_path),
+        Err(_) => {
+            if let Ok(line) = format_stderr_fallback_receipt(&receipt) {
+                let _ = writeln!(io::stderr(), "{line}");
+            }
+            None
+        }
+    };
+    let _ = transition_phase(run_dir, RunPhase::Running, RunPhase::Finished);
+    drop(run_lock);
+    drop(slot_lease);
+    SupervisorResult {
+        receipt,
+        exit_code: exit_code::INTERNAL,
+        receipt_path: stored,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_not_started(
+    req: &SupervisorRequest,
+    run_id: String,
+    receipt_command: Vec<String>,
+    reason: RunReason,
+    code: i32,
+    queued_at: String,
+    queue_ms: u64,
+    limits_doc: RunLimitsDoc,
+    warnings: Vec<RunWarning>,
+) -> SupervisorResult {
+    let mut receipt = build_not_started_receipt(
+        run_id,
+        req.runleash_version.clone(),
+        req.label.clone(),
+        receipt_command,
+        &req.cwd,
+        reason,
+        code,
+        queued_at,
+        format_utc_rfc3339(SystemTime::now()),
+        queue_ms,
+        limits_doc,
+        warnings,
+    );
+    if let Some(ref copy_path) = req.receipt_copy_path {
+        if write_receipt_no_replace(&UnixSafeFs, copy_path, &receipt)
+            .map(|o| o != ReceiptWriteOutcome::Written)
+            .unwrap_or(true)
+        {
+            push_warning_unique(&mut receipt.warnings, RunWarning::ReceiptCopyFailed);
+        }
+    }
+    SupervisorResult {
+        receipt,
+        exit_code: code,
+        receipt_path: None,
+    }
+}
+
+fn collect_direct_children(table: &dyn ProcessTable, supervisor_pid: i32) -> HashSet<ProcId> {
+    let Ok(snap) = table.snapshot() else {
+        return HashSet::new();
+    };
+    snap.into_iter()
+        .filter(|p| p.ppid == supervisor_pid && p.id.pid > 1)
+        .map(|p| p.id)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn reap_adopted_zombies(
+    procs: &[ProcInfo],
+    supervisor_pid: i32,
+    leader_pid: i32,
+    guardian_pid: i32,
+) {
+    for p in procs {
+        if p.zombie
+            && p.ppid == supervisor_pid
+            && p.id.pid != leader_pid
+            && p.id.pid != guardian_pid
+            && p.id.pid > 1
+        {
+            let _ = reap_child_pid(p.id.pid, true);
+        }
+    }
+}
+
+fn scan_live_non_zombie(
+    table: &dyn ProcessTable,
+    tree: &mut TrackedTree,
+    run_id: &str,
+    supervisor_pid: i32,
+    preexisting_children: &HashSet<ProcId>,
+    excluded_pids: &HashSet<i32>,
+    scan_markers: bool,
+) -> Vec<ProcInfo> {
+    let Ok(snapshot) = table.snapshot() else {
+        return Vec::new();
+    };
+    let opts = TreeScanOptions {
+        run_id: Some(OsStr::new(run_id)),
+        scan_markers,
+        session_confirmed: true,
+        supervisor_pid: cfg!(target_os = "linux").then_some(supervisor_pid),
+        preexisting_supervisor_children: preexisting_children,
+        excluded_pids,
+    };
+    let update = tree.update(&snapshot, table, &opts);
+    update.live_non_zombie
+}
+
+fn build_watched_disk_paths(cwd: &Path, state_dir: &Path, tmp_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+    push_unique(cwd.to_path_buf());
+    if let Some(anc) = nearest_existing_ancestor(state_dir) {
+        push_unique(anc);
+    }
+    if let Some(tmp) = tmp_path {
+        if let Some(anc) = nearest_existing_ancestor(tmp) {
+            push_unique(anc);
+        }
+    }
+    paths
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if fs::metadata(p).is_ok() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn measure_min_disk_free(system: &dyn SystemProbe, paths: &[PathBuf]) -> Option<u64> {
+    let mut min_free: Option<u64> = None;
+    for path in paths {
+        if let Ok(free) = system.disk_free(path) {
+            min_free = Some(min_free.map_or(free, |cur| cur.min(free)));
+        }
+    }
+    min_free
+}
+
+fn check_disk_floor_violation(
+    system: &dyn SystemProbe,
+    paths: &[PathBuf],
+    floor: u64,
+) -> Option<(PathBuf, u64)> {
+    for path in paths {
+        if let Ok(free) = system.disk_free(path) {
+            if free < floor {
+                return Some((path.clone(), free));
+            }
+        }
+    }
+    None
+}
+
+fn evaluate_admission_capacity(
+    system: &dyn SystemProbe,
+    watch_paths: &[PathBuf],
+    config: &Config,
+) -> CapacityDecision {
+    if config.run.disk_floor_bytes > 0 {
+        if let Some((path, free)) =
+            check_disk_floor_violation(system, watch_paths, config.run.disk_floor_bytes)
+        {
+            return CapacityDecision::DiskFloor(format!(
+                "free disk on `{}` is {} (floor {})",
+                path.display(),
+                format_size(free),
+                format_size(config.run.disk_floor_bytes)
+            ));
+        }
+    }
+
+    let scopes = match system.memory_scopes() {
+        Ok(s) => s,
+        Err(err) => {
+            return CapacityDecision::Hold(format!("memory scopes unavailable: {err}"));
+        }
+    };
+    let ram_bytes = smallest_scope_total(&scopes).unwrap_or(FALLBACK_RAM_BYTES);
+    let disk_free = measure_min_disk_free(system, watch_paths).unwrap_or(u64::MAX);
+
+    let readings = Readings {
+        scopes,
+        disk_free_bytes: disk_free,
+        slots: SlotCounts {
+            active: 0,
+            total: config.slots.count.max(1),
+            waiting: 0,
+        },
+        active_agents: 0,
+    };
+    let policy = CheckPolicy {
+        target: CheckFor::Run,
+        disk_floor_bytes: config.run.disk_floor_bytes,
+        max_agents: resolve_max_agents(config.check.max_agents, ram_bytes),
+        max_swap: config.check.max_swap,
+    };
+
+    let verdict = decide_capacity(&readings, &policy);
+    if verdict.verdict == CheckVerdict::Go {
+        return CapacityDecision::Go;
+    }
+
+    for reason in &verdict.reasons {
+        if reason.code == CheckReason::DiskFloor {
+            return CapacityDecision::DiskFloor(reason.message.clone());
+        }
+    }
+    let msg = verdict
+        .reasons
+        .first()
+        .map_or_else(|| "capacity HOLD".to_owned(), |r| r.message.clone());
+    CapacityDecision::Hold(msg)
+}
+
+fn is_system_pressure_critical(system: &dyn SystemProbe) -> bool {
+    let Ok(scopes) = system.memory_scopes() else {
+        return false;
+    };
+    scopes
+        .iter()
+        .any(|scope| scope_pressure_level(scope) == Some(PressureLevel::Critical))
+}
+
+fn record_signal_once(signals: &mut Vec<Signal>, sig: Signal) {
+    if !signals.contains(&sig) {
+        signals.push(sig);
+    }
 }
