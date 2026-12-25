@@ -93,12 +93,16 @@ struct LexedWord {
     has_cmd_subst: bool,
 }
 
+/// Maximum nesting depth for mutually recursive double-quote / `$(...)` scanning.
+const MAX_LEX_NESTING_DEPTH: usize = 64;
+
 /// Splits a shell string into simple commands without evaluating expansions.
 ///
 /// Returns `None` if the input contains unbalanced quotes, unclosed command
-/// substitutions, a trailing unquoted backslash, or an unterminated/malformed
-/// heredoc. Command substitutions (`$(...)`, `` `...` ``) and heredoc bodies
-/// are kept opaque and not recursively analyzed (section 3.8.4).
+/// substitutions, excessive quote/substitution nesting, a trailing unquoted
+/// backslash, or an unterminated/malformed heredoc. Command substitutions
+/// (`$(...)`, `` `...` ``) and heredoc bodies are kept opaque and not
+/// recursively analyzed (section 3.8.4).
 #[must_use]
 pub fn lex_simple_commands(input: &str) -> Option<Vec<SimpleCommand>> {
     let bytes = input.as_bytes();
@@ -148,7 +152,7 @@ pub fn lex_simple_commands(input: &str) -> Option<Vec<SimpleCommand>> {
         if (b == b'<' || b == b'>') && bytes.get(pos + 1) == Some(&b'(') {
             let start = pos;
             pos += 2;
-            scan_balanced_parens(input, &mut pos)?;
+            scan_balanced_parens(input, &mut pos, 0)?;
             let word = LexedWord {
                 text: input[start..pos].to_owned(),
                 quoted_before_eq: false,
@@ -428,7 +432,14 @@ fn lex_word(input: &str, pos: &mut usize) -> Option<LexedWord> {
                 if !seen_eq {
                     quoted_before_eq = true;
                 }
-                lex_double_quoted(input, pos, &mut text, &mut seen_eq, &mut has_cmd_subst)?;
+                lex_double_quoted(
+                    input,
+                    pos,
+                    Some(&mut text),
+                    &mut seen_eq,
+                    &mut has_cmd_subst,
+                    0,
+                )?;
             }
             b'$' => {
                 if bytes.get(*pos + 1) == Some(&b'\'') {
@@ -436,18 +447,25 @@ fn lex_word(input: &str, pos: &mut usize) -> Option<LexedWord> {
                     if !seen_eq {
                         quoted_before_eq = true;
                     }
-                    lex_ansi_c_quoted(input, pos, &mut text, &mut seen_eq)?;
+                    lex_ansi_c_quoted(input, pos, Some(&mut text), &mut seen_eq)?;
                 } else if bytes.get(*pos + 1) == Some(&b'"') {
                     any_quoted = true;
                     if !seen_eq {
                         quoted_before_eq = true;
                     }
                     *pos += 1;
-                    lex_double_quoted(input, pos, &mut text, &mut seen_eq, &mut has_cmd_subst)?;
+                    lex_double_quoted(
+                        input,
+                        pos,
+                        Some(&mut text),
+                        &mut seen_eq,
+                        &mut has_cmd_subst,
+                        0,
+                    )?;
                 } else if bytes.get(*pos + 1) == Some(&b'(') {
                     let start = *pos;
                     *pos += 2;
-                    scan_balanced_parens(input, pos)?;
+                    scan_balanced_parens(input, pos, 0)?;
                     text.push_str(&input[start..*pos]);
                     has_cmd_subst = true;
                 } else {
@@ -483,10 +501,14 @@ fn lex_word(input: &str, pos: &mut usize) -> Option<LexedWord> {
 fn lex_double_quoted(
     input: &str,
     pos: &mut usize,
-    text: &mut String,
+    mut text: Option<&mut String>,
     seen_eq: &mut bool,
     has_cmd_subst: &mut bool,
+    depth: usize,
 ) -> Option<()> {
+    if depth >= MAX_LEX_NESTING_DEPTH {
+        return None;
+    }
     let bytes = input.as_bytes();
     // Skip opening `"`.
     *pos += 1;
@@ -506,11 +528,15 @@ fn lex_double_quoted(
                         *pos += 3;
                     }
                     b'"' | b'\\' | b'$' | b'`' => {
-                        text.push(char::from(next));
+                        if let Some(out) = text.as_deref_mut() {
+                            out.push(char::from(next));
+                        }
                         *pos += 2;
                     }
                     _ => {
-                        text.push('\\');
+                        if let Some(out) = text.as_deref_mut() {
+                            out.push('\\');
+                        }
                         *pos += 1;
                     }
                 }
@@ -518,14 +544,18 @@ fn lex_double_quoted(
             b'$' if bytes.get(*pos + 1) == Some(&b'(') => {
                 let start = *pos;
                 *pos += 2;
-                scan_balanced_parens(input, pos)?;
-                text.push_str(&input[start..*pos]);
+                scan_balanced_parens(input, pos, depth + 1)?;
+                if let Some(out) = text.as_deref_mut() {
+                    out.push_str(&input[start..*pos]);
+                }
                 *has_cmd_subst = true;
             }
             b'`' => {
                 let start = *pos;
                 scan_backticks(input, pos)?;
-                text.push_str(&input[start..*pos]);
+                if let Some(out) = text.as_deref_mut() {
+                    out.push_str(&input[start..*pos]);
+                }
                 *has_cmd_subst = true;
             }
             _ => {
@@ -533,7 +563,9 @@ fn lex_double_quoted(
                 if ch == '=' {
                     *seen_eq = true;
                 }
-                text.push(ch);
+                if let Some(out) = text.as_deref_mut() {
+                    out.push(ch);
+                }
                 *pos += ch.len_utf8();
             }
         }
@@ -544,7 +576,7 @@ fn lex_double_quoted(
 fn lex_ansi_c_quoted(
     input: &str,
     pos: &mut usize,
-    text: &mut String,
+    mut text: Option<&mut String>,
     seen_eq: &mut bool,
 ) -> Option<()> {
     let bytes = input.as_bytes();
@@ -571,7 +603,9 @@ fn lex_ansi_c_quoted(
                 if decoded == '=' {
                     *seen_eq = true;
                 }
-                text.push(decoded);
+                if let Some(out) = text.as_deref_mut() {
+                    out.push(decoded);
+                }
                 *pos += ch.len_utf8();
             }
             _ => {
@@ -579,7 +613,9 @@ fn lex_ansi_c_quoted(
                 if ch == '=' {
                     *seen_eq = true;
                 }
-                text.push(ch);
+                if let Some(out) = text.as_deref_mut() {
+                    out.push(ch);
+                }
                 *pos += ch.len_utf8();
             }
         }
@@ -589,9 +625,12 @@ fn lex_ansi_c_quoted(
 
 /// Scans from just after an opening `(` until its matching `)`, respecting
 /// nested parentheses, quotes, backslash escapes, and comments.
-fn scan_balanced_parens(input: &str, pos: &mut usize) -> Option<()> {
+fn scan_balanced_parens(input: &str, pos: &mut usize, depth: usize) -> Option<()> {
+    if depth >= MAX_LEX_NESTING_DEPTH {
+        return None;
+    }
     let bytes = input.as_bytes();
-    let mut depth: usize = 1;
+    let mut paren_depth: usize = 1;
     let mut at_word_start = true;
 
     while *pos < bytes.len() {
@@ -616,10 +655,9 @@ fn scan_balanced_parens(input: &str, pos: &mut usize) -> Option<()> {
                 at_word_start = false;
             }
             b'"' => {
-                let mut dummy = String::new();
                 let mut dummy_eq = false;
                 let mut dummy_subst = false;
-                lex_double_quoted(input, pos, &mut dummy, &mut dummy_eq, &mut dummy_subst)?;
+                lex_double_quoted(input, pos, None, &mut dummy_eq, &mut dummy_subst, depth + 1)?;
                 at_word_start = false;
             }
             b'`' => {
@@ -627,9 +665,8 @@ fn scan_balanced_parens(input: &str, pos: &mut usize) -> Option<()> {
                 at_word_start = false;
             }
             b'$' if bytes.get(*pos + 1) == Some(&b'\'') => {
-                let mut dummy = String::new();
                 let mut dummy_eq = false;
-                lex_ansi_c_quoted(input, pos, &mut dummy, &mut dummy_eq)?;
+                lex_ansi_c_quoted(input, pos, None, &mut dummy_eq)?;
                 at_word_start = false;
             }
             b'#' if at_word_start => {
@@ -639,14 +676,14 @@ fn scan_balanced_parens(input: &str, pos: &mut usize) -> Option<()> {
                 at_word_start = true;
             }
             b'(' => {
-                depth += 1;
+                paren_depth += 1;
                 *pos += 1;
                 at_word_start = true;
             }
             b')' => {
-                depth -= 1;
+                paren_depth -= 1;
                 *pos += 1;
-                if depth == 0 {
+                if paren_depth == 0 {
                     return Some(());
                 }
                 at_word_start = true;
@@ -769,6 +806,20 @@ mod tests {
         assert_eq!(lex_simple_commands("echo `cargo test"), None);
         assert_eq!(lex_simple_commands("echo trailing\\"), None);
         assert_eq!(lex_simple_commands("cat <<EOF\ncargo test"), None);
+    }
+
+    #[test]
+    fn lex_deep_quote_command_subst_nesting_fails_open_without_overflow() {
+        let pathological = "\"$(".repeat(20_000);
+        assert_eq!(lex_simple_commands(&pathological), None);
+
+        let deep_balanced = format!("{}{}", "\"$(".repeat(100), ")\"".repeat(100));
+        assert_eq!(lex_simple_commands(&deep_balanced), None);
+
+        let shallow_balanced = r#"echo "$(echo "hi")""#;
+        let cmds = lex_simple_commands(shallow_balanced).expect("moderate nesting succeeds");
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].words, vec!["echo", r#"$(echo "hi")"#]);
     }
 
     #[test]

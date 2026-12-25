@@ -3,6 +3,8 @@
 //! Precision comes before recall: a wrongly denied light command interrupts work,
 //! whereas a missed heavy command can be added via `hook.extra_heavy`.
 
+use std::borrow::Cow;
+
 use runleash_core::config::HookConfig;
 
 use crate::lexer::{is_env_assignment, lex_simple_commands};
@@ -80,64 +82,95 @@ fn classify_simple_command(raw_words: &[String], config: &HookConfig) -> Classif
     }
 }
 
+/// Borrowed view of the remaining words while stripping transparent prefixes.
+///
+/// Using a slice avoids cloning a `Vec<String>` on every stripped prefix (O(N)
+/// total work instead of O(N^2)). `HeadOverride` handles attached `python -mMODULE`
+/// without allocating inside the loop.
+enum StrippedWords<'a> {
+    Borrowed(&'a [String]),
+    HeadOverride { head: &'a str, tail: &'a [String] },
+}
+
+impl<'a> StrippedWords<'a> {
+    fn split_first(&self) -> Option<(&'a str, &'a [String])> {
+        match *self {
+            Self::Borrowed(slice) => slice.split_first().map(|(h, t)| (h.as_str(), t)),
+            Self::HeadOverride { head, tail } => Some((head, tail)),
+        }
+    }
+
+    fn into_cow(self) -> Cow<'a, [String]> {
+        match self {
+            Self::Borrowed(slice) => Cow::Borrowed(slice),
+            Self::HeadOverride { head, tail } => {
+                let mut out = Vec::with_capacity(1 + tail.len());
+                out.push(head.to_owned());
+                out.extend_from_slice(tail);
+                Cow::Owned(out)
+            }
+        }
+    }
+}
+
 /// Strips transparent prefixes and their known options until none remain (section 3.8.4).
 ///
 /// Returns `None` if a recognized prefix encounters an option not in the table,
 /// lacks a required operand, or is a lookup/non-heavy invocation (e.g. `command -v`,
 /// `python3` without `-m`).
-fn strip_transparent_prefixes(initial: &[String]) -> Option<Vec<String>> {
-    let mut words: Vec<String> = initial.to_vec();
+fn strip_transparent_prefixes(initial: &[String]) -> Option<Cow<'_, [String]>> {
+    let mut words = StrippedWords::Borrowed(initial);
 
     for _ in 0..=initial.len() {
-        let first = words.first()?;
+        let (first, rest) = words.split_first()?;
         let base = program_basename(first);
 
         if base == "env" {
-            words = strip_env(&words[1..])?;
+            words = StrippedWords::Borrowed(strip_env(rest)?);
             continue;
         }
         if base == "time" {
-            words = strip_time(&words[1..])?;
+            words = StrippedWords::Borrowed(strip_time(rest)?);
             continue;
         }
         if base == "nohup" {
-            words = strip_nohup(&words[1..])?;
+            words = StrippedWords::Borrowed(strip_nohup(rest)?);
             continue;
         }
         if base == "nice" {
-            words = strip_nice(&words[1..])?;
+            words = StrippedWords::Borrowed(strip_nice(rest)?);
             continue;
         }
         if base == "timeout" || base == "gtimeout" {
-            words = strip_timeout(&words[1..])?;
+            words = StrippedWords::Borrowed(strip_timeout(rest)?);
             continue;
         }
         if base == "command" {
-            words = strip_command_builtin(&words[1..])?;
+            words = StrippedWords::Borrowed(strip_command_builtin(rest)?);
             continue;
         }
         if base == "npx" || base == "bunx" {
-            words = strip_js_exec(&words[1..])?;
+            words = StrippedWords::Borrowed(strip_js_exec(rest)?);
             continue;
         }
-        if (base == "pnpm" || base == "yarn") && words.get(1).map(String::as_str) == Some("exec") {
-            words = strip_js_exec(&words[2..])?;
+        if (base == "pnpm" || base == "yarn") && rest.first().map(String::as_str) == Some("exec") {
+            words = StrippedWords::Borrowed(strip_js_exec(rest.get(1..)?)?);
             continue;
         }
-        if base == "uv" && words.get(1).map(String::as_str) == Some("run") {
-            words = strip_uv_run(&words[2..])?;
+        if base == "uv" && rest.first().map(String::as_str) == Some("run") {
+            words = StrippedWords::Borrowed(strip_uv_run(rest.get(1..)?)?);
             continue;
         }
-        if base == "poetry" && words.get(1).map(String::as_str) == Some("run") {
-            words = strip_poetry_run(&words[2..])?;
+        if base == "poetry" && rest.first().map(String::as_str) == Some("run") {
+            words = StrippedWords::Borrowed(strip_poetry_run(rest.get(1..)?)?);
             continue;
         }
         if is_python_program(base) {
-            words = strip_python_module(&words[1..])?;
+            words = strip_python_module(rest)?;
             continue;
         }
 
-        return Some(words);
+        return Some(words.into_cow());
     }
 
     None
@@ -152,7 +185,7 @@ fn is_python_program(base: &str) -> bool {
 
 /// `env`: `-i`, `-u NAME`, `--unset=NAME`, `-C DIR`, `--`, and assignments.
 /// `-S` and any unknown option stop and return `None` (Light).
-fn strip_env(args: &[String]) -> Option<Vec<String>> {
+fn strip_env(args: &[String]) -> Option<&[String]> {
     let mut i = 0;
     let mut end_of_opts = false;
 
@@ -189,14 +222,14 @@ fn strip_env(args: &[String]) -> Option<Vec<String>> {
             continue;
         }
 
-        return Some(args[i..].to_vec());
+        return Some(&args[i..]);
     }
 
     None
 }
 
 /// `time`: `-p` (and `--`).
-fn strip_time(args: &[String]) -> Option<Vec<String>> {
+fn strip_time(args: &[String]) -> Option<&[String]> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -216,12 +249,12 @@ fn strip_time(args: &[String]) -> Option<Vec<String>> {
     if i >= args.len() {
         None
     } else {
-        Some(args[i..].to_vec())
+        Some(&args[i..])
     }
 }
 
 /// `nohup`: no options in table (allow `--`).
-fn strip_nohup(args: &[String]) -> Option<Vec<String>> {
+fn strip_nohup(args: &[String]) -> Option<&[String]> {
     let mut i = 0;
     if args.first().map(String::as_str) == Some("--") {
         i = 1;
@@ -231,12 +264,12 @@ fn strip_nohup(args: &[String]) -> Option<Vec<String>> {
     if i >= args.len() {
         None
     } else {
-        Some(args[i..].to_vec())
+        Some(&args[i..])
     }
 }
 
 /// `nice`: `-n N`, `-N`, `--adjustment=N`.
-fn strip_nice(args: &[String]) -> Option<Vec<String>> {
+fn strip_nice(args: &[String]) -> Option<&[String]> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -278,7 +311,7 @@ fn strip_nice(args: &[String]) -> Option<Vec<String>> {
     if i >= args.len() {
         None
     } else {
-        Some(args[i..].to_vec())
+        Some(&args[i..])
     }
 }
 
@@ -292,7 +325,7 @@ fn is_signed_int(s: &str) -> bool {
 
 /// `timeout` / `gtimeout`: `-k D`, `-s SIG`, `--kill-after=D`, `--signal=SIG`,
 /// `--foreground`, `--preserve-status`, `-v`, then the duration.
-fn strip_timeout(args: &[String]) -> Option<Vec<String>> {
+fn strip_timeout(args: &[String]) -> Option<&[String]> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -332,7 +365,7 @@ fn strip_timeout(args: &[String]) -> Option<Vec<String>> {
     if i >= args.len() {
         None
     } else {
-        Some(args[i..].to_vec())
+        Some(&args[i..])
     }
 }
 
@@ -362,7 +395,7 @@ fn looks_like_timeout_duration(s: &str) -> bool {
 }
 
 /// `command`: `-p` (and `--`). With `-v` or `-V` (or any unknown flag) it is light.
-fn strip_command_builtin(args: &[String]) -> Option<Vec<String>> {
+fn strip_command_builtin(args: &[String]) -> Option<&[String]> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -382,13 +415,13 @@ fn strip_command_builtin(args: &[String]) -> Option<Vec<String>> {
     if i >= args.len() {
         None
     } else {
-        Some(args[i..].to_vec())
+        Some(&args[i..])
     }
 }
 
 /// `npx`, `bunx`, `pnpm exec`, `yarn exec`:
 /// `-y`, `--yes`, `--no-install`, `-p PKG`, `--package=PKG`, `--`.
-fn strip_js_exec(args: &[String]) -> Option<Vec<String>> {
+fn strip_js_exec(args: &[String]) -> Option<&[String]> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -419,7 +452,7 @@ fn strip_js_exec(args: &[String]) -> Option<Vec<String>> {
     if i >= args.len() {
         None
     } else {
-        Some(args[i..].to_vec())
+        Some(&args[i..])
     }
 }
 
@@ -427,7 +460,7 @@ fn strip_js_exec(args: &[String]) -> Option<Vec<String>> {
 /// `--directory`, `--env-file`, `-p`, `--python`, and their `=` forms), boolean flags
 /// (`--all-extras`, `--all-groups`, `--dev`, `--no-dev`, `--frozen`, `--locked`,
 /// `--no-sync`, `--isolated`, `-q`), `--`, and `-m MODULE` (where `MODULE` is the program).
-fn strip_uv_run(args: &[String]) -> Option<Vec<String>> {
+fn strip_uv_run(args: &[String]) -> Option<&[String]> {
     const VALUE_OPTS: &[&str] = &[
         "--extra",
         "--group",
@@ -462,7 +495,7 @@ fn strip_uv_run(args: &[String]) -> Option<Vec<String>> {
             if i + 1 >= args.len() {
                 return None;
             }
-            return Some(args[i + 1..].to_vec());
+            return Some(&args[i + 1..]);
         }
         if BOOL_OPTS.contains(&arg.as_str()) {
             i += 1;
@@ -490,22 +523,22 @@ fn strip_uv_run(args: &[String]) -> Option<Vec<String>> {
     if i >= args.len() {
         None
     } else {
-        Some(args[i..].to_vec())
+        Some(&args[i..])
     }
 }
 
 /// `poetry run`: no options skipped.
-fn strip_poetry_run(args: &[String]) -> Option<Vec<String>> {
+fn strip_poetry_run(args: &[String]) -> Option<&[String]> {
     let first = args.first()?;
     if first.starts_with('-') {
         return None;
     }
-    Some(args.to_vec())
+    Some(args)
 }
 
 /// `python[0-9.]*`: `-u`, `-B`, `-I`, `-E`, `-s`, `-O`, `-W X`, `-X X`, then `-m MODULE`.
 /// Without `-m` the command is light (`None`).
-fn strip_python_module(args: &[String]) -> Option<Vec<String>> {
+fn strip_python_module(args: &[String]) -> Option<StrippedWords<'_>> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -513,14 +546,14 @@ fn strip_python_module(args: &[String]) -> Option<Vec<String>> {
             if i + 1 >= args.len() {
                 return None;
             }
-            return Some(args[i + 1..].to_vec());
+            return Some(StrippedWords::Borrowed(&args[i + 1..]));
         }
         if let Some(module) = arg.strip_prefix("-m") {
             if !module.is_empty() {
-                let mut out = Vec::with_capacity(args.len() - i);
-                out.push(module.to_owned());
-                out.extend_from_slice(&args[i + 1..]);
-                return Some(out);
+                return Some(StrippedWords::HeadOverride {
+                    head: module,
+                    tail: &args[i + 1..],
+                });
             }
             return None;
         }
@@ -793,22 +826,51 @@ fn is_heavy_webpack(args: &[String]) -> bool {
 }
 
 fn is_heavy_turbo(args: &[String]) -> bool {
+    const VALUE_OPTS: &[&str] = &[
+        "--filter",
+        "-F",
+        "--cwd",
+        "--concurrency",
+        "--output-logs",
+        "--env-mode",
+    ];
+
     let mut i = 0;
-    while i < args.len() && args[i].starts_with('-') {
-        i += 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            return false;
+        }
+        if VALUE_OPTS.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
     }
     if args.get(i).map(String::as_str) != Some("run") {
         return false;
     }
     let mut tasks = Vec::new();
-    for arg in &args[i + 1..] {
+    let mut j = i + 1;
+    while j < args.len() {
+        let arg = &args[j];
         if arg == "--" {
             break;
         }
+        if VALUE_OPTS.contains(&arg.as_str()) {
+            j += 2;
+            continue;
+        }
         if arg.starts_with('-') {
+            j += 1;
             continue;
         }
         tasks.push(arg.as_str());
+        j += 1;
     }
     if tasks.is_empty() {
         return false;
@@ -1834,5 +1896,46 @@ mod tests {
             "heavy recall {recall_pct}% ({detected}/{}) below 95%; missed: {missed_heavy:?}",
             heavy_corpus.len()
         );
+    }
+
+    #[test]
+    fn strip_transparent_prefixes_handles_many_prefixes_linearly() {
+        let cfg = default_hook_config();
+        let many_envs = format!("{}cargo test", "env ".repeat(50_000));
+        assert_eq!(classify_command(&many_envs, &cfg), Classification::Heavy);
+
+        let attached_py = "env python3 -mpytest -q";
+        assert_eq!(classify_command(attached_py, &cfg), Classification::Heavy);
+    }
+
+    #[test]
+    fn turbo_run_consumes_space_separated_flag_values() {
+        let cfg = default_hook_config();
+
+        for light_cmd in [
+            "turbo run --filter app dev",
+            "turbo run -F app dev",
+            "turbo run --cwd ./web --concurrency 2 --output-logs full --env-mode strict dev",
+            "turbo --cwd ./web run --filter app dev",
+            "turbo run --filter",
+        ] {
+            assert_eq!(
+                classify_command(light_cmd, &cfg),
+                Classification::Light,
+                "expected Light for: {light_cmd}"
+            );
+        }
+
+        for heavy_cmd in [
+            "turbo run --filter app build",
+            "turbo run -F app test",
+            "turbo --cwd ./web run --filter app build",
+        ] {
+            assert_eq!(
+                classify_command(heavy_cmd, &cfg),
+                Classification::Heavy,
+                "expected Heavy for: {heavy_cmd}"
+            );
+        }
     }
 }

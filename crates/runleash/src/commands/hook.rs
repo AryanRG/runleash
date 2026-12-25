@@ -419,16 +419,15 @@ fn append_observe_event(
         return Ok(());
     }
 
-    if !state_dir.exists() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)?;
-    }
-
     let hook_dir = state_dir.join("hook");
-    if !hook_dir.exists() {
-        DirBuilder::new().mode(0o700).create(&hook_dir)?;
+    match DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&hook_dir)
+    {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && hook_dir.is_dir() => {}
+        Err(err) => return Err(err),
     }
 
     let events_path = hook_dir.join("events.jsonl");
@@ -886,5 +885,35 @@ mod tests {
         assert_eq!(parsed["agent"], "codex");
         assert_eq!(parsed["command"], "cargo test");
         assert_eq!(parsed["cwd"], "/repo");
+    }
+
+    #[test]
+    fn observe_event_log_handles_concurrent_hook_dir_creation() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("fresh-state");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let dir = state_dir.clone();
+            let bar = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                append_observe_event(
+                    &dir,
+                    HookAgent::Claude,
+                    &format!("cargo test --bin t{idx}"),
+                    Some("/repo"),
+                )
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+
+        let events = state_dir.join("hook/events.jsonl");
+        let content = fs::read_to_string(&events).unwrap();
+        assert_eq!(content.lines().count(), 8);
     }
 }
