@@ -1297,9 +1297,10 @@ fn run_supervisor_with_probes(
     let guardian_watch_thread = watch_child(guardian_pid, "runleash-guard-wait", &event_tx, |_| {
         SupervisorEvent::GuardianExited
     });
-    let leader_watch_thread = watch_child(leader_pid, "runleash-leader-wait", &event_tx, |status| {
-        SupervisorEvent::LeaderExited(status, Instant::now())
-    });
+    let leader_watch_thread =
+        watch_child(leader_pid, "runleash-leader-wait", &event_tx, |status| {
+            SupervisorEvent::LeaderExited(status, Instant::now())
+        });
 
     let event_tx_log = event_tx.clone();
     let log_bridge_thread = thread::Builder::new()
@@ -1545,7 +1546,7 @@ fn run_supervisor_with_probes(
         // Memory sampling (zombies are already excluded from `update.live_non_zombie`).
         let mut sum_now: u64 = 0;
         let mut peak_one: Option<u64> = None;
-        let mut failed_probes = HashSet::new();
+        let mut failed_probes: HashSet<_> = update.unresolved.iter().copied().collect();
         let mut took_full_reading = true;
 
         // Linux cheap-estimate skip heuristic (section 4.4): only when all 4 conditions hold.
@@ -1557,6 +1558,7 @@ fn run_supervisor_with_probes(
             if let Some(last_t) = last_full_time {
                 if last_full_duration > Duration::from_millis(25)
                     && same_set
+                    && failed_probes.is_empty()
                     && !failures.needs_full_sample()
                 {
                     let mut est_sum: u64 = 0;
@@ -1904,15 +1906,11 @@ fn run_supervisor_with_probes(
         );
     }
 
-    // Collect the leader's zombie now that the process group is empty (section 5.2).
-    // Never block on waitpid if the leader survived or process-table scans were inconclusive.
-    if let Ok(Some(status)) = reap_child_pid(
-        leader_pid,
-        !tree.session_confirmed
-            || survivor_entries.iter().any(|s| s.pid == leader_pid)
-            || warnings.contains(&RunWarning::ReapIncomplete),
-    ) {
-        leader_exit = Some(status);
+    // A partial process snapshot cannot prove that waitpid would return.
+    // Collect only a waitable leader, even after an apparently empty final scan.
+    match reap_child_pid(leader_pid, true) {
+        Ok(Some(status)) => leader_exit = Some(status),
+        Ok(None) | Err(_) => push_warning_unique(&mut warnings, RunWarning::ReapIncomplete),
     }
     if leader_exit.is_some() {
         if let Some(handle) = leader_watch_thread {
@@ -2786,6 +2784,11 @@ fn scan_live_non_zombie(
         excluded_pids,
     };
     let update = tree.update(&snapshot, table, &opts);
+    // Keep reaping verified targets. If only unresolved identities remain, use
+    // the inconclusive-scan path instead of declaring the tree empty.
+    if update.live_non_zombie.is_empty() && !update.unresolved.is_empty() {
+        return None;
+    }
     Some(update.live_non_zombie)
 }
 
@@ -2937,6 +2940,8 @@ mod tests {
         signals: Mutex<Vec<RecordedSignal>>,
         /// Number of `snapshot()` calls observed.
         snapshot_calls: AtomicUsize,
+        /// A live PID visible only through lookup, omitted from enumeration.
+        omitted_pid: Option<i32>,
     }
 
     impl FakeEscapeeOs {
@@ -2947,6 +2952,7 @@ mod tests {
                 pending_escapees: Mutex::new(VecDeque::from(escapees)),
                 signals: Mutex::new(Vec::new()),
                 snapshot_calls: AtomicUsize::new(0),
+                omitted_pid: None,
             }
         }
     }
@@ -2974,7 +2980,9 @@ mod tests {
                     }
                 }
             }
-            Ok(procs.clone())
+            let mut snapshot = procs.clone();
+            snapshot.retain(|proc| Some(proc.id.pid) != self.omitted_pid);
+            Ok(snapshot)
         }
 
         fn lookup(&self, pid: i32) -> Result<ProcInfo, ProbeError> {
@@ -3117,7 +3125,7 @@ mod tests {
             pid: 900,
             start: Some(2000),
         };
-        let os = FakeEscapeeOs::new(
+        let mut os = FakeEscapeeOs::new(
             "RUN-TEST-1",
             vec![ProcInfo {
                 id: leader,
@@ -3138,6 +3146,7 @@ mod tests {
                 zombie: false,
             }],
         );
+        os.omitted_pid = Some(leader.pid);
 
         let dir = tempfile::TempDir::new().unwrap();
         let mut tree = test_tree(leader, dir.path());
@@ -3178,6 +3187,7 @@ mod tests {
             "post-reap escapee should be signalled and reaped, not left as survivor: {survivor_entries:?}"
         );
         let recorded = os.signals.lock().unwrap();
+        assert!(recorded.contains(&(Some(leader.pid), None, Signal::Kill)));
         assert!(
             recorded
                 .iter()

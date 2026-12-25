@@ -574,6 +574,9 @@ pub fn reap_for_recovery(
             if recovery.should_warn_session_unconfirmed() {
                 push_warning_unique(warnings, RunWarning::SessionUnconfirmed);
             }
+            if !recovery.update.unresolved.is_empty() {
+                push_warning_unique(warnings, RunWarning::ReapIncomplete);
+            }
             unverified_members = recovery.unverified_session_members;
 
             let alive_non_zombie = recovery.update.live_non_zombie;
@@ -702,6 +705,9 @@ pub fn reap_for_recovery(
             same_boot,
         };
         let check_rec = tree.update_for_recovery(&check_ctx, &check_snap, table, true);
+        if !check_rec.update.unresolved.is_empty() {
+            push_warning_unique(warnings, RunWarning::ReapIncomplete);
+        }
         if check_rec.update.live_non_zombie.is_empty() {
             if check_rec.should_warn_session_unconfirmed() {
                 push_warning_unique(warnings, RunWarning::SessionUnconfirmed);
@@ -1042,11 +1048,17 @@ mod tests {
 
     #[test]
     fn reap_for_recovery_reports_reap_incomplete_on_snapshot_failure() {
-        struct FailingTable;
+        struct FailingTable {
+            partial: bool,
+        }
 
         impl ProcessTable for FailingTable {
             fn snapshot(&self) -> io::Result<Vec<ProcInfo>> {
-                Err(io::Error::other("proc table unreadable"))
+                if self.partial {
+                    Ok(Vec::new())
+                } else {
+                    Err(io::Error::other("proc table unreadable"))
+                }
             }
 
             fn lookup(&self, _pid: i32) -> Result<ProcInfo, ProbeError> {
@@ -1077,21 +1089,25 @@ mod tests {
         };
         let stored = HashSet::from([leader]);
         let excluded = HashSet::from([100, 101]);
-        let mut warnings = Vec::new();
-        let (_sigs, _survivors) = reap_for_recovery(
-            &FailingTable,
-            &control,
-            Some(leader),
-            &stored,
-            &[],
-            Some(OsStr::new("run-fail")),
-            &excluded,
-            true,
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-            &mut warnings,
-        );
-        assert!(warnings.contains(&RunWarning::ReapIncomplete));
+        for partial in [false, true] {
+            let mut warnings = Vec::new();
+            let (signals, _) = reap_for_recovery(
+                &FailingTable { partial },
+                &control,
+                Some(leader),
+                &stored,
+                &[],
+                Some(OsStr::new("run-fail")),
+                &excluded,
+                true,
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                &mut warnings,
+            );
+            assert!(warnings.contains(&RunWarning::ReapIncomplete));
+            assert!(signals.is_empty());
+        }
+        assert!(control.signals.lock().unwrap().is_empty());
     }
 }

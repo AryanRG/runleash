@@ -395,7 +395,25 @@ pub(crate) fn live_slot_limit(
     }
     let mut errors = Vec::new();
     let runs = scan_active_runs(layout, known_finished, &mut errors, false)?;
-    Ok(effective_slot_count(configured, held, &runs, errors, warnings))
+    Ok(effective_slot_count(
+        configured, held, &runs, errors, warnings,
+    ))
+}
+
+/// The candidate was free at the slot count. A non-finished owner whose
+/// descriptor closed first must still reserve it until cleanup completes.
+pub(crate) fn has_unaccounted_owner(
+    layout: &StateLayout,
+    known_finished: &HashSet<String>,
+    busy_indices: &HashSet<usize>,
+) -> io::Result<bool> {
+    let mut errors = Vec::new();
+    let runs = scan_active_runs(layout, known_finished, &mut errors, false)?;
+    let conflict = runs.iter().any(|run| {
+        let slot = run.record.slot;
+        slot.is_none_or(|index| !busy_indices.contains(&index))
+    });
+    Ok(conflict || !errors.is_empty())
 }
 
 fn effective_slot_count(

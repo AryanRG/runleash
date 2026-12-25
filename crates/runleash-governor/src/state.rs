@@ -980,14 +980,21 @@ pub(crate) fn build_supervisor_lost_receipt(
         log_cap_bytes: 0,
     });
 
+    // A later cleaner can run days after the last sample. Prefer the supervisor's
+    // monotonic duration and estimate from wall time only before the first sample.
     let elapsed_ms = record
         .base
-        .started_at
-        .as_deref()
-        .and_then(parse_utc_rfc3339)
-        .and_then(|start| now.duration_since(start).ok())
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .max(record.base.elapsed_ms)
+        .elapsed_ms
+        .filter(|&ms| ms > 0)
+        .or_else(|| {
+            record
+                .base
+                .started_at
+                .as_deref()
+                .and_then(parse_utc_rfc3339)
+                .and_then(|start| now.duration_since(start).ok())
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        })
         .unwrap_or(0);
 
     let memory = record.memory.clone().map(normalize_memory_receipt);
@@ -2034,6 +2041,8 @@ mod tests {
             Some((&run_tmp, run_tmp_id)),
             false,
         );
+        // Recovery may happen on a later boot, long after the workload stopped.
+        persisted.base.started_at = Some("2000-01-01T00:00:00Z".to_owned());
         persisted.base.elapsed_ms = Some(1234);
         persisted.log_path = Some("output.log".to_owned());
         persisted.log_bytes = 2;

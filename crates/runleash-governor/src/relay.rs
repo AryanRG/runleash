@@ -295,7 +295,11 @@ impl RelayHandle {
         for handle in self.threads {
             join_until(handle, deadline);
         }
-        let mut sink = self.state.sink.lock().unwrap_or_else(|err| err.into_inner());
+        let mut sink = self
+            .state
+            .sink
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         sink.finish(&self.state.live_log_bytes)
     }
 }
