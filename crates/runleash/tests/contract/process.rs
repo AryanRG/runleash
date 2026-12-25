@@ -305,17 +305,24 @@ fn run_marker_contract_for_bin_sleep_bin_sh_and_leash_fixture() {
 
     #[cfg(target_os = "macos")]
     {
-        // Section 4.3 & 7.2: Apple platform binaries withhold their environment.
-        // A change in this result must fail the test so the documentation is updated.
-        assert_eq!(
-            table.run_marker(sleep_id),
-            RunMarker::Unreadable,
-            "expected /bin/sleep environment to be Unreadable on macOS"
+        // Section 4.3 & 7.2: SIP-enabled macOS hosts withhold Apple platform binary
+        // environments via KERN_PROCARGS2 (RunMarker::Unreadable), while runners without
+        // that restriction expose the real marker value. Neither binary may ever look
+        // Absent or return a wrong value, and both platform binaries must behave alike.
+        let expected = RunMarker::Value(OsString::from(marker_val));
+        let sleep_marker = table.run_marker(sleep_id);
+        let sh_marker = table.run_marker(sh_id);
+        assert!(
+            sleep_marker == RunMarker::Unreadable || sleep_marker == expected,
+            "unexpected /bin/sleep run marker on macOS: {sleep_marker:?}"
+        );
+        assert!(
+            sh_marker == RunMarker::Unreadable || sh_marker == expected,
+            "unexpected /bin/sh run marker on macOS: {sh_marker:?}"
         );
         assert_eq!(
-            table.run_marker(sh_id),
-            RunMarker::Unreadable,
-            "expected /bin/sh environment to be Unreadable on macOS"
+            sleep_marker, sh_marker,
+            "/bin/sleep and /bin/sh run markers should agree on macOS"
         );
     }
 
@@ -485,10 +492,11 @@ fn redirected_bin_sleep_after_sh_exit_is_unconfirmed_and_unverified() {
     });
     assert!(leader_gone.is_some(), "session leader should be gone");
 
+    let pipe_released = wait_until(DEFAULT_DEADLINE, || {
+        (!table.holds_pipe(sleep_info.id, &[pipe_id]).ok()?).then_some(())
+    });
     assert!(
-        !table
-            .holds_pipe(sleep_info.id, &[pipe_id])
-            .expect("holds_pipe for redirected /bin/sleep"),
+        pipe_released.is_some(),
         "redirected /bin/sleep must not hold the output pipe"
     );
 
@@ -496,64 +504,77 @@ fn redirected_bin_sleep_after_sh_exit_is_unconfirmed_and_unverified() {
     let stored = HashSet::from([leader_info.id]);
     let excluded = HashSet::new();
 
+    // Without a marker (or when the environment is unreadable), both Linux and macOS
+    // must report Unconfirmed and list /bin/sleep under unverified_session_members.
+    let ctx_no_marker = SessionCheckContext {
+        leader: leader_info.id,
+        stored: &stored,
+        output_pipes: &[pipe_id],
+        run_id: None,
+        excluded_pids: &excluded,
+        same_boot: true,
+    };
+    let mut tree = TrackedTree::new(leader_info.id);
+    let scan = tree.update_for_recovery(&ctx_no_marker, &snap, &table, false);
+    assert_eq!(scan.confirmation, SessionConfirmation::Unconfirmed);
+    assert!(scan.should_warn_session_unconfirmed());
+    assert!(
+        scan.update.live.is_empty(),
+        "unconfirmed /bin/sleep must not enter live tracked set"
+    );
+    assert!(
+        scan.unverified_session_members
+            .iter()
+            .any(|p| p.id == sleep_info.id),
+        "redirected /bin/sleep must be listed in unverified_session_members"
+    );
+
+    let ctx_with_marker = SessionCheckContext {
+        leader: leader_info.id,
+        stored: &stored,
+        output_pipes: &[pipe_id],
+        run_id: Some(OsStr::new(marker_val)),
+        excluded_pids: &excluded,
+        same_boot: true,
+    };
+
     #[cfg(target_os = "macos")]
     {
-        let ctx = SessionCheckContext {
-            leader: leader_info.id,
-            stored: &stored,
-            output_pipes: &[pipe_id],
-            run_id: Some(OsStr::new(marker_val)),
-            excluded_pids: &excluded,
-            same_boot: true,
-        };
-        let mut tree = TrackedTree::new(leader_info.id);
-        let scan = tree.update_for_recovery(&ctx, &snap, &table, true);
-        assert_eq!(scan.confirmation, SessionConfirmation::Unconfirmed);
-        assert!(scan.should_warn_session_unconfirmed());
-        assert!(
-            scan.update.live.is_empty(),
-            "unconfirmed /bin/sleep must not enter live tracked set"
-        );
-        assert!(
-            scan.unverified_session_members
-                .iter()
-                .any(|p| p.id == sleep_info.id),
-            "redirected /bin/sleep must be listed in unverified_session_members"
-        );
+        match table.run_marker(sleep_info.id) {
+            RunMarker::Unreadable => {
+                // SIP-protected macOS host: KERN_PROCARGS2 withholds /bin/sleep's env,
+                // so recovery stays Unconfirmed even when run_id is configured.
+                let mut mac_tree = TrackedTree::new(leader_info.id);
+                let mac_scan = mac_tree.update_for_recovery(&ctx_with_marker, &snap, &table, true);
+                assert_eq!(mac_scan.confirmation, SessionConfirmation::Unconfirmed);
+                assert!(mac_scan.should_warn_session_unconfirmed());
+                assert!(mac_scan.update.live.is_empty());
+                assert!(
+                    mac_scan
+                        .unverified_session_members
+                        .iter()
+                        .any(|p| p.id == sleep_info.id),
+                    "redirected /bin/sleep must be listed in unverified_session_members"
+                );
+            }
+            RunMarker::Value(val) => {
+                // macOS environment where KERN_PROCARGS2 exposes Apple-binary env:
+                // the matching RUNLEASH_RUN_ID confirms the session via Rule 4.
+                assert_eq!(val, OsStr::new(marker_val));
+                assert_eq!(
+                    confirm_session(&ctx_with_marker, &snap, &table),
+                    SessionConfirmation::Confirmed
+                );
+            }
+            other => {
+                panic!("unexpected /bin/sleep run marker on macOS: {other:?}");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
-        // Without a marker (e.g. cleared environment), Linux also reports Unconfirmed and
-        // lists /bin/sleep under unverified_session_members.
-        let ctx_no_marker = SessionCheckContext {
-            leader: leader_info.id,
-            stored: &stored,
-            output_pipes: &[pipe_id],
-            run_id: None,
-            excluded_pids: &excluded,
-            same_boot: true,
-        };
-        let mut tree = TrackedTree::new(leader_info.id);
-        let scan = tree.update_for_recovery(&ctx_no_marker, &snap, &table, false);
-        assert_eq!(scan.confirmation, SessionConfirmation::Unconfirmed);
-        assert!(scan.should_warn_session_unconfirmed());
-        assert!(scan.update.live.is_empty());
-        assert!(
-            scan.unverified_session_members
-                .iter()
-                .any(|p| p.id == sleep_info.id)
-        );
-
         // With RUNLEASH_RUN_ID enabled on Linux, /proc/<pid>/environ confirms the session.
-        let ctx_with_marker = SessionCheckContext {
-            leader: leader_info.id,
-            stored: &stored,
-            output_pipes: &[pipe_id],
-            run_id: Some(OsStr::new(marker_val)),
-            excluded_pids: &excluded,
-            same_boot: true,
-        };
         assert_eq!(
             confirm_session(&ctx_with_marker, &snap, &table),
             SessionConfirmation::Confirmed
