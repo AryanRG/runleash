@@ -1156,3 +1156,310 @@ fn check_usage_internal_and_degraded_home_exit_codes() {
         );
     }
 }
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    pred()
+}
+
+/// Child helper for Milestone 6 multi-process e2e tests.
+/// Invoked via `current_exe() --exact governor::child_helper_m6_worker --nocapture`.
+#[test]
+fn child_helper_m6_worker() {
+    use runleash_governor::queue::{QueueRequest, acquire_slot_simple};
+    use runleash_governor::state::{RunRecord, StateLayout, write_initial_phase};
+    use runleash_sys::unix::flock::FileLock;
+    use std::path::PathBuf;
+
+    let Some(role) = std::env::var_os("RUNLEASH_E2E_M6_ROLE") else {
+        return;
+    };
+    let state_dir = PathBuf::from(std::env::var_os("RUNLEASH_E2E_M6_STATE").unwrap());
+    let ready_file = PathBuf::from(std::env::var_os("RUNLEASH_E2E_M6_READY").unwrap());
+    let release_file = PathBuf::from(std::env::var_os("RUNLEASH_E2E_M6_RELEASE").unwrap());
+
+    if role == "hold_slot" {
+        let max_slots: usize = std::env::var("RUNLEASH_E2E_M6_SLOTS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let cwd = PathBuf::from(std::env::var_os("RUNLEASH_E2E_M6_CWD").unwrap());
+        let mut req = QueueRequest::new(
+            state_dir,
+            max_slots,
+            Duration::from_secs(30),
+            "e2e-holder".to_owned(),
+            "e2e-holder".to_owned(),
+            cwd,
+        );
+        req.poll_interval = Duration::from_millis(20);
+        req.poll_jitter_max = Duration::from_millis(5);
+        let _lease = acquire_slot_simple(&req).expect("child should acquire slot");
+        fs::write(&ready_file, "ready\n").unwrap();
+        let _ = wait_until(Duration::from_secs(30), || release_file.exists());
+    } else if role == "wait_in_queue" {
+        let max_slots: usize = std::env::var("RUNLEASH_E2E_M6_SLOTS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let cwd = PathBuf::from(std::env::var_os("RUNLEASH_E2E_M6_CWD").unwrap());
+        let mut req = QueueRequest::new(
+            state_dir,
+            max_slots,
+            Duration::from_secs(30),
+            "e2e-waiter".to_owned(),
+            "e2e-waiter".to_owned(),
+            cwd,
+        );
+        req.poll_interval = Duration::from_millis(20);
+        req.poll_jitter_max = Duration::from_millis(5);
+        let _lease = acquire_slot_simple(&req).expect("waiter should acquire slot after release");
+        fs::write(&ready_file, "acquired\n").unwrap();
+    } else if role == "hold_run_lock" {
+        let run_id = std::env::var("RUNLEASH_E2E_M6_RUN_ID").unwrap();
+        let cwd = PathBuf::from(std::env::var_os("RUNLEASH_E2E_M6_CWD").unwrap());
+        let layout = StateLayout::new(state_dir);
+        layout.ensure_private_dirs().unwrap();
+        let run_dir = layout.try_run_dir(&run_id).expect("valid e2e run_id");
+        fs::create_dir_all(&run_dir).unwrap();
+        let _run_lock = FileLock::try_lock_exclusive(&run_dir.join("run.lock"))
+            .unwrap()
+            .expect("lock run.lock");
+        write_initial_phase(&run_dir).unwrap();
+        layout
+            .write_run_record(
+                &run_dir,
+                &RunRecord::new(run_id, "test".to_owned(), &cwd, Some(0)),
+            )
+            .unwrap();
+        fs::write(&ready_file, "ready\n").unwrap();
+        let _ = wait_until(Duration::from_secs(30), || release_file.exists());
+    }
+}
+
+#[test]
+fn check_json_observes_real_held_slots_and_queued_waiters_from_other_processes() {
+    use runleash_core::traits::SlotProbe;
+    use runleash_governor::live_runs::StateLiveRuns;
+
+    let env = TestEnv::with_config(
+        r#"
+[slots]
+count = 1
+
+[policy]
+min_disk_floor = "1MiB"
+
+[run]
+disk_floor = "1MiB"
+"#,
+    )
+    .expect("create isolated test env");
+    let workdir = TempDir::new().expect("create workdir");
+    let sync_dir = TempDir::new().expect("create sync dir");
+    let holder_ready = sync_dir.path().join("holder.ready");
+    let holder_release = sync_dir.path().join("holder.release");
+    let waiter_ready = sync_dir.path().join("waiter.ready");
+    let waiter_release = sync_dir.path().join("waiter.release");
+
+    let exe = std::env::current_exe().expect("current test exe");
+
+    // 1. Spawn child process holding slot 0.
+    let mut holder = Command::new(&exe)
+        .args(["--exact", "governor::child_helper_m6_worker", "--nocapture"])
+        .env("RUNLEASH_E2E_M6_ROLE", "hold_slot")
+        .env("RUNLEASH_E2E_M6_STATE", env.state_dir())
+        .env("RUNLEASH_E2E_M6_SLOTS", "1")
+        .env("RUNLEASH_E2E_M6_CWD", workdir.path())
+        .env("RUNLEASH_E2E_M6_READY", &holder_ready)
+        .env("RUNLEASH_E2E_M6_RELEASE", &holder_release)
+        .spawn()
+        .expect("spawn slot holder child");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || holder_ready.exists()),
+        "slot holder child did not signal ready"
+    );
+
+    // 2. Spawn second child process waiting in the FIFO queue behind slot 0.
+    let mut waiter = Command::new(&exe)
+        .args(["--exact", "governor::child_helper_m6_worker", "--nocapture"])
+        .env("RUNLEASH_E2E_M6_ROLE", "wait_in_queue")
+        .env("RUNLEASH_E2E_M6_STATE", env.state_dir())
+        .env("RUNLEASH_E2E_M6_SLOTS", "1")
+        .env("RUNLEASH_E2E_M6_CWD", workdir.path())
+        .env("RUNLEASH_E2E_M6_READY", &waiter_ready)
+        .env("RUNLEASH_E2E_M6_RELEASE", &waiter_release)
+        .spawn()
+        .expect("spawn queued waiter child");
+
+    let live_probe = StateLiveRuns::new(env.state_dir().to_path_buf());
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            live_probe
+                .slot_counts(1)
+                .is_ok_and(|c| c.active == 1 && c.waiting == 1)
+        }),
+        "queued waiter did not register its locked ticket"
+    );
+
+    // 3. `runleash check --json` observes active=1, total=1, waiting=1.
+    let mut c_agent = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c_agent);
+    let out_agent = c_agent
+        .current_dir(workdir.path())
+        .args(["check", "--json"])
+        .output()
+        .expect("run check --json");
+    let doc_agent: Value = serde_json::from_slice(&out_agent.stdout).expect("parse check JSON");
+    validate_check_schema(&doc_agent).expect("schema valid");
+    assert_eq!(doc_agent["readings"]["slots"]["active"], 1);
+    assert_eq!(doc_agent["readings"]["slots"]["total"], 1);
+    assert_eq!(doc_agent["readings"]["slots"]["waiting"], 1);
+
+    // 4. `runleash check --for run --json` returns HOLD (exit 1) with NO_FREE_SLOT.
+    let mut c_run = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c_run);
+    let out_run = c_run
+        .current_dir(workdir.path())
+        .args(["check", "--for", "run", "--json"])
+        .output()
+        .expect("run check --for run --json");
+    assert_eq!(out_run.status.code(), Some(1));
+    let doc_run: Value = serde_json::from_slice(&out_run.stdout).expect("parse check run JSON");
+    validate_check_schema(&doc_run).expect("schema valid");
+    assert_eq!(doc_run["verdict"], "HOLD");
+    assert_eq!(doc_run["readings"]["slots"]["active"], 1);
+    assert_eq!(doc_run["readings"]["slots"]["waiting"], 1);
+    assert!(
+        doc_run["reasons"]
+            .as_array()
+            .expect("reasons array")
+            .iter()
+            .any(|r| r["code"] == "NO_FREE_SLOT"),
+        "expected NO_FREE_SLOT in {:?}",
+        doc_run["reasons"]
+    );
+
+    // 5. Human output reports slots=1/1 and waiting=1.
+    let mut c_human = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c_human);
+    let out_human = c_human
+        .current_dir(workdir.path())
+        .arg("check")
+        .output()
+        .expect("run human check");
+    let human_stdout = String::from_utf8(out_human.stdout).expect("utf8 stdout");
+    assert!(
+        human_stdout.contains("slots=1/1"),
+        "expected slots=1/1 in:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("waiting=1"),
+        "expected waiting=1 in:\n{human_stdout}"
+    );
+
+    // 6. SIGKILL the queued waiter -> unlocked dead ticket is NOT counted as waiting.
+    waiter.kill().expect("SIGKILL queued waiter");
+    let _ = waiter.wait().expect("reap queued waiter");
+
+    let mut c_after_kill = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c_after_kill);
+    let out_after_kill = c_after_kill
+        .current_dir(workdir.path())
+        .args(["check", "--json"])
+        .output()
+        .expect("run check after waiter SIGKILL");
+    let doc_after_kill: Value = serde_json::from_slice(&out_after_kill.stdout).expect("parse JSON");
+    assert_eq!(doc_after_kill["readings"]["slots"]["active"], 1);
+    assert_eq!(doc_after_kill["readings"]["slots"]["waiting"], 0);
+
+    // 7. Release slot holder -> active drops to 0.
+    fs::write(&holder_release, "go\n").unwrap();
+    let holder_status = holder.wait().expect("wait holder");
+    assert!(holder_status.success());
+
+    let mut c_idle = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c_idle);
+    let out_idle = c_idle
+        .current_dir(workdir.path())
+        .args(["check", "--json"])
+        .output()
+        .expect("run check after release");
+    let doc_idle: Value = serde_json::from_slice(&out_idle.stdout).expect("parse JSON");
+    assert_eq!(doc_idle["readings"]["slots"]["active"], 0);
+    assert_eq!(doc_idle["readings"]["slots"]["waiting"], 0);
+}
+
+#[test]
+fn live_runs_reports_locked_child_run_and_ignores_stale_unlocked_record_e2e() {
+    use runleash_core::traits::LiveRuns;
+    use runleash_governor::live_runs::StateLiveRuns;
+    use runleash_governor::state::{RunRecord, StateLayout, write_initial_phase};
+
+    let env = TestEnv::new().expect("create isolated test env");
+    let layout = StateLayout::new(env.state_dir().to_path_buf());
+    layout.ensure_private_dirs().unwrap();
+
+    let active_cwd = TempDir::new().expect("active cwd");
+    let stale_cwd = TempDir::new().expect("stale cwd");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let ready_file = sync_dir.path().join("run.ready");
+    let release_file = sync_dir.path().join("run.release");
+
+    // Write a stale unlocked run record (no process holds run.lock).
+    let stale_dir = layout.try_run_dir("stale-run-001").expect("valid run_id");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join("run.lock"), b"").unwrap();
+    write_initial_phase(&stale_dir).unwrap();
+    layout
+        .write_run_record(
+            &stale_dir,
+            &RunRecord::new(
+                "stale-run-001".to_owned(),
+                "stale".to_owned(),
+                stale_cwd.path(),
+                Some(0),
+            ),
+        )
+        .unwrap();
+
+    // Spawn a real child process holding runs/active-run-002/run.lock.
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut child = Command::new(&exe)
+        .args(["--exact", "governor::child_helper_m6_worker", "--nocapture"])
+        .env("RUNLEASH_E2E_M6_ROLE", "hold_run_lock")
+        .env("RUNLEASH_E2E_M6_STATE", env.state_dir())
+        .env("RUNLEASH_E2E_M6_RUN_ID", "active-run-002")
+        .env("RUNLEASH_E2E_M6_CWD", active_cwd.path())
+        .env("RUNLEASH_E2E_M6_READY", &ready_file)
+        .env("RUNLEASH_E2E_M6_RELEASE", &release_file)
+        .spawn()
+        .expect("spawn active run child");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || ready_file.exists()),
+        "active run child did not signal ready"
+    );
+
+    let live = StateLiveRuns::new(env.state_dir().to_path_buf());
+    let dirs = live
+        .working_directories()
+        .expect("read working_directories");
+    assert_eq!(dirs, vec![active_cwd.path().to_path_buf()]);
+    assert!(live.is_run_alive("active-run-002").unwrap());
+    assert!(!live.is_run_alive("stale-run-001").unwrap());
+
+    // SIGKILL the child process -> OS releases run.lock -> no longer reported as live.
+    child.kill().expect("SIGKILL active run child");
+    let _ = child.wait().expect("reap active run child");
+
+    assert!(live.working_directories().unwrap().is_empty());
+    assert!(!live.is_run_alive("active-run-002").unwrap());
+}

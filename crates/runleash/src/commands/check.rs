@@ -18,8 +18,9 @@ use runleash_core::config::{
 use runleash_core::reason::{CheckVerdict, exit_code};
 use runleash_core::schema::check::CheckReport;
 use runleash_core::traits::{
-    CommandLine, MemoryScope, ProcInfo, ProcessTable, SlotCounts, SlotProbe, SystemProbe,
+    CommandLine, MemoryScope, ProcInfo, ProcessTable, SlotProbe, SystemProbe,
 };
+use runleash_governor::live_runs::SlotReader;
 use runleash_sys::unix::home::{
     HOME_FROM_ENV_DEGRADED, PathResolveError, ResolvedHome, ResolvedPaths, StateDirSource,
     lookup_home, resolve_paths,
@@ -34,20 +35,6 @@ const FALLBACK_RAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Maximum wrapper/interpreter unwrapping depth when matching agent processes.
 const MAX_INTERPRETER_DEPTH: usize = 4;
-
-/// Stub `SlotProbe` reporting zero active and waiting slots until Milestone 6.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ZeroSlotProbe;
-
-impl SlotProbe for ZeroSlotProbe {
-    fn slot_counts(&self, configured_slots: usize) -> io::Result<SlotCounts> {
-        Ok(SlotCounts {
-            active: 0,
-            total: configured_slots,
-            waiting: 0,
-        })
-    }
-}
 
 /// Internal error classification mapping failures to section 3.2 exit codes.
 #[derive(Debug)]
@@ -127,12 +114,21 @@ pub fn execute(cli: &Cli, args: &CheckArgs) -> i32 {
         CheckForArg::Run => CheckFor::Run,
     };
 
-    let extra_degraded: Vec<&str> = loaded.degraded.to_vec();
+    let slot_reader = SlotReader::new(loaded.state_dir.clone());
+    let state_health = slot_reader.check_health();
+    emit_warnings(cli.quiet, &state_health.warnings);
+
+    let mut extra_degraded: Vec<&str> = loaded.degraded.to_vec();
+    for tag in state_health.degraded {
+        if !extra_degraded.contains(&tag) {
+            extra_degraded.push(tag);
+        }
+    }
 
     let report = match run_check_with_probes(
         loaded.scopes,
         &system,
-        &ZeroSlotProbe,
+        &slot_reader,
         &processes,
         &loaded.resolved.config,
         target,
@@ -913,13 +909,28 @@ mod tests {
     use runleash_core::reason::CheckReason;
     use runleash_core::traits::{
         PipeId, PressureLevel, PressureReading, ProbeError, ProcId, RunMarker, ScopeKind,
-        SwapReading,
+        SlotCounts, SwapReading,
     };
+    use runleash_governor::state::StateLayout;
+    use runleash_sys::unix::flock::FileLock;
     use runleash_testkit::process::{FakeProcessTable, FakeSlotProbe};
     use runleash_testkit::system::FakeSystemProbe;
     use tempfile::TempDir;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct ZeroSlotProbe;
+
+    impl SlotProbe for ZeroSlotProbe {
+        fn slot_counts(&self, configured_slots: usize) -> io::Result<SlotCounts> {
+            Ok(SlotCounts {
+                active: 0,
+                total: configured_slots,
+                waiting: 0,
+            })
+        }
+    }
 
     struct FailingDiskProbe {
         fail_path: Option<PathBuf>,
@@ -1437,5 +1448,64 @@ mod tests {
             }),
         };
         assert_eq!(execute(&cli, &args), exit_code::USAGE);
+    }
+
+    #[test]
+    fn run_check_with_real_slot_reader_reports_held_slots_and_waiters() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let layout = StateLayout::new(state_dir.clone());
+        layout.ensure_private_dirs().unwrap();
+
+        let mut config = Config::defaults_for_ram_bytes(16 * GIB);
+        config.slots.count = 1;
+        let system = FakeSystemProbe::new(vec![healthy_host_scope()], 100 * GIB);
+        let processes = FakeProcessTable::new();
+        let reader = SlotReader::new(state_dir);
+
+        let slot0 = FileLock::try_lock_exclusive(&layout.slot_lock_path(0))
+            .unwrap()
+            .unwrap();
+        let ticket1 = FileLock::try_lock_exclusive_create_new(&layout.ticket_path(1)).unwrap();
+
+        let report = run_check_with_probes(
+            vec![healthy_host_scope()],
+            &system,
+            &reader,
+            &processes,
+            &config,
+            CheckFor::Run,
+            &[PathBuf::from("/")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(report.verdict, CheckVerdict::Hold);
+        assert_eq!(report.readings.slots.active, 1);
+        assert_eq!(report.readings.slots.total, 1);
+        assert_eq!(report.readings.slots.waiting, 1);
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|r| r.code == CheckReason::NoFreeSlot)
+        );
+
+        drop(ticket1);
+        drop(slot0);
+
+        let idle_report = run_check_with_probes(
+            vec![healthy_host_scope()],
+            &system,
+            &reader,
+            &processes,
+            &config,
+            CheckFor::Run,
+            &[PathBuf::from("/")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(idle_report.verdict, CheckVerdict::Go);
+        assert_eq!(idle_report.readings.slots.active, 0);
+        assert_eq!(idle_report.readings.slots.waiting, 0);
     }
 }
