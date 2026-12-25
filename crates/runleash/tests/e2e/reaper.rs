@@ -394,20 +394,25 @@ fn reaper_signatures_all_kinds_workspaces_custom_target_and_adversarial_pyvenv()
     create_venv_layout(&root.join("v-extra/.venv"), false, false);
     fs::write(root.join("v-extra/.venv/my-notes.txt"), b"keep").unwrap();
 
+    // Adversarial pyvenv.cfg fixtures live in a separate scan root so H3's strict
+    // incomplete-consumer-scan refusal (CHECK_FAILED) stays isolated from the valid items above.
+    let adv_root = env.root_dir().join("sigs-adv");
+    fs::create_dir_all(&adv_root).unwrap();
+
     // Adversarial pyvenv.cfg: symlink to /dev/zero
-    let v_zero = root.join("v-devzero/.venv");
+    let v_zero = adv_root.join("v-devzero/.venv");
     fs::create_dir_all(v_zero.join("bin")).unwrap();
     fs::write(v_zero.join("bin/python"), b"").unwrap();
     symlink("/dev/zero", v_zero.join("pyvenv.cfg")).unwrap();
 
     // Adversarial pyvenv.cfg: > 1 MiB regular file
-    let v_big = root.join("v-big/.venv");
+    let v_big = adv_root.join("v-big/.venv");
     fs::create_dir_all(v_big.join("bin")).unwrap();
     fs::write(v_big.join("bin/python"), b"").unwrap();
     fs::write(v_big.join("pyvenv.cfg"), vec![b'x'; 1024 * 1024 + 64]).unwrap();
 
     // Adversarial pyvenv.cfg: FIFO created with `mkfifo`
-    let v_fifo = root.join("v-fifo/.venv");
+    let v_fifo = adv_root.join("v-fifo/.venv");
     fs::create_dir_all(v_fifo.join("bin")).unwrap();
     fs::write(v_fifo.join("bin/python"), b"").unwrap();
     let mkfifo_status = Command::new("mkfifo")
@@ -536,14 +541,33 @@ fn reaper_signatures_all_kinds_workspaces_custom_target_and_adversarial_pyvenv()
         find_item(&report, &root.join("v-ok/.venv")).decision,
         PruneDecision::Remove
     );
-    for bad in [
-        &root.join("v-src/.venv"),
-        &root.join("v-extra/.venv"),
-        &v_zero,
-        &v_big,
-        &v_fifo,
-    ] {
+    for bad in [&root.join("v-src/.venv"), &root.join("v-extra/.venv")] {
         let item = find_item(&report, bad);
+        assert_eq!(item.decision, PruneDecision::Keep);
+        assert!(has_reason(item, PruneReason::Signature));
+    }
+
+    let adv_start = Instant::now();
+    let adv_out = run_prune(
+        &env,
+        &[
+            adv_root.to_str().unwrap(),
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    let adv_elapsed = adv_start.elapsed();
+    assert_eq!(adv_out.status.code(), Some(0));
+    assert!(
+        adv_elapsed < Duration::from_secs(5),
+        "adversarial pyvenv.cfg scan took too long: {adv_elapsed:?}"
+    );
+    let adv_report = parse_and_validate_report(&adv_out.stdout);
+    for bad in [&v_zero, &v_big, &v_fifo] {
+        let item = find_item(&adv_report, bad);
         assert_eq!(item.decision, PruneDecision::Keep);
         assert!(has_reason(item, PruneReason::Signature));
     }

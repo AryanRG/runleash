@@ -935,6 +935,7 @@ dependencies = [
  "runleash-testkit",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
