@@ -845,3 +845,314 @@ fn config_non_utf8_directory_relative_state_dir_and_show_error_warnings_e2e() {
         );
     }
 }
+
+fn validate_check_schema(doc: &Value) -> Result<(), String> {
+    let schema: Value = serde_json::from_str(include_str!("../../../../schemas/check.v1.json"))
+        .map_err(|err| format!("parse schemas/check.v1.json: {err}"))?;
+    let validator = jsonschema::validator_for(&schema)
+        .map_err(|err| format!("compile schemas/check.v1.json validator: {err}"))?;
+    let errors: Vec<String> = validator.iter_errors(doc).map(|e| e.to_string()).collect();
+    if !errors.is_empty() {
+        return Err(format!(
+            "check JSON failed schema validation: {errors:?}\ndoc: {doc}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn check_json_validates_against_schema_and_matches_exit_code() {
+    let env = TestEnv::with_config(
+        r#"
+[policy]
+min_disk_floor = "1MiB"
+[run]
+disk_floor = "1MiB"
+"#,
+    )
+    .expect("create test env");
+    let workdir = TempDir::new().expect("create clean workdir");
+
+    // Default target (`agent`) in JSON mode.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut cmd);
+    let out = cmd
+        .current_dir(workdir.path())
+        .args(["check", "--json"])
+        .output()
+        .expect("run check --json");
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("parse check JSON");
+    validate_check_schema(&doc).expect("check JSON schema validation");
+    assert_eq!(doc["schema"], "runleash.check/v1");
+    assert_eq!(doc["for"], "agent");
+    assert!(
+        doc["readings"]["memory_total_bytes"]
+            .as_u64()
+            .expect("memory_total_bytes")
+            > 0
+    );
+    assert!(
+        doc["readings"]["disk_free_bytes"]
+            .as_u64()
+            .expect("disk_free_bytes")
+            > 0
+    );
+    assert_eq!(doc["readings"]["slots"]["active"], 0);
+    assert_eq!(doc["readings"]["slots"]["waiting"], 0);
+    assert!(
+        doc["readings"]["slots"]["total"]
+            .as_u64()
+            .expect("slots.total")
+            >= 1
+    );
+    assert!(
+        doc["readings"]["agents"]["max"]
+            .as_u64()
+            .expect("agents.max")
+            >= 2
+    );
+    match doc["verdict"].as_str().expect("verdict string") {
+        "GO" => assert_eq!(out.status.code(), Some(0), "doc: {doc}"),
+        "HOLD" => assert_eq!(out.status.code(), Some(1), "doc: {doc}"),
+        other => panic!("unexpected verdict: {other}"),
+    }
+
+    // Explicit `--for run` target in JSON mode.
+    let mut run_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut run_cmd);
+    let run_out = run_cmd
+        .current_dir(workdir.path())
+        .args(["check", "--for", "run", "--json"])
+        .output()
+        .expect("run check --for run --json");
+    let run_doc: Value = serde_json::from_slice(&run_out.stdout).expect("parse check run JSON");
+    validate_check_schema(&run_doc).expect("check JSON schema validation");
+    assert_eq!(run_doc["for"], "run");
+    match run_doc["verdict"].as_str().expect("verdict string") {
+        "GO" => assert_eq!(run_out.status.code(), Some(0), "doc: {run_doc}"),
+        "HOLD" => assert_eq!(run_out.status.code(), Some(1), "doc: {run_doc}"),
+        other => panic!("unexpected verdict: {other}"),
+    }
+
+    // Human mode output format and exit code.
+    let mut human_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut human_cmd);
+    let human_out = human_cmd
+        .current_dir(workdir.path())
+        .arg("check")
+        .output()
+        .expect("run check");
+    assert!(
+        matches!(human_out.status.code(), Some(0 | 1)),
+        "unexpected exit code {:?}, stderr: {}",
+        human_out.status.code(),
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let stdout = String::from_utf8(human_out.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.starts_with("GO ") || stdout.starts_with("HOLD "),
+        "unexpected human check prefix: {stdout:?}"
+    );
+    for needle in [
+        "pressure=",
+        "swap=",
+        "disk=",
+        "slots=",
+        "waiting=",
+        "agents=",
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "human check output missing `{needle}`:\n{stdout}"
+        );
+    }
+    assert!(
+        stdout.ends_with('\n'),
+        "human check output should end with newline: {stdout:?}"
+    );
+}
+
+#[test]
+fn check_deterministic_hold_on_disk_floor_human_and_json() {
+    let env = TestEnv::with_config("[run]\ndisk_floor = \"100PiB\"\n").expect("create test env");
+    let workdir = TempDir::new().expect("create clean workdir");
+
+    // JSON mode reports HOLD with DISK_FLOOR and exit 1.
+    let mut json_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut json_cmd);
+    let json_out = json_cmd
+        .current_dir(workdir.path())
+        .args(["check", "--json"])
+        .output()
+        .expect("run check --json");
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&json_out.stdout).expect("parse check JSON");
+    validate_check_schema(&doc).expect("check JSON schema validation");
+    assert_eq!(doc["verdict"], "HOLD");
+    let reasons = doc["reasons"].as_array().expect("reasons array");
+    assert!(
+        reasons.iter().any(|r| r["code"] == "DISK_FLOOR"),
+        "expected DISK_FLOOR reason in {reasons:?}"
+    );
+
+    // Human mode reports HOLD with DISK_FLOOR: line and exit 1.
+    let mut human_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut human_cmd);
+    let human_out = human_cmd
+        .current_dir(workdir.path())
+        .arg("check")
+        .output()
+        .expect("run check");
+    assert_eq!(
+        human_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let stdout = String::from_utf8(human_out.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.starts_with("HOLD"),
+        "expected HOLD prefix, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("DISK_FLOOR:"),
+        "expected DISK_FLOOR: line, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn check_usage_internal_and_degraded_home_exit_codes() {
+    let env = TestEnv::new().expect("create isolated test env");
+    let workdir = TempDir::new().expect("create clean workdir");
+
+    // 1. Invalid config TOML -> exit 2, empty stdout, stderr contains "runleash:".
+    let bad_env = TestEnv::with_config("invalid = [toml").expect("create bad config env");
+    let mut c1 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    bad_env.apply_to_command(&mut c1);
+    let o1 = c1
+        .current_dir(workdir.path())
+        .arg("check")
+        .output()
+        .expect("run check with invalid config");
+    assert_eq!(o1.status.code(), Some(2));
+    assert!(o1.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&o1.stderr).contains("runleash:"),
+        "stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+
+    // 2. Conflicting --config and --no-global-config -> exit 2, empty stdout.
+    let mut c2 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c2);
+    let o2 = c2
+        .current_dir(workdir.path())
+        .args(["--config", "/tmp/x.toml", "--no-global-config", "check"])
+        .output()
+        .expect("run check with conflicting config flags");
+    assert_eq!(o2.status.code(), Some(2));
+    assert!(o2.stdout.is_empty());
+
+    // 3. Env ceiling violation (default min_disk_floor is 5GiB) -> exit 2, empty stdout.
+    let mut c3 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c3);
+    let o3 = c3
+        .current_dir(workdir.path())
+        .env("RUNLEASH_DISK_FLOOR", "1GiB")
+        .arg("check")
+        .output()
+        .expect("run check with env disk_floor violation");
+    assert_eq!(o3.status.code(), Some(2));
+    assert!(o3.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&o3.stderr).contains("run.disk_floor"),
+        "stderr: {}",
+        String::from_utf8_lossy(&o3.stderr)
+    );
+
+    // 4. Invalid --for value -> exit 2, empty stdout.
+    let mut c4 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c4);
+    let o4 = c4
+        .current_dir(workdir.path())
+        .args(["check", "--for", "invalid"])
+        .output()
+        .expect("run check with invalid --for");
+    assert_eq!(o4.status.code(), Some(2));
+    assert!(o4.stdout.is_empty());
+
+    // 5. Total home lookup failure -> exit 125, empty stdout, names both env vars.
+    let mut c5 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c5);
+    let o5 = c5
+        .current_dir(workdir.path())
+        .env_remove("RUNLEASH_STATE_DIR")
+        .env_remove("RUNLEASH_CONFIG")
+        .env("RUNLEASH_TEST_HOME_MODE", "fail")
+        .arg("check")
+        .output()
+        .expect("run check with total home failure");
+    assert_eq!(o5.status.code(), Some(125));
+    assert!(o5.stdout.is_empty());
+    let stderr5 = String::from_utf8_lossy(&o5.stderr);
+    assert!(stderr5.contains("RUNLEASH_STATE_DIR"), "stderr: {stderr5}");
+    assert!(stderr5.contains("RUNLEASH_CONFIG"), "stderr: {stderr5}");
+
+    // 6. $HOME fallback -> exit 0 or 1 matching verdict, schema-valid JSON, degraded warning.
+    let fake_home = TempDir::new().expect("create fake home");
+    let mut c6 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut c6);
+    let o6 = c6
+        .current_dir(workdir.path())
+        .env_remove("RUNLEASH_STATE_DIR")
+        .env_remove("RUNLEASH_CONFIG")
+        .env("HOME", fake_home.path())
+        .env("RUNLEASH_TEST_HOME_MODE", "env_only")
+        .env("RUNLEASH_DISK_FLOOR", "5GiB")
+        .args(["check", "--json"])
+        .output()
+        .expect("run check with env_only home fallback");
+    let stderr6 = String::from_utf8_lossy(&o6.stderr);
+    assert!(
+        matches!(o6.status.code(), Some(0 | 1)),
+        "unexpected exit code {:?}, stderr: {stderr6}",
+        o6.status.code()
+    );
+    let d6: Value = serde_json::from_slice(&o6.stdout).expect("parse degraded home check JSON");
+    validate_check_schema(&d6).expect("check JSON schema validation");
+    match d6["verdict"].as_str().expect("verdict string") {
+        "GO" => assert_eq!(o6.status.code(), Some(0), "doc: {d6}"),
+        "HOLD" => assert_eq!(o6.status.code(), Some(1), "doc: {d6}"),
+        other => panic!("unexpected verdict: {other}"),
+    }
+    let degraded = d6["degraded"].as_array().expect("degraded array");
+    assert!(
+        degraded.iter().any(|v| v == "home_from_env"),
+        "expected `home_from_env` in degraded, got {degraded:?}"
+    );
+    assert!(stderr6.contains("runleash: warning:"), "stderr: {stderr6}");
+    assert!(stderr6.contains("RUNLEASH_STATE_DIR"), "stderr: {stderr6}");
+
+    // 7. Stdout write failure -> exit 125 (Linux `/dev/full`).
+    if let Ok(dev_full) = fs::OpenOptions::new().write(true).open("/dev/full") {
+        let mut c7 = Command::new(env!("CARGO_BIN_EXE_runleash"));
+        env.apply_to_command(&mut c7);
+        let o7 = c7
+            .current_dir(workdir.path())
+            .stdout(std::process::Stdio::from(dev_full))
+            .arg("check")
+            .output()
+            .expect("run check with /dev/full stdout");
+        assert_eq!(
+            o7.status.code(),
+            Some(125),
+            "expected exit 125 on stdout write failure, stderr: {}",
+            String::from_utf8_lossy(&o7.stderr)
+        );
+    }
+}
