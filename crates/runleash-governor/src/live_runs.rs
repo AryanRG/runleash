@@ -464,6 +464,7 @@ fn scan_active_runs(
 mod tests {
     use super::*;
     use crate::state::write_initial_phase;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     #[test]
@@ -618,21 +619,31 @@ mod tests {
         assert_eq!(runs[0].run_id, "run-active");
         assert_eq!(runs[0].phase, Some(RunPhase::Running));
 
-        // Dropping active_lock and slot0 immediately flips readings to idle.
+        // Dropping active_lock and slot0 flips readings to idle (poll briefly in case a
+        // parallel test spawns a child across the fork..execve O_CLOEXEC window).
         drop(active_lock);
         drop(live_ticket_lock);
         drop(slot0);
 
-        assert!(!probe.is_run_alive("run-active").unwrap());
-        assert!(probe.working_directories().unwrap().is_empty());
-        assert_eq!(
-            probe.slot_counts(2).unwrap(),
-            SlotCounts {
-                active: 0,
-                total: 2,
-                waiting: 0,
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let idle = SlotCounts {
+            active: 0,
+            total: 2,
+            waiting: 0,
+        };
+        loop {
+            let alive = probe.is_run_alive("run-active").unwrap();
+            let dirs = probe.working_directories().unwrap();
+            let counts = probe.slot_counts(2).unwrap();
+            if !alive && dirs.is_empty() && counts == idle {
+                break;
             }
-        );
+            assert!(
+                Instant::now() < deadline,
+                "locks did not release after drop: alive={alive}, dirs={dirs:?}, counts={counts:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

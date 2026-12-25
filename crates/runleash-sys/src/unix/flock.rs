@@ -775,8 +775,42 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use rustix::io::FdFlags;
+
+    /// Polls until `path` is no longer locked (handling the brief `fork..execve`
+    /// window when sibling unit tests spawn child processes while `O_CLOEXEC`
+    /// lock descriptors are open).
+    fn wait_until_unlocked(path: &Path) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if !is_locked_by_other(path).unwrap() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lock on `{}` was still held after drop",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_until_exclusive_lockable(path: &Path) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if FileLock::try_lock_exclusive(path).unwrap().is_some() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "exclusive lock on `{}` remained blocked after shared locks dropped",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let mut rand = [0u8; 8];
@@ -817,7 +851,7 @@ mod tests {
         drop(lock);
 
         // Lock released on drop without calling LOCK_UN.
-        assert!(!is_locked_by_other(&path).unwrap());
+        wait_until_unlocked(&path);
 
         // Multiple shared locks can coexist while blocking an exclusive lock.
         let s1 = FileLock::try_lock_shared(&path)
@@ -830,7 +864,7 @@ mod tests {
         drop(s1);
         assert!(FileLock::try_lock_exclusive(&path).unwrap().is_none());
         drop(s2);
-        assert!(FileLock::try_lock_exclusive(&path).unwrap().is_some());
+        wait_until_exclusive_lockable(&path);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -868,7 +902,7 @@ mod tests {
         assert_eq!(content, "{\"ticket\":1}\n");
 
         drop(lock);
-        assert!(!is_locked_by_other(&ticket).unwrap());
+        wait_until_unlocked(&ticket);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -978,7 +1012,7 @@ mod tests {
         assert_eq!(entries[0], "00000000000000000007.json");
 
         drop(lock);
-        assert!(!is_locked_by_other(&target).unwrap());
+        wait_until_unlocked(&target);
         fs::remove_dir_all(&dir).unwrap();
     }
 
