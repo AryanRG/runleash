@@ -1937,10 +1937,14 @@ mod tests {
             |claimed| {
                 cleaned_ids.push(claimed.run_id.clone());
                 // CRITICAL (section 5.3): `admission.lock` MUST be released before slow cleanup!
+                // Poll briefly so any concurrent test thread's fork..execve O_CLOEXEC window
+                // closes before concluding `admission.lock` is still held by this thread.
                 admission_was_free_during_clean =
-                    FileLock::try_lock_exclusive(&layout.admission_lock_path())
-                        .unwrap()
-                        .is_some();
+                    wait_for_condition(Duration::from_millis(500), || {
+                        FileLock::try_lock_exclusive(&layout.admission_lock_path())
+                            .unwrap()
+                            .is_some()
+                    });
                 // `run.lock` MUST be held by `claimed.run_lock`!
                 run_lock_was_held_during_clean =
                     is_locked_by_other(&claimed.run_dir.join("run.lock")).unwrap();
