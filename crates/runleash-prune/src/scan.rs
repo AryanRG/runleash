@@ -8,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runleash_core::paths::{
@@ -24,15 +25,17 @@ use runleash_core::traits::{
     RepoIdentity, ResolvedPath, SafeFs, WorktreeInfo,
 };
 
+pub use crate::activity::ScanActivity;
+use crate::activity::{Activity, format_activity};
 use crate::graph::{DependencyGraph, ResolvedDependencyGraph};
 use crate::plan::compute_totals;
-use crate::repo::find_and_verify_fs_identity;
+use crate::repo::enclosing_repositories;
 use crate::signatures::SignatureOutcome;
 use crate::signatures::cache::inspect_cache;
 use crate::signatures::cargo_target::inspect_cargo_target;
 use crate::signatures::node_modules::{NodeModulesOutcome, inspect_node_modules};
 use crate::signatures::venv::inspect_venv;
-use crate::{encode_path_doc, fnv1a_64, format_rfc3339_utc, read_dir_sorted};
+use crate::{encode_path_doc, fnv1a_64, read_dir_sorted};
 
 /// Default artifact kinds scanned when `--kind` is not provided (`worktree` is excluded).
 pub const DEFAULT_ARTIFACT_KINDS: &[ArtifactKind] = &[
@@ -194,6 +197,10 @@ pub struct ScanOptions {
     pub older_than: Duration,
     pub min_size_bytes: u64,
     pub keep: Vec<PathBuf>,
+    /// Invocation-local protections from recovery, which may include missing paths.
+    pub recovery_keep: Vec<PathBuf>,
+    /// Independent activity readings captured before interactive confirmation.
+    pub approved_activity: Option<Arc<ScanActivity>>,
     pub consumer_roots: Vec<PathBuf>,
     pub agent_names: Vec<String>,
     pub current_uid: u32,
@@ -215,6 +222,8 @@ impl Default for ScanOptions {
             older_than: Duration::from_secs(7 * 24 * 60 * 60),
             min_size_bytes: 1024 * 1024,
             keep: Vec::new(),
+            recovery_keep: Vec::new(),
+            approved_activity: None,
             consumer_roots: Vec::new(),
             agent_names: vec![
                 "claude".to_owned(),
@@ -348,6 +357,54 @@ where
     G: GitInspector,
     L: LiveRuns,
 {
+    scan_inner(fs, handles, git, live_runs, roots, options, None)
+}
+
+/// Scan once before confirmation and retain exact activity readings independently
+/// of any serialized plan, including members folded into worktrees.
+pub fn scan_roots_for_apply<F, H, G, L>(
+    fs: &F,
+    handles: &H,
+    git: &G,
+    live_runs: &L,
+    roots: &[PathBuf],
+    options: &mut ScanOptions,
+) -> io::Result<PruneReport>
+where
+    F: SafeFs,
+    H: HandleProbe,
+    G: GitInspector,
+    L: LiveRuns,
+{
+    let mut activity = ScanActivity::default();
+    let plan = scan_inner(
+        fs,
+        handles,
+        git,
+        live_runs,
+        roots,
+        options,
+        Some(&mut activity),
+    )?;
+    options.approved_activity = Some(Arc::new(activity));
+    Ok(plan)
+}
+
+fn scan_inner<F, H, G, L>(
+    fs: &F,
+    handles: &H,
+    git: &G,
+    live_runs: &L,
+    roots: &[PathBuf],
+    options: &ScanOptions,
+    mut activity: Option<&mut ScanActivity>,
+) -> io::Result<PruneReport>
+where
+    F: SafeFs,
+    H: HandleProbe,
+    G: GitInspector,
+    L: LiveRuns,
+{
     let opts = PathMatchOptions::platform_default();
     let mut warnings = options.interrupted_warnings.clone();
     let mut global_check_errors: Vec<String> = Vec::new();
@@ -405,6 +462,16 @@ where
         }
     }
 
+    for path in &options.recovery_keep {
+        match fs.resolve(path) {
+            Ok(resolved) => keep_resolved.push(resolved),
+            Err(err) => global_check_errors.push(format!(
+                "failed to resolve protected recovery path {}: {err}",
+                path.display()
+            )),
+        }
+    }
+
     let mut valid_consumer_roots: Vec<PathBuf> = Vec::new();
     for cr in &options.consumer_roots {
         match fs.resolve(cr) {
@@ -412,16 +479,9 @@ where
                 valid_consumer_roots.push(res.path);
             }
             Ok(_) => {
-                warnings.push(format!(
-                    "consumer_roots path `{}` does not exist",
-                    cr.to_string_lossy()
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                warnings.push(format!(
-                    "consumer_roots path `{}` does not exist",
-                    cr.to_string_lossy()
-                ));
+                let message = format!("consumer_roots path `{}` does not exist", cr.display());
+                warnings.push(message.clone());
+                global_check_errors.push(message);
             }
             Err(err) => {
                 global_check_errors.push(format!(
@@ -440,13 +500,10 @@ where
         // Also check if this scan root sits inside an enclosing repository above it.
         // Any identity verification failure (submodule, forged/symlink .git, wrong owner)
         // must fail closed for all candidates under this root.
-        match find_and_verify_fs_identity(fs, &root_res.path, options.current_uid) {
-            Ok(Some(enclosing)) => {
-                discovery
-                    .enclosing_repo_roots
-                    .insert(enclosing.worktree_root);
-            }
-            Ok(None) => {}
+        match enclosing_repositories(fs, &root_res.path, options.current_uid) {
+            Ok(repos) => discovery
+                .enclosing_repo_roots
+                .extend(repos.into_iter().map(|repo| repo.worktree_root)),
             Err(err) => {
                 enclosing_repo_errors.insert(root_res.path.clone(), err.to_string());
             }
@@ -495,6 +552,10 @@ where
                         repo_worktrees.insert(id.common_dir.clone(), Ok(wts));
                     }
                     Err(err) => {
+                        global_check_errors.push(format!(
+                            "failed to enumerate worktree consumers for {}: {err}",
+                            id.worktree_root.display()
+                        ));
                         repo_worktrees.insert(id.common_dir.clone(), Err(err.to_string()));
                     }
                 }
@@ -507,7 +568,7 @@ where
     }
 
     for (root_path, err_msg) in enclosing_repo_errors {
-        repo_identities.entry(root_path).or_insert(Err(err_msg));
+        repo_identities.insert(root_path, Err(err_msg));
     }
 
     // 5. Build and resolve the dependency graph across requested roots, registered worktrees,
@@ -515,8 +576,16 @@ where
     let mut graph_roots: Vec<PathBuf> = resolved_roots.iter().map(|r| r.path.clone()).collect();
     graph_roots.extend(registered_wt_paths.iter().cloned());
     graph_roots.extend(valid_consumer_roots.iter().cloned());
-    let raw_graph = DependencyGraph::build(fs, &graph_roots)?;
-    let resolved_graph = raw_graph.resolve(fs);
+    let graph = DependencyGraph::build(fs, &graph_roots).and_then(|g| g.resolve(fs));
+    let resolved_graph = match graph {
+        Ok(graph) => graph,
+        Err(err) => {
+            let message = format!("failed to build dependency graph: {err}");
+            warnings.push(message.clone());
+            global_check_errors.push(message);
+            ResolvedDependencyGraph::default()
+        }
+    };
 
     // Ensure any custom Cargo `build.target-dir` discovered in `.cargo/config.toml` inside a
     // scanned root is also registered as a `cargo-target` candidate (even if not named `target`).
@@ -636,7 +705,7 @@ where
     //     because worktree `IGNORED_FILES` needs to know which artifacts inside it pass!).
     let mut evaluated_artifacts: Vec<EvaluatedArtifact> = Vec::new();
     for cand in &discovery.artifacts {
-        let eval = evaluate_artifact(fs, git, cand, &eval_ctx);
+        let eval = evaluate_artifact(fs, git, cand, &eval_ctx, activity.as_deref_mut());
         evaluated_artifacts.push(eval);
     }
 
@@ -645,7 +714,14 @@ where
     let mut evaluated_worktrees: Vec<EvaluatedWorktree> = Vec::new();
     if want_worktrees {
         for wt_path in &discovery.worktree_roots {
-            let eval = evaluate_worktree(fs, git, wt_path, &evaluated_artifacts, &eval_ctx);
+            let eval = evaluate_worktree(
+                fs,
+                git,
+                wt_path,
+                &evaluated_artifacts,
+                &eval_ctx,
+                activity.as_deref_mut(),
+            );
             evaluated_worktrees.push(eval);
         }
     }
@@ -1133,6 +1209,7 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     git: &G,
     cand: &DiscoveredArtifact,
     ctx: &EvalContext<'_, F::Dir>,
+    activity: Option<&mut ScanActivity>,
 ) -> EvaluatedArtifact {
     let mut reasons: Vec<PruneReasonEntry> = Vec::new();
 
@@ -1141,15 +1218,11 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     }
 
     // 1. Signature outcome
-    let (rebuild, sig_mtime, activity_paths) = match &cand.signature {
-        SignatureOutcome::Match(m) => (
-            Some(m.rebuild.clone()),
-            m.newest_signature_mtime_ns,
-            m.activity_paths.clone(),
-        ),
+    let rebuild = match &cand.signature {
+        SignatureOutcome::Match(m) => Some(m.rebuild.clone()),
         SignatureOutcome::Refused(msg) => {
             push_reason(&mut reasons, PruneReason::Signature, msg.clone());
-            (None, None, Vec::new())
+            None
         }
         SignatureOutcome::NotCandidate => {
             push_reason(
@@ -1157,7 +1230,7 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
                 PruneReason::Signature,
                 "directory does not match any artifact signature".to_owned(),
             );
-            (None, None, Vec::new())
+            None
         }
     };
 
@@ -1167,7 +1240,7 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     let mut dir_resolved: Vec<ResolvedPath> = Vec::new();
     let mut seen_inodes: HashSet<FileId> = HashSet::new();
     let mut total_allocated_bytes: u64 = 0;
-    let mut newest_activity_ns: Option<i128> = sig_mtime;
+    let mut git_dirs = Vec::new();
     let mut outside_member_found = false;
 
     for member_path in &cand.member_dirs {
@@ -1192,7 +1265,7 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
         let mut dir_handle_opt: Option<DirRef<'_, F::Dir>> = None;
 
         match find_root_for_deletion(&resolved, ctx.open_roots, ctx.opts) {
-            RootMatch::Strict(idx) | RootMatch::EqualsRoot(idx) => {
+            RootMatch::Strict(idx) => {
                 let (root, root_dir) = &ctx.open_roots[idx];
                 match open_without_symlinks_from_root(fs, root, root_dir, &resolved.path, ctx.opts)
                 {
@@ -1211,6 +1284,14 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
                         );
                     }
                 }
+            }
+            RootMatch::EqualsRoot(idx) => {
+                push_reason(
+                    &mut reasons,
+                    PruneReason::UnsafePath,
+                    "artifact is a requested scan root, pass its parent instead".to_owned(),
+                );
+                dir_handle_opt = Some(DirRef::Borrowed(&ctx.open_roots[idx].1));
             }
             RootMatch::Outside => {
                 outside_member_found = true;
@@ -1257,7 +1338,6 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
                         ),
                     );
                 }
-                newest_activity_ns = max_mtime(newest_activity_ns, stat.mtime_ns);
                 let (path_str, path_b64) = encode_path_doc(&resolved.path);
                 dir_docs.push(PruneDirDoc {
                     path: path_str,
@@ -1347,101 +1427,70 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     let mut repo_doc: Option<PruneRepoDoc> = None;
     let mut enclosing_worktree_resolved: Option<ResolvedPath> = None;
     let mut seen_ok_repos: HashMap<PathBuf, Option<ResolvedPath>> = HashMap::new();
-    let mut seen_err_repos: HashSet<PathBuf> = HashSet::new();
-    let mut any_tracked = false;
-
-    for d in &dir_resolved {
-        let Some((repo_root_path, repo_result)) = find_enclosing_repo_root(fs, &d.path, ctx) else {
-            continue;
-        };
-        match repo_result {
-            Ok(identity) => {
-                if !seen_ok_repos.contains_key(&identity.worktree_root) {
-                    // Update last-activity from this enclosing worktree's HEAD, index, logs/HEAD.
-                    if let Some(git_mtime) = git_worktree_activity_mtime(fs, &identity.git_dir) {
-                        newest_activity_ns = max_mtime(newest_activity_ns, git_mtime);
-                    }
-                    let wt_res = match fs.resolve(&identity.worktree_root) {
-                        Ok(r) => Some(r),
-                        Err(err) => {
-                            push_reason(
-                                &mut reasons,
-                                PruneReason::CheckFailed,
-                                format!(
-                                    "failed to resolve enclosing repository `{}`: {err}",
-                                    identity.worktree_root.to_string_lossy()
-                                ),
-                            );
-                            None
-                        }
-                    };
-                    seen_ok_repos.insert(identity.worktree_root.clone(), wt_res);
-                }
-
-                if repo_doc.is_none() || d.path == cand.primary_path {
-                    if let Some(Some(wt_res)) = seen_ok_repos.get(&identity.worktree_root) {
-                        enclosing_worktree_resolved = Some(wt_res.clone());
-                    }
-                    let (wt_branch, wt_head) = lookup_worktree_branch_head(
-                        fs,
-                        ctx,
-                        &identity.common_dir,
-                        &identity.worktree_root,
-                    );
-                    let (root_str, root_b64) = encode_path_doc(&identity.worktree_root);
-                    repo_doc = Some(PruneRepoDoc {
-                        root: root_str,
-                        root_b64,
-                        branch: wt_branch,
-                        head: wt_head,
-                        rescue_refs: Vec::new(),
-                    });
-                }
-
-                if let Some(Some(wt_res)) = seen_ok_repos.get(&identity.worktree_root) {
-                    if is_inside_for_protection(d, wt_res, ctx.opts) {
-                        match git.tracks_files_in(&identity.worktree_root, &d.path) {
-                            Ok(true) => any_tracked = true,
-                            Ok(false) => {}
-                            Err(err) => {
-                                push_reason(
-                                    &mut reasons,
-                                    PruneReason::CheckFailed,
-                                    format!("failed to check tracked files: {err}"),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err_msg) => {
-                if seen_err_repos.insert(repo_root_path.clone()) {
+    for (d, identity) in checked_repositories(
+        fs,
+        &dir_resolved,
+        ctx.options.current_uid,
+        |root| {
+            ctx.repo_identities
+                .get(root)
+                .cloned()
+                .unwrap_or_else(|| Err("repository was not verified during discovery".to_owned()))
+        },
+        &mut reasons,
+    ) {
+        if !seen_ok_repos.contains_key(&identity.worktree_root) {
+            git_dirs.push(identity.git_dir.clone());
+            let wt_res = match fs.resolve(&identity.worktree_root) {
+                Ok(r) => Some(r),
+                Err(err) => {
                     push_reason(
                         &mut reasons,
                         PruneReason::CheckFailed,
-                        format!(
-                            "enclosing repository `{}` failed check: {err_msg}",
-                            repo_root_path.to_string_lossy()
-                        ),
+                        format!("failed to resolve enclosing repository: {err}"),
                     );
+                    None
                 }
-            }
+            };
+            seen_ok_repos.insert(identity.worktree_root.clone(), wt_res);
         }
-    }
 
-    if any_tracked {
-        push_reason(
-            &mut reasons,
-            PruneReason::TrackedFiles,
-            "enclosing Git repository tracks files inside this directory".to_owned(),
-        );
+        // The nearest index owns the displayed metadata. Every index protects the item.
+        if repo_doc.is_none() {
+            enclosing_worktree_resolved = seen_ok_repos
+                .get(&identity.worktree_root)
+                .cloned()
+                .flatten();
+            let (branch, head) =
+                lookup_worktree_branch_head(fs, ctx, &identity.common_dir, &identity.worktree_root);
+            let (root, root_b64) = encode_path_doc(&identity.worktree_root);
+            repo_doc = Some(PruneRepoDoc {
+                root,
+                root_b64,
+                branch,
+                head,
+                rescue_refs: Vec::new(),
+            });
+        }
+
+        check_tracked_files(git, &identity.worktree_root, &d.path, &mut reasons);
     }
 
     // 5. Owning project resolution + manifest/lockfile mtimes for `last_activity` & `RECENT`.
-    let base_owner_resolved = cand
-        .owning_project
-        .as_deref()
-        .and_then(|p| fs.resolve(p).ok());
+    let base_owner_resolved =
+        cand.owning_project
+            .as_ref()
+            .and_then(|path| match fs.resolve(path) {
+                Ok(resolved) => Some(resolved),
+                Err(err) => {
+                    push_reason(
+                        &mut reasons,
+                        PruneReason::CheckFailed,
+                        format!("failed to resolve project {}: {err}", path.display()),
+                    );
+                    None
+                }
+            });
     let widest_enclosing = base_owner_resolved.as_ref().and_then(|base| {
         seen_ok_repos
             .values()
@@ -1451,20 +1500,18 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
             .cloned()
     });
     let owning_project_resolved = widest_enclosing
-        .or(base_owner_resolved)
+        .or_else(|| base_owner_resolved.clone())
         .or(enclosing_worktree_resolved);
 
-    if let Some(owner_path) = cand.owning_project.as_deref() {
-        if let Some(m) = project_manifest_activity_mtime(fs, owner_path) {
-            newest_activity_ns = max_mtime(newest_activity_ns, m);
-        }
-    }
-    for act_path in &activity_paths {
-        if let Ok((st, _)) = stat_from_parent(fs, act_path) {
-            newest_activity_ns = max_mtime(newest_activity_ns, st.mtime_ns);
-        }
-    }
-
+    let signals = Activity::capture(
+        fs,
+        cand.kind,
+        &dir_docs,
+        cand.owning_project.as_deref(),
+        git_dirs.iter().map(PathBuf::as_path),
+    );
+    let signals = check_activity(signals, &mut reasons);
+    let newest_activity_ns = signals.newest();
     check_age_threshold(
         newest_activity_ns,
         ctx.options.now_utc_ns,
@@ -1482,14 +1529,10 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
     );
 
     // 7. External dependencies (`EXTERNAL_DEPENDENCY`).
-    let own_project_for_graph = cand
-        .owning_project
-        .as_deref()
-        .and_then(|p| fs.resolve(p).ok());
     for dep in ctx.resolved_graph.external_dependents(
         cand.kind,
         &dir_resolved,
-        own_project_for_graph.as_ref(),
+        base_owner_resolved.as_ref(),
         ctx.opts,
     ) {
         push_reason(&mut reasons, PruneReason::ExternalDependency, dep);
@@ -1508,6 +1551,9 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
         .unwrap_or(cand.primary_path.as_path());
     let (path_str, path_b64) = encode_path_doc(primary_resolved);
     let id = make_item_id(cand.kind, primary_resolved);
+    if let Some(scan) = activity {
+        scan.items.insert(id.clone(), signals);
+    }
 
     let doc = PruneItemDoc {
         id,
@@ -1517,7 +1563,7 @@ fn evaluate_artifact<F: SafeFs, G: GitInspector>(
         decision,
         reasons,
         allocated_bytes: total_allocated_bytes,
-        last_activity: newest_activity_ns.and_then(format_rfc3339_utc),
+        last_activity: newest_activity_ns.and_then(format_activity),
         directories: dir_docs,
         repository: repo_doc,
         rebuild,
@@ -1538,6 +1584,7 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
     wt_path: &Path,
     evaluated_artifacts: &[EvaluatedArtifact],
     ctx: &EvalContext<'_, F::Dir>,
+    activity: Option<&mut ScanActivity>,
 ) -> EvaluatedWorktree {
     let mut reasons: Vec<PruneReasonEntry> = Vec::new();
 
@@ -1580,14 +1627,22 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
         }
     };
 
+    check_outer_worktree_indexes(
+        fs,
+        git,
+        &resolved.path,
+        ctx.options.current_uid,
+        &mut reasons,
+    );
+
     // 1. Path & ownership & mount & nested-repo checks.
     let mut dir_docs = Vec::new();
     let mut total_allocated_bytes = 0u64;
-    let mut newest_activity_ns: Option<i128> = None;
+    let mut git_dirs = Vec::new();
 
     let dir_handle_opt: Option<DirRef<'_, F::Dir>> =
         match find_root_for_deletion(&resolved, ctx.open_roots, ctx.opts) {
-            RootMatch::Strict(idx) | RootMatch::EqualsRoot(idx) => {
+            RootMatch::Strict(idx) => {
                 let (root, root_dir) = &ctx.open_roots[idx];
                 match open_without_symlinks_from_root(fs, root, root_dir, &resolved.path, ctx.opts)
                 {
@@ -1605,6 +1660,14 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
                         None
                     }
                 }
+            }
+            RootMatch::EqualsRoot(idx) => {
+                push_reason(
+                    &mut reasons,
+                    PruneReason::UnsafePath,
+                    "worktree is a requested scan root, pass its parent instead".to_owned(),
+                );
+                Some(DirRef::Borrowed(&ctx.open_roots[idx].1))
             }
             RootMatch::Outside => {
                 push_reason(
@@ -1637,7 +1700,6 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
                     ),
                 );
             }
-            newest_activity_ns = max_mtime(newest_activity_ns, stat.mtime_ns);
             let (path_str, path_b64) = encode_path_doc(&resolved.path);
             dir_docs.push(PruneDirDoc {
                 path: path_str,
@@ -1732,9 +1794,7 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
                 );
             }
 
-            if let Some(git_mtime) = git_worktree_activity_mtime(fs, &identity.git_dir) {
-                newest_activity_ns = max_mtime(newest_activity_ns, git_mtime);
-            }
+            git_dirs.push(identity.git_dir.clone());
 
             // Look up lock & main metadata from `git worktree list`.
             let mut wt_branch: Option<String> = None;
@@ -1957,6 +2017,15 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
     }
 
     // 4. Age threshold (`RECENT`).
+    let signals = Activity::capture(
+        fs,
+        ArtifactKind::Worktree,
+        &dir_docs,
+        Some(&resolved.path),
+        git_dirs.iter().map(PathBuf::as_path),
+    );
+    let signals = check_activity(signals, &mut reasons);
+    let newest_activity_ns = signals.newest();
     check_age_threshold(
         newest_activity_ns,
         ctx.options.now_utc_ns,
@@ -1990,13 +2059,16 @@ fn evaluate_worktree<F: SafeFs, G: GitInspector>(
         decision,
         reasons,
         allocated_bytes: total_allocated_bytes,
-        last_activity: newest_activity_ns.and_then(format_rfc3339_utc),
+        last_activity: newest_activity_ns.and_then(format_activity),
         directories: dir_docs,
         repository: repo_doc,
         rebuild: None,
         result: None,
     };
 
+    if let Some(scan) = activity {
+        scan.items.insert(doc.id.clone(), signals);
+    }
     EvaluatedWorktree { doc, resolved }
 }
 
@@ -2589,25 +2661,100 @@ fn walk_bytes_only<F: SafeFs>(
     total
 }
 
-fn find_enclosing_repo_root<'a, F: SafeFs>(
+/// Match every enclosing filesystem identity to the Git inspector's verified
+/// identity. A missing or changed repository is a refusal, never a skipped index.
+pub(crate) fn checked_repositories<'a, F: SafeFs>(
     fs: &F,
-    path: &Path,
-    ctx: &'a EvalContext<'a, F::Dir>,
-) -> Option<(PathBuf, &'a Result<RepoIdentity, String>)> {
-    let resolved = fs.resolve(path).ok()?;
-    let mut best: Option<(usize, PathBuf, &'a Result<RepoIdentity, String>)> = None;
-    for (repo_root, result) in ctx.repo_identities {
-        let Ok(repo_res) = fs.resolve(repo_root) else {
-            continue;
-        };
-        if is_inside_for_protection(&resolved, &repo_res, ctx.opts) {
-            let depth = repo_res.path.components().count();
-            if best.as_ref().is_none_or(|(d, _, _)| depth > *d) {
-                best = Some((depth, repo_root.clone(), result));
+    dirs: &'a [ResolvedPath],
+    uid: u32,
+    verify: impl Fn(&Path) -> Result<RepoIdentity, String>,
+    reasons: &mut Vec<PruneReasonEntry>,
+) -> Vec<(&'a ResolvedPath, RepoIdentity)> {
+    let mut checked = Vec::new();
+    for dir in dirs {
+        let repos = match enclosing_repositories(fs, &dir.path, uid) {
+            Ok(repos) => repos,
+            Err(err) => {
+                push_reason(reasons, PruneReason::CheckFailed, err.to_string());
+                continue;
             }
+        };
+        for repo in repos {
+            let root = &repo.worktree_root;
+            let message = match verify(root) {
+                Ok(id) if repo.clone().into_repo_identity(id.is_partial_clone) == id => {
+                    checked.push((dir, id));
+                    continue;
+                }
+                Ok(_) => "repository identity changed".to_owned(),
+                Err(err) => err,
+            };
+            push_reason(
+                reasons,
+                PruneReason::CheckFailed,
+                format!(
+                    "enclosing repository `{}` failed check: {message}",
+                    root.display()
+                ),
+            );
         }
     }
-    best.map(|(_, p, r)| (p, r))
+    checked
+}
+
+/// Removing a whole checkout must not remove files in a parent repository's index.
+pub(crate) fn check_outer_worktree_indexes<F: SafeFs, G: GitInspector>(
+    fs: &F,
+    git: &G,
+    worktree: &Path,
+    uid: u32,
+    reasons: &mut Vec<PruneReasonEntry>,
+) {
+    let Some(parent) = worktree.parent() else {
+        return;
+    };
+    match enclosing_repositories(fs, parent, uid) {
+        Ok(repos) => {
+            for repo in repos {
+                let root = &repo.worktree_root;
+                match git.verify_identity(root) {
+                    Ok(id) if id.worktree_id == repo.worktree_id => {
+                        check_tracked_files(git, root, worktree, reasons);
+                    }
+                    _ => push_reason(
+                        reasons,
+                        PruneReason::CheckFailed,
+                        format!("could not verify enclosing repository {}", root.display()),
+                    ),
+                }
+            }
+        }
+        Err(err) => push_reason(reasons, PruneReason::CheckFailed, err.to_string()),
+    }
+}
+
+pub(crate) fn check_tracked_files<G: GitInspector>(
+    git: &G,
+    root: &Path,
+    dir: &Path,
+    reasons: &mut Vec<PruneReasonEntry>,
+) {
+    match git.tracks_files_in(root, dir) {
+        Ok(true) => push_reason(
+            reasons,
+            PruneReason::TrackedFiles,
+            format!(
+                "repository `{}` tracks files inside this directory",
+                root.display()
+            ),
+        ),
+        Ok(false) => {}
+        Err(err) => push_reason(
+            reasons,
+            PruneReason::CheckFailed,
+            format!("failed to check tracked files: {err}"),
+        ),
+    }
 }
 
 fn lookup_worktree_branch_head<F: SafeFs, D>(
@@ -2634,45 +2781,21 @@ fn lookup_worktree_branch_head<F: SafeFs, D>(
     (None, None)
 }
 
-fn git_worktree_activity_mtime<F: SafeFs>(fs: &F, git_dir: &Path) -> Option<i128> {
-    let dir = fs.open_root(git_dir).ok()?;
-    let mut newest: Option<i128> = None;
-    for name in ["HEAD", "index"] {
-        if let Ok(st) = fs.lstat_at(&dir, OsStr::new(name)) {
-            newest = max_mtime(newest, st.mtime_ns);
+pub(crate) fn check_activity(
+    readings: io::Result<Activity>,
+    reasons: &mut Vec<PruneReasonEntry>,
+) -> Activity {
+    match readings {
+        Ok(activity) => activity,
+        Err(err) => {
+            push_reason(
+                reasons,
+                PruneReason::CheckFailed,
+                format!("failed to inspect activity: {err}"),
+            );
+            Activity::default()
         }
     }
-    if let Ok(logs) = fs.open_dir_beneath(&dir, Path::new("logs")) {
-        if let Ok(st) = fs.lstat_at(&logs, OsStr::new("HEAD")) {
-            newest = max_mtime(newest, st.mtime_ns);
-        }
-    }
-    newest
-}
-
-fn project_manifest_activity_mtime<F: SafeFs>(fs: &F, project_dir: &Path) -> Option<i128> {
-    let dir = fs.open_root(project_dir).ok()?;
-    let mut newest: Option<i128> = None;
-    for name in [
-        "pyproject.toml",
-        "requirements.txt",
-        "uv.lock",
-        "poetry.lock",
-        "Pipfile.lock",
-        "package.json",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lock",
-        "bun.lockb",
-        "Cargo.toml",
-        "Cargo.lock",
-    ] {
-        if let Ok(st) = fs.lstat_at(&dir, OsStr::new(name)) {
-            newest = max_mtime(newest, st.mtime_ns);
-        }
-    }
-    newest
 }
 
 /// Borrowed or owned `SafeFs::Dir` handle returned when descending from a pinned root descriptor.
@@ -2843,13 +2966,6 @@ pub(crate) fn lstat_relative<F: SafeFs>(
     fs.lstat_at(&parent, last)
 }
 
-fn max_mtime(current: Option<i128>, candidate: i128) -> Option<i128> {
-    Some(match current {
-        Some(prev) => prev.max(candidate),
-        None => candidate,
-    })
-}
-
 pub(crate) fn push_reason(reasons: &mut Vec<PruneReasonEntry>, code: PruneReason, message: String) {
     if !reasons
         .iter()
@@ -2963,7 +3079,7 @@ pub(crate) fn check_handles_and_live_runs_fresh<F, H, L>(
 
     let empty_roots: Vec<(ResolvedPath, F::Dir)> = Vec::new();
     let empty_keep: Vec<ResolvedPath> = Vec::new();
-    let empty_graph = DependencyGraph::default().resolve(fs);
+    let empty_graph = ResolvedDependencyGraph::default();
     let empty_repos: HashMap<PathBuf, Result<RepoIdentity, String>> = HashMap::new();
     let empty_wts: HashMap<PathBuf, Result<Vec<WorktreeInfo>, String>> = HashMap::new();
 
@@ -3649,7 +3765,7 @@ mod tests {
     fn worktree_with_small_pycache_and_min_size_is_selected_and_folds_artifacts() {
         let fs = FakeSafeFs::new();
         fs.add_dir(Path::new("/code"), 1, 1000, 100);
-        let main_repo = Path::new("/code/main");
+        let main_repo = Path::new("/main");
         fs.add_dir(main_repo, 1, 1000, 100);
         let common_id = fs.add_dir(&main_repo.join(".git"), 1, 1000, 100);
         fs.add_dir(&main_repo.join(".git/worktrees"), 1, 1000, 100);
@@ -3676,7 +3792,7 @@ mod tests {
             1,
             1000,
             100,
-            b"gitdir: /code/main/.git/worktrees/wt1\n".to_vec(),
+            b"gitdir: /main/.git/worktrees/wt1\n".to_vec(),
         );
         fs.add_dir(&wt1.join("__pycache__"), 1, 1000, 100);
         fs.add_file(
@@ -3753,7 +3869,7 @@ mod tests {
             &FakeHandleProbe::default(),
             &git,
             &FakeLiveRuns::default(),
-            &[wt1.to_path_buf()],
+            &[PathBuf::from("/code")],
             &opts,
         )
         .unwrap();
@@ -4152,6 +4268,20 @@ mod tests {
             100,
             b"gitdir: /code/main/.git/worktrees/wt1\n".to_vec(),
         );
+        fs.add_file(
+            &main_repo.join(".git/worktrees/wt1/gitdir"),
+            1,
+            1000,
+            100,
+            b"/code/wt1/.git\n".to_vec(),
+        );
+        fs.add_file(
+            &main_repo.join(".git/worktrees/wt1/commondir"),
+            1,
+            1000,
+            100,
+            b"../..\n".to_vec(),
+        );
         // Eligible Cargo target artifact inside `wt1`.
         fs.add_file(
             &wt1.join("Cargo.toml"),
@@ -4353,7 +4483,7 @@ mod tests {
             opts: PathMatchOptions::platform_default(),
         };
 
-        let eval = evaluate_worktree(&fs, &git, wt, &[], &ctx);
+        let eval = evaluate_worktree(&fs, &git, wt, &[], &ctx, None);
         assert_eq!(eval.doc.decision, PruneDecision::Keep);
         assert!(
             eval.doc

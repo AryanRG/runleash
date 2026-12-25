@@ -5,6 +5,7 @@
 //!
 //! All filesystem access inside scanned trees goes exclusively through `SafeFs`.
 
+mod activity;
 pub mod apply;
 pub mod git;
 pub mod graph;

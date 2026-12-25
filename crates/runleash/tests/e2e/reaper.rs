@@ -394,20 +394,25 @@ fn reaper_signatures_all_kinds_workspaces_custom_target_and_adversarial_pyvenv()
     create_venv_layout(&root.join("v-extra/.venv"), false, false);
     fs::write(root.join("v-extra/.venv/my-notes.txt"), b"keep").unwrap();
 
+    // Adversarial pyvenv.cfg fixtures live in a separate scan root so H3's strict
+    // incomplete-consumer-scan refusal (CHECK_FAILED) stays isolated from the valid items above.
+    let adv_root = env.root_dir().join("sigs-adv");
+    fs::create_dir_all(&adv_root).unwrap();
+
     // Adversarial pyvenv.cfg: symlink to /dev/zero
-    let v_zero = root.join("v-devzero/.venv");
+    let v_zero = adv_root.join("v-devzero/.venv");
     fs::create_dir_all(v_zero.join("bin")).unwrap();
     fs::write(v_zero.join("bin/python"), b"").unwrap();
     symlink("/dev/zero", v_zero.join("pyvenv.cfg")).unwrap();
 
     // Adversarial pyvenv.cfg: > 1 MiB regular file
-    let v_big = root.join("v-big/.venv");
+    let v_big = adv_root.join("v-big/.venv");
     fs::create_dir_all(v_big.join("bin")).unwrap();
     fs::write(v_big.join("bin/python"), b"").unwrap();
     fs::write(v_big.join("pyvenv.cfg"), vec![b'x'; 1024 * 1024 + 64]).unwrap();
 
     // Adversarial pyvenv.cfg: FIFO created with `mkfifo`
-    let v_fifo = root.join("v-fifo/.venv");
+    let v_fifo = adv_root.join("v-fifo/.venv");
     fs::create_dir_all(v_fifo.join("bin")).unwrap();
     fs::write(v_fifo.join("bin/python"), b"").unwrap();
     let mkfifo_status = Command::new("mkfifo")
@@ -536,14 +541,33 @@ fn reaper_signatures_all_kinds_workspaces_custom_target_and_adversarial_pyvenv()
         find_item(&report, &root.join("v-ok/.venv")).decision,
         PruneDecision::Remove
     );
-    for bad in [
-        &root.join("v-src/.venv"),
-        &root.join("v-extra/.venv"),
-        &v_zero,
-        &v_big,
-        &v_fifo,
-    ] {
+    for bad in [&root.join("v-src/.venv"), &root.join("v-extra/.venv")] {
         let item = find_item(&report, bad);
+        assert_eq!(item.decision, PruneDecision::Keep);
+        assert!(has_reason(item, PruneReason::Signature));
+    }
+
+    let adv_start = Instant::now();
+    let adv_out = run_prune(
+        &env,
+        &[
+            adv_root.to_str().unwrap(),
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    let adv_elapsed = adv_start.elapsed();
+    assert_eq!(adv_out.status.code(), Some(0));
+    assert!(
+        adv_elapsed < Duration::from_secs(5),
+        "adversarial pyvenv.cfg scan took too long: {adv_elapsed:?}"
+    );
+    let adv_report = parse_and_validate_report(&adv_out.stdout);
+    for bad in [&v_zero, &v_big, &v_fifo] {
+        let item = find_item(&adv_report, bad);
         assert_eq!(item.decision, PruneDecision::Keep);
         assert!(has_reason(item, PruneReason::Signature));
     }
@@ -604,6 +628,60 @@ fn reaper_signatures_all_kinds_workspaces_custom_target_and_adversarial_pyvenv()
         find_item(&report, &bad_pyc),
         PruneReason::Signature
     ));
+}
+
+#[test]
+fn reaper_p3_outer_index_checks_literal_directory_names_and_case() {
+    let env = TestEnv::new().unwrap();
+    let outer = env.root_dir().join("outer");
+    let inner = outer.join("pkg[1]");
+    let modules = inner.join("node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    fs::create_dir_all(outer.join("pkg1/node_modules")).unwrap();
+    fs::write(outer.join("pkg1/node_modules/other"), b"other").unwrap();
+    fs::write(inner.join("package.json"), b"{}").unwrap();
+    fs::write(inner.join("package-lock.json"), b"{}").unwrap();
+    git_cmd(&outer, &["init", "-b", "main"]);
+    git_cmd(&outer, &["add", "pkg1/node_modules/other"]);
+    git_cmd(&outer, &["commit", "-m", "track sibling"]);
+    git_cmd(&inner, &["init", "-b", "main"]);
+    fs::write(inner.join(".gitignore"), b"node_modules/\n").unwrap();
+    git_cmd(&inner, &["add", "."]);
+    git_cmd(&inner, &["commit", "-m", "ignore modules"]);
+
+    let scan = || {
+        let out = run_prune(
+            &env,
+            &[
+                inner.to_str().unwrap(),
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0));
+        parse_and_validate_report(&out.stdout)
+    };
+    // The brackets are literal. The similarly named sibling is unrelated.
+    let clean = scan();
+    assert_eq!(find_item(&clean, &modules).decision, PruneDecision::Remove);
+
+    // Stage an index path without consulting the nested repository's ignore rules.
+    let blob = git_cmd(&outer, &["hash-object", "-w", "pkg1/node_modules/other"]);
+    let tracked = if cfg!(target_os = "macos") {
+        "Pkg[1]/NODE_MODULES/tracked"
+    } else {
+        "pkg[1]/node_modules/tracked"
+    };
+    let entry = format!("100644,{},{tracked}", blob.trim());
+    git_cmd(&outer, &["update-index", "--add", "--cacheinfo", &entry]);
+    fs::write(modules.join("tracked"), b"unsaved edits").unwrap();
+    let dirty = scan();
+    let item = find_item(&dirty, &modules);
+    assert_eq!(item.decision, PruneDecision::Keep);
+    assert!(has_reason(item, PruneReason::TrackedFiles));
 }
 
 #[test]
@@ -855,7 +933,7 @@ fn reaper_p3_worktree_refusal_matrix_and_tracked_node_modules() {
     let wt_only_out = run_prune(
         &env,
         &[
-            wt_clean.to_str().unwrap(),
+            root.to_str().unwrap(),
             "--kind",
             "worktree",
             "--older-than",
@@ -1413,7 +1491,7 @@ fn reaper_config_keep_protects_path_regardless_of_home_env() {
 #[test]
 fn reaper_cli_git_inspector_verifies_subdir_and_scans_rewritten_refs() {
     use runleash_core::traits::GitInspector;
-    use runleash_prune::git::CliGitInspector;
+    use runleash_prune::git::{BranchInspector, CliGitInspector};
     use runleash_sys::unix::flock::current_euid;
     use runleash_sys::unix::safe_fs::UnixSafeFs;
 
@@ -1433,6 +1511,30 @@ fn reaper_cli_git_inspector_verifies_subdir_and_scans_rewritten_refs() {
             .tracks_files_in(&subdir, &subdir)
             .expect("tracks_files_in on subdir must succeed")
     );
+
+    // Git's byte-oriented icase match alone cannot compare these two spellings.
+    let unicode = main_repo.join("nested/école");
+    fs::create_dir(&unicode).unwrap();
+    fs::write(unicode.join("tracked"), b"keep").unwrap();
+    git_cmd(&main_repo, &["add", "nested/école/tracked"]);
+    let alias = main_repo.join("nested/ÉCOLE");
+    if alias.is_dir() {
+        assert!(inspector.tracks_files_in(&main_repo, &alias).unwrap());
+    }
+    assert!(inspector.tracks_files_in(&main_repo, &unicode).unwrap());
+
+    // Query the verified common repository directly, including on Debian's Git 2.39.
+    let repo = inspector.verify_identity(&main_repo).unwrap();
+    let branch_exists = |name: &str| {
+        inspector
+            .branch_exists(&repo.common_dir, Some(repo.common_dir_id), name)
+            .unwrap()
+    };
+    assert!(branch_exists("main"));
+    assert!(!branch_exists("missing"));
+    git_cmd(&main_repo, &["pack-refs", "--all"]);
+    assert!(branch_exists("main"));
+    assert!(!branch_exists("missing"));
 
     // Create a `refs/rewritten/demo` ref pointing at a commit not reachable from any branch/tag/remote,
     // and verify `status` + `unprotected_tips` include it.
@@ -2263,7 +2365,8 @@ fn reaper_m10_worktree_clean_pushed_rescue_refs_and_combined_target() {
     assert_eq!(
         out.status.code(),
         Some(0),
-        "stderr: {}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     let report = parse_and_validate_report(&out.stdout);

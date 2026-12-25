@@ -152,6 +152,31 @@ pub fn find_and_verify_fs_identity<F: SafeFs>(
     Ok(None)
 }
 
+/// A nested checkout does not hide files tracked by an outer index. Start at the
+/// resolved candidate and keep walking above each checkout, even above the scan root.
+pub(crate) fn enclosing_repositories<F: SafeFs>(
+    fs: &F,
+    path: &Path,
+    uid: u32,
+) -> Result<Vec<FsRepoIdentity>, GitError> {
+    let mut repos = Vec::new();
+    let mut cursor = Some(path.to_path_buf());
+    while let Some(start) = cursor {
+        let Some(repo) = find_and_verify_fs_identity(fs, &start, uid)? else {
+            break;
+        };
+        if !start.starts_with(&repo.worktree_root) {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "repository ancestry changed while checking `{}`",
+                path.display()
+            )));
+        }
+        cursor = repo.worktree_root.parent().map(Path::to_path_buf);
+        repos.push(repo);
+    }
+    Ok(repos)
+}
+
 fn verify_dot_git_entry<F: SafeFs>(
     fs: &F,
     worktree_root: &Path,
@@ -588,7 +613,10 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn stat_path_entry<F: SafeFs>(fs: &F, path: &Path) -> io::Result<runleash_core::traits::EntryStat> {
+pub(crate) fn stat_path_entry<F: SafeFs>(
+    fs: &F,
+    path: &Path,
+) -> io::Result<runleash_core::traits::EntryStat> {
     let Some(parent) = path.parent() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

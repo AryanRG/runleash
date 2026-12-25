@@ -9,16 +9,21 @@
 //! 6. `node_modules` item to linked packages (top-level and `@scope/*` symlinks)
 //! 7. Cargo project to shared target (`build.target-dir` in `.cargo/config.toml`)
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use runleash_core::paths::{PathMatchOptions, is_inside_for_protection};
 use runleash_core::reason::ArtifactKind;
-use runleash_core::traits::{FileId, FileKind, ResolvedPath, SafeFs};
+use runleash_core::traits::{
+    FileId, FileKind, GitInspector, ReadError, RepoIdentity, ResolvedPath, SafeFs, WorktreeInfo,
+};
 
-use crate::repo::parse_gitdir_pointer;
+use crate::repo::{
+    enclosing_repositories, find_and_verify_fs_identity, parse_gitdir_pointer, resolved_paths_equal,
+};
 use crate::signatures::venv::{PyvenvCfg, parse_direct_url};
 use crate::{MAX_READ_BYTES, read_dir_sorted};
 
@@ -59,48 +64,113 @@ pub struct ResolvedDependencyGraph {
     pub cargo_target_dirs: Vec<(PathBuf, PathBuf)>,
 }
 
+#[derive(Debug, Default)]
+struct DependencyWalk {
+    visited: HashSet<FileId>,
+    repositories: BTreeSet<PathBuf>,
+}
+
+/// Registrations read during one item's recheck. A single verified Git common
+/// directory covers its main checkout and every linked worktree.
+#[derive(Debug, Default)]
+pub(crate) struct WorktreeConsumers {
+    common_dirs: HashSet<FileId>,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl WorktreeConsumers {
+    pub(crate) fn include(&mut self, repo: &RepoIdentity, worktrees: &[WorktreeInfo]) {
+        self.common_dirs.insert(repo.common_dir_id);
+        for wt in worktrees {
+            if !wt.is_bare && !wt.is_prunable {
+                self.paths.insert(wt.path.clone());
+            }
+        }
+    }
+
+    /// Rediscover the repositories under and above the requested roots. Resolve
+    /// their current registrations before scanning the additional consumers.
+    pub(crate) fn recheck<F: SafeFs, G: GitInspector>(
+        mut self,
+        fs: &F,
+        git: &G,
+        roots: &[(ResolvedPath, F::Dir)],
+        uid: u32,
+        configured: &[PathBuf],
+    ) -> io::Result<ResolvedDependencyGraph> {
+        let mut graph = DependencyGraph::default();
+        let mut walk = DependencyWalk::default();
+        for (root, dir) in roots {
+            let id = fs.identity(dir)?;
+            if !resolved_paths_equal(root, &fs.resolve(&root.path)?, id) {
+                return Err(io::Error::other("dependency root changed since scan"));
+            }
+            walk_for_dependencies(fs, &root.path, dir, id, &mut walk, &mut graph)?;
+            let enclosing =
+                enclosing_repositories(fs, &root.path, uid).map_err(io::Error::other)?;
+            walk.repositories
+                .extend(enclosing.into_iter().map(|repo| repo.worktree_root));
+        }
+
+        for root in &walk.repositories {
+            let repo = find_and_verify_fs_identity(fs, root, uid)
+                .map_err(io::Error::other)?
+                .filter(|repo| repo.worktree_root == *root)
+                .ok_or_else(|| io::Error::other("consumer repository disappeared"))?;
+            if self.common_dirs.contains(&repo.common_dir_id) {
+                continue;
+            }
+            let id = git.verify_identity(root).map_err(io::Error::other)?;
+            if repo.into_repo_identity(id.is_partial_clone) != id {
+                return Err(io::Error::other("consumer repository identity changed"));
+            }
+            let worktrees = git.worktrees(root).map_err(io::Error::other)?;
+            self.include(&id, &worktrees);
+        }
+
+        self.paths.extend(configured.iter().cloned());
+        for path in self.paths {
+            graph.add_root(fs, &path, &mut walk)?;
+        }
+        graph.resolve(fs)
+    }
+}
+
 impl DependencyGraph {
     /// Builds the dependency graph across `roots` (requested scan roots, registered
     /// worktrees, and configured `prune.consumer_roots`) strictly via `SafeFs`.
     pub fn build<F: SafeFs>(fs: &F, roots: &[PathBuf]) -> io::Result<Self> {
         let mut graph = Self::default();
-        let mut visited_dirs: HashSet<FileId> = HashSet::new();
-
+        let mut walk = DependencyWalk::default();
         for root in roots {
-            let Ok(resolved_root) = fs.resolve(root) else {
-                continue;
-            };
-            let Ok(root_dir) = fs.open_root(&resolved_root.path) else {
-                continue;
-            };
-            let Ok(root_id) = fs.identity(&root_dir) else {
-                continue;
-            };
-            walk_for_dependencies(
-                fs,
-                &resolved_root.path,
-                &root_dir,
-                root_id,
-                &mut visited_dirs,
-                &mut graph,
-            );
+            graph.add_root(fs, root, &mut walk)?;
         }
-
         Ok(graph)
+    }
+
+    fn add_root<F: SafeFs>(
+        &mut self,
+        fs: &F,
+        root: &Path,
+        walk: &mut DependencyWalk,
+    ) -> io::Result<()> {
+        let resolved = fs.resolve(root)?;
+        let dir = fs.open_root(&resolved.path)?;
+        let id = fs.identity(&dir)?;
+        if resolved.ids.first() != Some(&id) {
+            return Err(io::Error::other("dependency root changed during scan"));
+        }
+        walk_for_dependencies(fs, &resolved.path, &dir, id, walk, self)
+            .map_err(|err| io::Error::other(format!("scanning {}: {err}", root.display())))
     }
 
     /// Resolves all consumer and target paths in the graph through `SafeFs::resolve`
     /// for safe component and `FileId` matching (section 3.5.3).
-    #[must_use]
-    pub fn resolve<F: SafeFs>(&self, fs: &F) -> ResolvedDependencyGraph {
+    pub fn resolve<F: SafeFs>(&self, fs: &F) -> io::Result<ResolvedDependencyGraph> {
         let mut resolved_edges = Vec::with_capacity(self.edges.len());
         for edge in &self.edges {
-            let Ok(consumer) = fs.resolve(&edge.consumer) else {
-                continue;
-            };
-            let Ok(target) = fs.resolve(&edge.target) else {
-                continue;
-            };
+            let consumer = fs.resolve(&edge.consumer)?;
+            let target = fs.resolve(&edge.target)?;
             resolved_edges.push(ResolvedEdge {
                 consumer_display: edge.consumer.clone(),
                 consumer,
@@ -109,10 +179,10 @@ impl DependencyGraph {
                 is_project_own_artifact: edge.is_project_own_artifact,
             });
         }
-        ResolvedDependencyGraph {
+        Ok(ResolvedDependencyGraph {
             edges: resolved_edges,
             cargo_target_dirs: self.cargo_target_dirs.clone(),
-        }
+        })
     }
 }
 
@@ -173,112 +243,109 @@ impl ResolvedDependencyGraph {
     }
 }
 
+/// Only genuine absence is optional. In particular, a symlink, a denied read or
+/// a file above the read cap is not evidence that there is no dependency.
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_text<F: SafeFs>(fs: &F, dir: &F::Dir, name: &OsStr) -> io::Result<String> {
+    let bytes = fs
+        .read_regular_file_capped(dir, name, MAX_READ_BYTES)
+        .map_err(|err| match err {
+            ReadError::NotFound => io::Error::from(io::ErrorKind::NotFound),
+            _ => io::Error::other(format!("failed to read {name:?}: {err}")),
+        })?;
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn read_pointer<F: SafeFs>(fs: &F, dir: &F::Dir, name: &str) -> io::Result<PathBuf> {
+    let text = read_text(fs, dir, OsStr::new(name))?;
+    let raw = text.trim_end_matches(['\r', '\n']);
+    if raw.is_empty() {
+        return Err(io::Error::other(format!("empty {name} pointer")));
+    }
+    Ok(PathBuf::from(raw))
+}
+
 /// Depth-first walk collecting dependency edges without following symlinks.
 fn walk_for_dependencies<F: SafeFs>(
     fs: &F,
     dir_path: &Path,
     dir: &F::Dir,
     dir_id: FileId,
-    visited_dirs: &mut HashSet<FileId>,
+    walk: &mut DependencyWalk,
     graph: &mut DependencyGraph,
-) {
-    if !visited_dirs.insert(dir_id) {
-        return;
+) -> io::Result<()> {
+    if !walk.visited.insert(dir_id) {
+        return Ok(());
     }
 
-    let Ok(entries) = read_dir_sorted(fs, dir) else {
-        return;
-    };
-
-    // 1. Check `.git` (linked worktree, main repo worktrees, and `objects/info/alternates`).
-    if entries.iter().any(|e| e.as_os_str() == OsStr::new(".git")) {
-        collect_git_edges(fs, dir_path, dir, graph);
+    let entries = read_dir_sorted(fs, dir)?;
+    let has = |name: &str| entries.iter().any(|e| e == OsStr::new(name));
+    if has(".git") {
+        walk.repositories.insert(dir_path.to_path_buf());
+        collect_git_edges(fs, dir_path, dir, graph)?;
     }
-
-    // 2. Check `pyvenv.cfg` (interpreter deps, `bin/python` symlinks, `*.pth`, `direct_url.json`).
-    if entries
-        .iter()
-        .any(|e| e.as_os_str() == OsStr::new("pyvenv.cfg"))
-    {
-        collect_venv_edges(fs, dir_path, dir, graph);
-        // No need to descend further into a venv looking for nested projects.
-        return;
+    if has("pyvenv.cfg") {
+        return collect_venv_edges(fs, dir_path, dir, graph);
     }
-
-    // 3. Check `.cargo/config.toml` or `.cargo/config` for `build.target-dir`.
-    if entries
-        .iter()
-        .any(|e| e.as_os_str() == OsStr::new(".cargo"))
-    {
-        collect_cargo_config_edges(fs, dir_path, dir, graph);
+    if has(".cargo") {
+        collect_cargo_config_edges(fs, dir_path, dir, graph)?;
     }
-
-    // 4. Check `node_modules` symlinks when `dir_path` itself is `node_modules`.
     if dir_path.file_name() == Some(OsStr::new("node_modules")) {
-        collect_node_modules_edges(fs, dir_path, dir, &entries, graph);
-        // Do not descend recursively into `node_modules` (only top-level & `@scope/*` checked above).
-        return;
+        return collect_node_modules_edges(fs, dir_path, dir, &entries, graph);
     }
 
-    // 5. Inspect immediate entries for project dependency symlinks and recurse into real subdirs.
     for entry in entries {
-        let Ok(stat) = fs.lstat_at(dir, &entry) else {
-            continue;
-        };
-
-        // Edge type 5: symlinks named `.venv`, `venv`, `node_modules`, or `target`.
-        if stat.kind == FileKind::Symlink {
-            if matches!(
+        let stat = fs.lstat_at(dir, &entry)?;
+        if stat.kind == FileKind::Symlink
+            && matches!(
                 entry.to_str(),
                 Some(".venv" | "venv" | "node_modules" | "target")
-            ) {
-                if let Ok(raw_target) = fs.read_link_at(dir, &entry) {
-                    let target = resolve_relative(dir_path, &raw_target);
-                    graph.edges.push(DependencyEdge {
-                        consumer: dir_path.to_path_buf(),
-                        target,
-                        reason: format!("symlink `{}`", entry.to_string_lossy()),
-                        is_project_own_artifact: true,
-                    });
-                }
-            }
-            continue;
+            )
+        {
+            graph.edges.push(DependencyEdge {
+                consumer: dir_path.to_path_buf(),
+                target: dir_path.join(fs.read_link_at(dir, &entry)?),
+                reason: format!("symlink `{}`", entry.to_string_lossy()),
+                is_project_own_artifact: true,
+            });
         }
 
-        if stat.kind != FileKind::Directory {
-            continue;
-        }
-
-        // Skip `.git` and `.runleash-trash-*` during general recursion (`.git` was handled above).
-        if entry == OsStr::new(".git")
-            || entry
-                .to_str()
-                .is_some_and(|s| s.starts_with(".runleash-trash-"))
+        if stat.kind != FileKind::Directory
+            || entry == OsStr::new(".git")
+            || entry.as_bytes().starts_with(b".runleash-trash-")
         {
             continue;
         }
 
         let child_path = dir_path.join(&entry);
-        let Ok(child_dir) = fs.open_dir_beneath(dir, Path::new(&entry)) else {
-            continue;
-        };
-        let Ok(child_id) = fs.identity(&child_dir) else {
-            continue;
-        };
+        let child_dir = fs.open_dir_beneath(dir, Path::new(&entry))?;
+        let child_id = fs.identity(&child_dir)?;
+        if child_id != stat.id {
+            return Err(io::Error::other(
+                "dependency directory changed while opening",
+            ));
+        }
 
-        // Skip descending into Cargo target dirs (recognized by `.rustc_info.json` + `CACHEDIR.TAG`)
-        // because they don't contain consumer projects.
-        if fs
-            .lstat_at(&child_dir, OsStr::new(".rustc_info.json"))
-            .is_ok()
-            && fs.lstat_at(&child_dir, OsStr::new("CACHEDIR.TAG")).is_ok()
+        // Cargo output is not a consumer project.
+        // Preserve repositories at the output root, as discovery does.
+        if optional(fs.lstat_at(&child_dir, OsStr::new(".rustc_info.json")))?.is_some()
+            && optional(fs.lstat_at(&child_dir, OsStr::new("CACHEDIR.TAG")))?.is_some()
+            && optional(fs.lstat_at(&child_dir, OsStr::new(".git")))?.is_none()
         {
-            visited_dirs.insert(child_id);
+            walk.visited.insert(child_id);
             continue;
         }
 
-        walk_for_dependencies(fs, &child_path, &child_dir, child_id, visited_dirs, graph);
+        walk_for_dependencies(fs, &child_path, &child_dir, child_id, walk, graph)?;
     }
+    Ok(())
 }
 
 /// Edge types 1 & 2: linked worktree admin dirs and recursive `objects/info/alternates`.
@@ -287,89 +354,41 @@ fn collect_git_edges<F: SafeFs>(
     repo_root: &Path,
     repo_dir: &F::Dir,
     graph: &mut DependencyGraph,
-) {
-    let Ok(git_stat) = fs.lstat_at(repo_dir, OsStr::new(".git")) else {
-        return;
-    };
-
-    match git_stat.kind {
+) -> io::Result<()> {
+    let (common_path, common_dir) = match fs.lstat_at(repo_dir, OsStr::new(".git"))?.kind {
         FileKind::Directory => {
-            let git_dir_path = repo_root.join(".git");
-            let Ok(git_dir) = fs.open_dir_beneath(repo_dir, Path::new(".git")) else {
-                return;
-            };
-
-            // Inspect registered linked worktrees under `.git/worktrees/*`.
-            if let Ok(wt_root) = fs.open_dir_beneath(&git_dir, Path::new("worktrees")) {
-                if let Ok(wt_names) = read_dir_sorted(fs, &wt_root) {
-                    for wt_name in wt_names {
-                        let Ok(admin_dir) = fs.open_dir_beneath(&wt_root, Path::new(&wt_name))
-                        else {
-                            continue;
-                        };
-                        let admin_path = git_dir_path.join("worktrees").join(&wt_name);
-                        if let Ok(bytes) = fs.read_regular_file_capped(
-                            &admin_dir,
-                            OsStr::new("gitdir"),
-                            MAX_READ_BYTES,
-                        ) {
-                            if let Ok(text) = std::str::from_utf8(&bytes) {
-                                let raw = text.trim_end_matches(['\r', '\n']);
-                                if !raw.is_empty() {
-                                    let wt_dot_git = resolve_relative(&admin_path, Path::new(raw));
-                                    let consumer = wt_dot_git
-                                        .parent()
-                                        .map(Path::to_path_buf)
-                                        .unwrap_or(wt_dot_git);
-                                    graph.edges.push(DependencyEdge {
-                                        consumer: consumer.clone(),
-                                        target: admin_path.clone(),
-                                        reason: "linked worktree admin directory".to_owned(),
-                                        is_project_own_artifact: false,
-                                    });
-                                    graph.edges.push(DependencyEdge {
-                                        consumer,
-                                        target: git_dir_path.clone(),
-                                        reason: "linked worktree common git directory".to_owned(),
-                                        is_project_own_artifact: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
+            let git_path = repo_root.join(".git");
+            let git_dir = fs.open_dir_beneath(repo_dir, Path::new(".git"))?;
+            let worktrees = optional(fs.open_dir_beneath(&git_dir, Path::new("worktrees")))?;
+            if let Some(wt_root) = worktrees {
+                for wt_name in read_dir_sorted(fs, &wt_root)? {
+                    let admin = fs.open_dir_beneath(&wt_root, Path::new(&wt_name))?;
+                    let admin_path = git_path.join("worktrees").join(&wt_name);
+                    let dot_git = admin_path.join(read_pointer(fs, &admin, "gitdir")?);
+                    let consumer = dot_git
+                        .parent()
+                        .ok_or_else(|| io::Error::other("invalid gitdir pointer"))?;
+                    graph.edges.push(DependencyEdge {
+                        consumer: consumer.to_path_buf(),
+                        target: admin_path.clone(),
+                        reason: "linked worktree admin directory".to_owned(),
+                        is_project_own_artifact: false,
+                    });
+                    graph.edges.push(DependencyEdge {
+                        consumer: consumer.to_path_buf(),
+                        target: git_path.clone(),
+                        reason: "linked worktree common git directory".to_owned(),
+                        is_project_own_artifact: false,
+                    });
                 }
             }
-
-            // Follow `objects/info/alternates` recursively with a per-consumer cycle set.
-            let objects_path = git_dir_path.join("objects");
-            if let Ok(objects_dir) = fs.open_dir_beneath(&git_dir, Path::new("objects")) {
-                let mut visited_alternates: HashSet<FileId> = HashSet::new();
-                if let Ok(obj_id) = fs.identity(&objects_dir) {
-                    visited_alternates.insert(obj_id);
-                }
-                collect_alternates_recursive(
-                    fs,
-                    repo_root,
-                    &objects_path,
-                    &objects_dir,
-                    &mut visited_alternates,
-                    graph,
-                );
-            }
+            (git_path, git_dir)
         }
         FileKind::Regular => {
-            let Ok(bytes) =
-                fs.read_regular_file_capped(repo_dir, OsStr::new(".git"), MAX_READ_BYTES)
-            else {
-                return;
-            };
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                return;
-            };
-            let Some(raw_gitdir) = parse_gitdir_pointer(text) else {
-                return;
-            };
-            let admin_path = resolve_relative(repo_root, Path::new(raw_gitdir));
+            let text = read_text(fs, repo_dir, OsStr::new(".git"))?;
+            let raw = parse_gitdir_pointer(&text)
+                .ok_or_else(|| io::Error::other("invalid .git pointer"))?;
+            let admin_path = fs.resolve(&repo_root.join(raw))?.path;
             graph.edges.push(DependencyEdge {
                 consumer: repo_root.to_path_buf(),
                 target: admin_path.clone(),
@@ -377,51 +396,43 @@ fn collect_git_edges<F: SafeFs>(
                 is_project_own_artifact: false,
             });
 
-            // Follow `commondir` if readable.
-            if let Ok(resolved_admin) = fs.resolve(&admin_path) {
-                if let Ok(admin_dir) = fs.open_root(&resolved_admin.path) {
-                    if let Ok(cd_bytes) = fs.read_regular_file_capped(
-                        &admin_dir,
-                        OsStr::new("commondir"),
-                        MAX_READ_BYTES,
-                    ) {
-                        if let Ok(cd_text) = std::str::from_utf8(&cd_bytes) {
-                            let raw_cd = cd_text.trim_end_matches(['\r', '\n']);
-                            if !raw_cd.is_empty() {
-                                let common =
-                                    resolve_relative(&resolved_admin.path, Path::new(raw_cd));
-                                graph.edges.push(DependencyEdge {
-                                    consumer: repo_root.to_path_buf(),
-                                    target: common.clone(),
-                                    reason: "linked worktree `commondir`".to_owned(),
-                                    is_project_own_artifact: false,
-                                });
-                                if let Ok(resolved_common) = fs.resolve(&common) {
-                                    let objects_path = resolved_common.path.join("objects");
-                                    if let Ok(objects_dir) = fs.open_root(&objects_path) {
-                                        let mut visited_alternates: HashSet<FileId> =
-                                            HashSet::new();
-                                        if let Ok(obj_id) = fs.identity(&objects_dir) {
-                                            visited_alternates.insert(obj_id);
-                                        }
-                                        collect_alternates_recursive(
-                                            fs,
-                                            repo_root,
-                                            &objects_path,
-                                            &objects_dir,
-                                            &mut visited_alternates,
-                                            graph,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+            let admin = fs.open_root(&admin_path)?;
+            let parent = admin_path.parent().and_then(Path::file_name);
+            match optional(read_pointer(fs, &admin, "commondir"))? {
+                Some(raw) => {
+                    let common = fs.resolve(&admin_path.join(raw))?.path;
+                    graph.edges.push(DependencyEdge {
+                        consumer: repo_root.to_path_buf(),
+                        target: common.clone(),
+                        reason: "linked worktree `commondir`".to_owned(),
+                        is_project_own_artifact: false,
+                    });
+                    let common_dir = fs.open_root(&common)?;
+                    (common, common_dir)
                 }
+                None if parent == Some(OsStr::new("worktrees")) => {
+                    return Err(io::Error::other("linked worktree has no commondir"));
+                }
+                None => (admin_path, admin),
             }
         }
-        FileKind::Symlink | FileKind::Other => {}
+        FileKind::Symlink | FileKind::Other => {
+            return Err(io::Error::other("cannot inspect non-regular .git entry"));
+        }
+    };
+
+    if let Some(objects) = optional(fs.open_dir_beneath(&common_dir, Path::new("objects")))? {
+        let mut visited = HashSet::from([fs.identity(&objects)?]);
+        collect_alternates_recursive(
+            fs,
+            repo_root,
+            &common_path.join("objects"),
+            &objects,
+            &mut visited,
+            graph,
+        )?;
     }
+    Ok(())
 }
 
 fn collect_alternates_recursive<F: SafeFs>(
@@ -431,17 +442,12 @@ fn collect_alternates_recursive<F: SafeFs>(
     objects_dir: &F::Dir,
     visited_alternates: &mut HashSet<FileId>,
     graph: &mut DependencyGraph,
-) {
-    let Ok(info_dir) = fs.open_dir_beneath(objects_dir, Path::new("info")) else {
-        return;
+) -> io::Result<()> {
+    let Some(info_dir) = optional(fs.open_dir_beneath(objects_dir, Path::new("info")))? else {
+        return Ok(());
     };
-    let Ok(bytes) =
-        fs.read_regular_file_capped(&info_dir, OsStr::new("alternates"), MAX_READ_BYTES)
-    else {
-        return;
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return;
+    let Some(text) = optional(read_text(fs, &info_dir, OsStr::new("alternates")))? else {
+        return Ok(());
     };
 
     for raw_line in text.lines() {
@@ -453,7 +459,7 @@ fn collect_alternates_recursive<F: SafeFs>(
         if unquoted.is_empty() {
             continue;
         }
-        let alt_objects_path = resolve_relative(objects_path, Path::new(&unquoted));
+        let alt_objects_path = objects_path.join(unquoted);
         graph.edges.push(DependencyEdge {
             consumer: consumer_repo.to_path_buf(),
             target: alt_objects_path.clone(),
@@ -461,16 +467,9 @@ fn collect_alternates_recursive<F: SafeFs>(
             is_project_own_artifact: false,
         });
 
-        let Ok(resolved_alt) = fs.resolve(&alt_objects_path) else {
-            continue;
-        };
-        let Ok(alt_dir) = fs.open_root(&resolved_alt.path) else {
-            continue;
-        };
-        let Ok(alt_id) = fs.identity(&alt_dir) else {
-            continue;
-        };
-        if !visited_alternates.insert(alt_id) {
+        let resolved_alt = fs.resolve(&alt_objects_path)?;
+        let alt_dir = fs.open_root(&resolved_alt.path)?;
+        if !visited_alternates.insert(fs.identity(&alt_dir)?) {
             continue;
         }
         collect_alternates_recursive(
@@ -480,8 +479,9 @@ fn collect_alternates_recursive<F: SafeFs>(
             &alt_dir,
             visited_alternates,
             graph,
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn unquote_alternates_line(line: &str) -> String {
@@ -510,71 +510,58 @@ fn collect_venv_edges<F: SafeFs>(
     venv_path: &Path,
     venv_dir: &F::Dir,
     graph: &mut DependencyGraph,
-) {
-    if let Ok(bytes) =
-        fs.read_regular_file_capped(venv_dir, OsStr::new("pyvenv.cfg"), MAX_READ_BYTES)
-    {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            let cfg = PyvenvCfg::parse(text);
-            for target in cfg.interpreter_dependency_paths() {
+) -> io::Result<()> {
+    let text = read_text(fs, venv_dir, OsStr::new("pyvenv.cfg"))?;
+    for target in PyvenvCfg::parse(&text).interpreter_dependency_paths() {
+        graph.edges.push(DependencyEdge {
+            consumer: venv_path.to_path_buf(),
+            target,
+            reason: "`pyvenv.cfg` base interpreter".to_owned(),
+            is_project_own_artifact: false,
+        });
+    }
+
+    if let Some(bin_dir) = optional(fs.open_dir_beneath(venv_dir, Path::new("bin")))? {
+        let bin_path = venv_path.join("bin");
+        for name in read_dir_sorted(fs, &bin_dir)? {
+            if name.as_bytes().starts_with(b"python")
+                && fs.lstat_at(&bin_dir, &name)?.kind == FileKind::Symlink
+            {
                 graph.edges.push(DependencyEdge {
                     consumer: venv_path.to_path_buf(),
-                    target,
-                    reason: "`pyvenv.cfg` base interpreter".to_owned(),
+                    target: bin_path.join(fs.read_link_at(&bin_dir, &name)?),
+                    reason: format!("`bin/{}` symlink", name.to_string_lossy()),
                     is_project_own_artifact: false,
                 });
             }
         }
     }
 
-    // `bin/python*` symlinks.
-    if let Ok(bin_dir) = fs.open_dir_beneath(venv_dir, Path::new("bin")) {
-        let bin_path = venv_path.join("bin");
-        if let Ok(bin_entries) = read_dir_sorted(fs, &bin_dir) {
-            for name in bin_entries {
-                if !name.to_str().is_some_and(|s| s.starts_with("python")) {
-                    continue;
-                }
-                if let Ok(st) = fs.lstat_at(&bin_dir, &name) {
-                    if st.kind == FileKind::Symlink {
-                        if let Ok(raw_target) = fs.read_link_at(&bin_dir, &name) {
-                            let target = resolve_relative(&bin_path, &raw_target);
-                            graph.edges.push(DependencyEdge {
-                                consumer: venv_path.to_path_buf(),
-                                target,
-                                reason: format!("`bin/{}` symlink", name.to_string_lossy()),
-                                is_project_own_artifact: false,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // `*.pth` and `*.dist-info/direct_url.json` inside site-packages / dist-packages.
     for lib_rel in ["lib", "lib64", "local/lib"] {
-        let Ok(lib_dir) = fs.open_dir_beneath(venv_dir, Path::new(lib_rel)) else {
+        // Standard Linux venv layouts use a duplicate `lib64 -> lib` alias.
+        if lib_rel == "lib64"
+            && optional(fs.lstat_at(venv_dir, OsStr::new("lib64")))?
+                .is_some_and(|st| st.kind == FileKind::Symlink)
+            && fs.read_link_at(venv_dir, OsStr::new("lib64"))? == Path::new("lib")
+        {
+            continue;
+        }
+        let Some(lib_dir) = optional(fs.open_dir_beneath(venv_dir, Path::new(lib_rel)))? else {
             continue;
         };
-        let Ok(py_dirs) = read_dir_sorted(fs, &lib_dir) else {
-            continue;
-        };
-        for py_name in py_dirs {
-            if !py_name.to_str().is_some_and(|s| s.starts_with("python")) {
+        for py_name in read_dir_sorted(fs, &lib_dir)? {
+            if !py_name.as_bytes().starts_with(b"python") {
                 continue;
             }
-            let Ok(py_dir) = fs.open_dir_beneath(&lib_dir, Path::new(&py_name)) else {
-                continue;
-            };
+            let py_dir = fs.open_dir_beneath(&lib_dir, Path::new(&py_name))?;
             for pkg_sub in ["site-packages", "dist-packages"] {
-                let Ok(sp_dir) = fs.open_dir_beneath(&py_dir, Path::new(pkg_sub)) else {
-                    continue;
-                };
-                collect_site_packages_edges(fs, venv_path, &sp_dir, graph);
+                if let Some(sp_dir) = optional(fs.open_dir_beneath(&py_dir, Path::new(pkg_sub)))? {
+                    collect_site_packages_edges(fs, venv_path, &sp_dir, graph)?;
+                }
             }
         }
     }
+    Ok(())
 }
 
 fn collect_site_packages_edges<F: SafeFs>(
@@ -582,59 +569,43 @@ fn collect_site_packages_edges<F: SafeFs>(
     venv_path: &Path,
     sp_dir: &F::Dir,
     graph: &mut DependencyGraph,
-) {
-    let Ok(entries) = read_dir_sorted(fs, sp_dir) else {
-        return;
-    };
-    for name in entries {
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.ends_with(".pth") {
-            if let Ok(bytes) = fs.read_regular_file_capped(sp_dir, &name, MAX_READ_BYTES) {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty()
-                            || trimmed.starts_with('#')
-                            || trimmed.starts_with("import ")
-                            || trimmed.starts_with("import\t")
-                        {
-                            continue;
-                        }
-                        let path = PathBuf::from(trimmed);
-                        if path.is_absolute() {
-                            graph.edges.push(DependencyEdge {
-                                consumer: venv_path.to_path_buf(),
-                                target: path,
-                                reason: format!("`{name_str}` path entry"),
-                                is_project_own_artifact: false,
-                            });
-                        }
-                    }
+) -> io::Result<()> {
+    for name in read_dir_sorted(fs, sp_dir)? {
+        if name.as_bytes().ends_with(b".pth") {
+            let text = read_text(fs, sp_dir, &name)?;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let path = Path::new(trimmed);
+                if path.is_absolute() {
+                    graph.edges.push(DependencyEdge {
+                        consumer: venv_path.to_path_buf(),
+                        target: path.to_path_buf(),
+                        reason: format!("`{}` path entry", name.to_string_lossy()),
+                        is_project_own_artifact: false,
+                    });
                 }
             }
-        } else if name_str.ends_with(".dist-info") {
-            if let Ok(dist_dir) = fs.open_dir_beneath(sp_dir, Path::new(&name)) {
-                if let Ok(bytes) = fs.read_regular_file_capped(
-                    &dist_dir,
-                    OsStr::new("direct_url.json"),
-                    MAX_READ_BYTES,
-                ) {
-                    if let Some(url) = parse_direct_url(&bytes) {
-                        if let Some(path) = parse_file_url(&url) {
-                            graph.edges.push(DependencyEdge {
-                                consumer: venv_path.to_path_buf(),
-                                target: path,
-                                reason: format!("`{name_str}/direct_url.json`"),
-                                is_project_own_artifact: false,
-                            });
-                        }
-                    }
-                }
+        } else if name.as_bytes().ends_with(b".dist-info") {
+            let dist_dir = fs.open_dir_beneath(sp_dir, Path::new(&name))?;
+            let file = OsStr::new("direct_url.json");
+            let Some(text) = optional(read_text(fs, &dist_dir, file))? else {
+                continue;
+            };
+            let url = parse_direct_url(text.as_bytes())
+                .ok_or_else(|| io::Error::other("invalid direct_url.json"))?;
+            if url.starts_with("file:") {
+                let target = parse_file_url(&url)
+                    .ok_or_else(|| io::Error::other("invalid file URL in direct_url.json"))?;
+                graph.edges.push(DependencyEdge {
+                    consumer: venv_path.to_path_buf(),
+                    target,
+                    reason: format!("`{}/direct_url.json`", name.to_string_lossy()),
+                    is_project_own_artifact: false,
+                });
             }
         }
     }
+    Ok(())
 }
 
 /// Edge type 6: symlinks at top level of `node_modules` and one level down in `@scope` dirs.
@@ -644,170 +615,83 @@ fn collect_node_modules_edges<F: SafeFs>(
     nm_dir: &F::Dir,
     entries: &[std::ffi::OsString],
     graph: &mut DependencyGraph,
-) {
+) -> io::Result<()> {
     for entry in entries {
-        let Ok(st) = fs.lstat_at(nm_dir, entry) else {
-            continue;
-        };
+        let st = fs.lstat_at(nm_dir, entry)?;
         if st.kind == FileKind::Symlink {
-            if let Ok(raw_target) = fs.read_link_at(nm_dir, entry) {
-                let target = resolve_relative(nm_path, &raw_target);
-                graph.edges.push(DependencyEdge {
-                    consumer: nm_path.to_path_buf(),
-                    target,
-                    reason: format!("node_modules symlink `{}`", entry.to_string_lossy()),
-                    is_project_own_artifact: false,
-                });
-            }
-        } else if st.kind == FileKind::Directory
-            && entry.to_str().is_some_and(|s| s.starts_with('@'))
-        {
-            let Ok(scope_dir) = fs.open_dir_beneath(nm_dir, Path::new(entry)) else {
-                continue;
-            };
+            graph.edges.push(DependencyEdge {
+                consumer: nm_path.to_path_buf(),
+                target: nm_path.join(fs.read_link_at(nm_dir, entry)?),
+                reason: format!("node_modules symlink `{}`", entry.to_string_lossy()),
+                is_project_own_artifact: false,
+            });
+        } else if st.kind == FileKind::Directory && entry.as_bytes().starts_with(b"@") {
+            let scope_dir = fs.open_dir_beneath(nm_dir, Path::new(entry))?;
             let scope_path = nm_path.join(entry);
-            let Ok(scoped_entries) = read_dir_sorted(fs, &scope_dir) else {
-                continue;
-            };
-            for pkg in scoped_entries {
-                let Ok(pkg_st) = fs.lstat_at(&scope_dir, &pkg) else {
-                    continue;
-                };
-                if pkg_st.kind == FileKind::Symlink {
-                    if let Ok(raw_target) = fs.read_link_at(&scope_dir, &pkg) {
-                        let target = resolve_relative(&scope_path, &raw_target);
-                        graph.edges.push(DependencyEdge {
-                            consumer: nm_path.to_path_buf(),
-                            target,
-                            reason: format!(
-                                "node_modules symlink `{}/{}`",
-                                entry.to_string_lossy(),
-                                pkg.to_string_lossy()
-                            ),
-                            is_project_own_artifact: false,
-                        });
-                    }
+            for pkg in read_dir_sorted(fs, &scope_dir)? {
+                if fs.lstat_at(&scope_dir, &pkg)?.kind == FileKind::Symlink {
+                    graph.edges.push(DependencyEdge {
+                        consumer: nm_path.to_path_buf(),
+                        target: scope_path.join(fs.read_link_at(&scope_dir, &pkg)?),
+                        reason: format!(
+                            "node_modules symlink `{}/{}`",
+                            entry.to_string_lossy(),
+                            pkg.to_string_lossy()
+                        ),
+                        is_project_own_artifact: false,
+                    });
                 }
             }
         }
     }
+    Ok(())
 }
 
-/// Edge type 7: `build.target-dir` in `.cargo/config.toml` (or legacy `.cargo/config`).
+/// Edge type 7: `build.target-dir` in `.cargo/config.toml` or legacy `.cargo/config`.
 fn collect_cargo_config_edges<F: SafeFs>(
     fs: &F,
     project_path: &Path,
     project_dir: &F::Dir,
     graph: &mut DependencyGraph,
-) {
-    let Ok(cargo_dir) = fs.open_dir_beneath(project_dir, Path::new(".cargo")) else {
-        return;
-    };
-    for cfg_name in ["config.toml", "config"] {
-        let Ok(bytes) =
-            fs.read_regular_file_capped(&cargo_dir, OsStr::new(cfg_name), MAX_READ_BYTES)
-        else {
+) -> io::Result<()> {
+    let cargo_dir = fs.open_dir_beneath(project_dir, Path::new(".cargo"))?;
+    for cfg_name in ["config", "config.toml"] {
+        let Some(text) = optional(read_text(fs, &cargo_dir, OsStr::new(cfg_name)))? else {
             continue;
         };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if let Some(raw_target_dir) = parse_cargo_build_target_dir(text) {
-            let resolved_target = resolve_relative(project_path, Path::new(&raw_target_dir));
-            let canonical_target = fs
-                .resolve(&resolved_target)
-                .map(|r| r.path)
-                .unwrap_or(resolved_target);
+        let config: CargoConfig = toml::from_str(&text)
+            .map_err(|_| io::Error::other(format!("invalid .cargo/{cfg_name}")))?;
+        if let Some(raw) = config.build.and_then(|build| build.target_dir) {
+            if raw.as_os_str().is_empty() {
+                return Err(io::Error::other("empty Cargo build.target-dir"));
+            }
+            // Let the filesystem resolve symlinks *before* evaluating any parent components.
+            let target = fs.resolve(&project_path.join(raw))?.path;
             graph
                 .cargo_target_dirs
-                .push((project_path.to_path_buf(), canonical_target.clone()));
+                .push((project_path.to_path_buf(), target.clone()));
             graph.edges.push(DependencyEdge {
                 consumer: project_path.to_path_buf(),
-                target: canonical_target,
+                target,
                 reason: format!("`.cargo/{cfg_name}` `build.target-dir`"),
                 is_project_own_artifact: true,
             });
-            break;
         }
+        // Cargo prefers the extensionless file if both exist.
+        break;
     }
+    Ok(())
 }
 
-/// Extracts `build.target-dir` from a Cargo `.cargo/config.toml` file.
-#[must_use]
-pub(crate) fn parse_cargo_build_target_dir(text: &str) -> Option<String> {
-    let mut section = String::new();
-    for raw_line in text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = line.trim_start_matches('[').trim_end_matches(']').trim();
-            section = inner.to_owned();
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.trim();
-        let is_target_dir = (section == "build"
-            && (key == "target-dir" || key == "\"target-dir\""))
-            || (section.is_empty() && (key == "build.target-dir" || key == "build.\"target-dir\""));
-        if is_target_dir {
-            if let Some(val) = parse_toml_string(rhs.trim()) {
-                if !val.is_empty() {
-                    return Some(val);
-                }
-            }
-        }
-    }
-    None
+#[derive(serde::Deserialize)]
+struct CargoConfig {
+    build: Option<CargoBuild>,
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_single && !in_double => return &line[..i],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_toml_string(raw: &str) -> Option<String> {
-    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        return Some(raw[1..raw.len() - 1].to_owned());
-    }
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        let mut out = String::with_capacity(raw.len() - 2);
-        let mut chars = raw[1..raw.len() - 1].chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next()? {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return Some(out);
-    }
-    None
+#[derive(serde::Deserialize)]
+struct CargoBuild {
+    #[serde(rename = "target-dir")]
+    target_dir: Option<PathBuf>,
 }
 
 /// Decodes a `file://` URL (e.g. `file:///code/my%20repo` or `file://localhost/code/repo`)
@@ -854,31 +738,70 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn resolve_relative(base: &Path, target: &Path) -> PathBuf {
-    let joined = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        base.join(target)
-    };
-    let mut out = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::RootDir => out.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(p) => out.push(p),
-            Component::Prefix(p) => out.push(p.as_os_str()),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use runleash_testkit::fs::FakeSafeFs;
+
+    #[test]
+    fn symlink_then_parent_and_inline_cargo_config_retain_external_consumers() {
+        let fs = FakeSafeFs::new();
+        for path in ["/a", "/a/src", "/a/env", "/b", "/b/.cargo"] {
+            fs.add_dir(Path::new(path), 1, 1000, 100);
+        }
+        fs.add_symlink(Path::new("/b/sdk"), 1, 1000, 100, PathBuf::from("/a/src"));
+        fs.add_symlink(
+            Path::new("/b/.venv"),
+            1,
+            1000,
+            100,
+            PathBuf::from("sdk/../env"),
+        );
+        fs.add_file(
+            Path::new("/b/.cargo/config.toml"),
+            1,
+            1000,
+            100,
+            br#"build = { target-dir = "sdk/../env" }"#.to_vec(),
+        );
+        let graph = DependencyGraph::build(&fs, &[PathBuf::from("/b")]).unwrap();
+        let resolved = graph.resolve(&fs).unwrap();
+        let deps = resolved.external_dependents(
+            ArtifactKind::Venv,
+            &[fs.resolve(Path::new("/a/env")).unwrap()],
+            None,
+            PathMatchOptions::platform_default(),
+        );
+        assert_eq!(deps.len(), 2);
+        assert!(deps.iter().any(|d| d.contains("build.target-dir")));
+        assert!(deps.iter().any(|d| d.contains(".venv")));
+    }
+
+    #[test]
+    fn optional_cargo_config_may_be_absent_but_failed_reads_and_resolution_propagate() {
+        let fs = FakeSafeFs::new();
+        let roots = [PathBuf::from("/project")];
+        fs.add_dir(&roots[0], 1, 1000, 100);
+        fs.add_dir(Path::new("/project/.cargo"), 1, 1000, 100);
+        assert!(DependencyGraph::build(&fs, &roots).is_ok());
+        fs.add_symlink(
+            Path::new("/project/target"),
+            1,
+            1000,
+            100,
+            PathBuf::from("target"),
+        );
+        let graph = DependencyGraph::build(&fs, &roots).unwrap();
+        assert!(graph.resolve(&fs).is_err());
+        fs.add_file(
+            Path::new("/project/.cargo/config"),
+            1,
+            1000,
+            100,
+            vec![b'x'; MAX_READ_BYTES + 1],
+        );
+        assert!(DependencyGraph::build(&fs, &roots).is_err());
+    }
 
     #[test]
     fn detects_all_external_dependency_edges_and_mutual_dependencies() {
@@ -984,7 +907,7 @@ mod tests {
         );
 
         let graph = DependencyGraph::build(&fs, &[PathBuf::from("/code")]).unwrap();
-        let resolved = graph.resolve(&fs);
+        let resolved = graph.resolve(&fs).unwrap();
         let opts = PathMatchOptions::platform_default();
 
         // repo-a is depended on by repo-b (alternates) AND venv-b (direct_url)
@@ -1088,7 +1011,7 @@ mod tests {
         }
 
         let graph = DependencyGraph::build(&fs, &[PathBuf::from("/code")]).unwrap();
-        let resolved = graph.resolve(&fs);
+        let resolved = graph.resolve(&fs).unwrap();
         let opts = PathMatchOptions::platform_default();
         let base_res = fs.resolve(Path::new("/code/base")).unwrap();
         let deps = resolved.external_dependents(ArtifactKind::Worktree, &[base_res], None, opts);

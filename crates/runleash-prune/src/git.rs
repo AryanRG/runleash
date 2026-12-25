@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 
 use runleash_core::paths::{PathMatchOptions, relative_components};
 use runleash_core::traits::{
-    FileKind, GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport, WorktreeInfo,
+    FileId, FileKind, GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport,
+    WorktreeInfo,
 };
 
 use crate::read_dir_sorted;
-use crate::repo::{find_and_verify_fs_identity, resolved_paths_equal};
+use crate::repo::{find_and_verify_fs_identity, resolved_paths_equal, stat_path_entry};
 
 /// Minimum Git version required for `git worktree list --porcelain -z` (section 3.5.6).
 pub const MIN_GIT_VERSION: (u32, u32) = (2, 36);
@@ -411,6 +412,33 @@ impl<F: SafeFs> CliGitInspector<F> {
         Ok((reflog_tips, worktree_refs))
     }
 
+    /// Git's icase uses byte comparisons. For non-ASCII components let the
+    /// filesystem decide whether an index prefix denotes the same directory.
+    fn index_has_directory_alias(
+        &self,
+        root: &Path,
+        relative: &Path,
+        index: &[u8],
+    ) -> Result<bool, GitError> {
+        let target_path = root.join(relative);
+        let target = self.fs.open_root(&target_path).map_err(GitError::Io)?;
+        let id = self.fs.identity(&target).map_err(GitError::Io)?;
+        let depth = relative.components().count();
+        let mut seen = HashSet::new();
+        for entry in index.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let path = Path::new(OsStr::from_bytes(entry));
+            let prefix: PathBuf = path.components().take(depth).collect();
+            if prefix.components().count() < depth || !seen.insert(prefix.clone()) {
+                continue;
+            }
+            let resolved = self.fs.resolve(&root.join(prefix)).map_err(GitError::Io)?;
+            if resolved.ids.first() == Some(&id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Counts commits in `HEAD` not reachable from any local remote-tracking ref.
     pub fn unpushed_commit_count(&self, worktree: &Path) -> Result<usize, GitError> {
         let verified = self.verified_repo(worktree)?;
@@ -618,13 +646,45 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
             })?
         };
 
-        let mut args: Vec<&OsStr> =
-            vec![OsStr::new("ls-files"), OsStr::new("-z"), OsStr::new("--")];
-        if !rel_dir.as_os_str().is_empty() {
-            args.push(rel_dir.as_os_str());
+        // Git's global literal and icase switches conflict. Per-path magic keeps
+        // the entire repository-relative name literal, including its first byte.
+        if !PathMatchOptions::platform_default().case_insensitive {
+            let mut pathspec = OsString::from(":(literal)");
+            pathspec.push(rel_dir.as_os_str());
+            let args = [
+                OsStr::new("ls-files"),
+                OsStr::new("-z"),
+                OsStr::new("--"),
+                pathspec.as_os_str(),
+            ];
+            let out = self.run_git_hardened(wt_root, &args, Some(self.timeout))?;
+            return Ok(!out.is_empty());
         }
-        let out = self.run_git_hardened(wt_root, &args, Some(self.timeout))?;
-        Ok(!out.is_empty())
+
+        // On case-insensitive filesystems (macOS APFS/HFS+), Unicode folding and
+        // normalization mean an ASCII directory can alias a non-ASCII index path.
+        // Fast-path a positive ASCII icase match, then verify negative results
+        // against the unfiltered index by FileId.
+        if rel_dir.as_os_str().as_bytes().is_ascii() {
+            let mut pathspec = OsString::from(":(literal,icase)");
+            pathspec.push(rel_dir.as_os_str());
+            let args = [
+                OsStr::new("ls-files"),
+                OsStr::new("-z"),
+                OsStr::new("--"),
+                pathspec.as_os_str(),
+            ];
+            let out = self.run_git_hardened(wt_root, &args, Some(self.timeout))?;
+            if !out.is_empty() {
+                return Ok(true);
+            }
+        }
+        let out = self.run_git_hardened(
+            wt_root,
+            &[OsStr::new("ls-files"), OsStr::new("-z")],
+            Some(self.timeout),
+        )?;
+        self.index_has_directory_alias(wt_root, &rel_dir, &out)
     }
 
     fn head_is_pushed(&self, worktree: &Path) -> Result<bool, GitError> {
@@ -828,6 +888,75 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
         guard.remove(&identity.worktree_root);
         let _ = res?;
         Ok(())
+    }
+}
+
+/// The worktree may already be gone. Query the common repository directly,
+/// including when its refs are stored in reftable.
+pub trait BranchInspector {
+    fn branch_exists(
+        &self,
+        common: &Path,
+        expected_id: Option<FileId>,
+        branch: &str,
+    ) -> Result<bool, GitError>;
+}
+
+impl<F: SafeFs> BranchInspector for CliGitInspector<F> {
+    fn branch_exists(
+        &self,
+        common: &Path,
+        expected_id: Option<FileId>,
+        branch: &str,
+    ) -> Result<bool, GitError> {
+        let st = stat_path_entry(&self.fs, common).map_err(GitError::Io)?;
+        let resolved = self.fs.resolve(common).map_err(GitError::Io)?;
+        if st.kind != FileKind::Directory
+            || st.uid != self.expected_uid
+            || expected_id.is_some_and(|id| id != st.id)
+            || resolved.path != common
+        {
+            return Err(GitError::IdentityCheckFailed(
+                "cannot verify common Git directory".to_owned(),
+            ));
+        }
+        let version = self.git_version()?;
+        self.inspect_repo_config(common, version)?;
+        let git_dir = self.run_git_hardened(
+            common,
+            &[OsStr::new("rev-parse"), OsStr::new("--absolute-git-dir")],
+            Some(self.timeout),
+        )?;
+        let actual = self
+            .fs
+            .resolve(&trim_trailing_newline_path(&git_dir))
+            .map_err(GitError::Io)?;
+        if !resolved_paths_equal(&resolved, &actual, st.id) {
+            return Err(GitError::IdentityCheckFailed(
+                "Git did not open the expected common directory".to_owned(),
+            ));
+        }
+
+        // Both porcelain commands supply short branch names. The exact, quiet
+        // lookup works on Git 2.39 and newer ref backends. Only status 1 means
+        // missing. Fatal errors (including 128) must reach the receipt.
+        let full_ref = format!("refs/heads/{branch}");
+        match self.run_git_hardened(
+            common,
+            &[
+                OsStr::new("show-ref"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new(&full_ref),
+            ],
+            Some(self.timeout),
+        ) {
+            Ok(_) => Ok(true),
+            Err(GitError::CommandFailed {
+                status: Some(1), ..
+            }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 
