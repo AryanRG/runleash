@@ -2944,3 +2944,153 @@ fn m7_disk_floor_before_start_thread_caps_and_shell_sleep_guardian_cleanup() {
     validate_run_receipt_schema(&rec);
     assert_eq!(rec["outcome"], "supervisor_lost");
 }
+
+#[test]
+fn m7_review_regressions_stream_log_null_guardian_ready_cancel_and_supervisor_lost_memory() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. `--output stream` does NOT create output.log and emits `receipt.log == null`.
+    let copy_path = workdir.path().join("stream-receipt.json");
+    let mut c_stream = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_stream);
+    let o_stream = c_stream
+        .current_dir(workdir.path())
+        .args(["run", "--output", "stream", "--receipt"])
+        .arg(&copy_path)
+        .args(["--", fixture_bin(), "exit", "0"])
+        .output()
+        .expect("run --output stream");
+    assert_eq!(o_stream.status.code(), Some(0));
+    let d_stream: Value =
+        serde_json::from_slice(&fs::read(&copy_path).expect("read stream receipt"))
+            .expect("parse stream receipt");
+    validate_run_receipt_schema(&d_stream);
+    assert_eq!(d_stream["outcome"], "success");
+    assert!(
+        d_stream["log"].is_null(),
+        "expected receipt.log == null for --output stream, got: {}",
+        d_stream["log"]
+    );
+    let stream_run_id = d_stream["run_id"].as_str().expect("run_id");
+    assert!(
+        !env.state_dir()
+            .join("runs")
+            .join(stream_run_id)
+            .join("output.log")
+            .exists(),
+        "--output stream must not create output.log"
+    );
+    // Also check §3.3.9 memory invariant on instant-exit workload: if samples == 0, peaks
+    // must be null; if samples > 0, peak_enforced_bytes must be > 0 (never 0 from empty sample).
+    let samples = d_stream["memory"]["samples"].as_u64().expect("samples");
+    if samples == 0 {
+        assert!(d_stream["memory"]["peak_enforced_bytes"].is_null());
+        assert!(d_stream["memory"]["peak_sum_bytes"].is_null());
+        assert!(d_stream["memory"]["peak_process_bytes"].is_null());
+    } else {
+        assert!(
+            d_stream["memory"]["peak_enforced_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
+            "non-zero samples must reflect at least one sampled process: {}",
+            d_stream["memory"]
+        );
+    }
+
+    // 2. Cancel signal arriving during `wait_for_guardian_ready` maps to CANCELLED (128+15=143),
+    //    NOT INTERNAL (125), and never starts the workload.
+    let sentinel = workdir.path().join("must-not-run-on-ready-cancel");
+    let mut c_cancel = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_cancel);
+    let child_cancel = c_cancel
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_GUARDIAN_SETUP_DELAY_MS", "2000")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "run",
+            "--json",
+            "--shell",
+            "--",
+            &format!("touch '{}'", sentinel.display()),
+        ])
+        .spawn()
+        .expect("spawn run with delayed guardian");
+    let sup_cancel_pid = i32::try_from(child_cancel.id()).expect("pid fits i32");
+    std::thread::sleep(Duration::from_millis(200));
+    send_signal_to_pid("TERM", sup_cancel_pid);
+    let o_cancel = child_cancel.wait_with_output().expect("wait cancelled run");
+    assert_eq!(
+        o_cancel.status.code(),
+        Some(143),
+        "cancel during guardian ready wait must exit 143 (128+SIGTERM), stderr={}",
+        String::from_utf8_lossy(&o_cancel.stderr)
+    );
+    assert!(
+        !sentinel.exists(),
+        "workload must not start when cancelled during guardian ready wait"
+    );
+    let d_cancel: Value = serde_json::from_slice(&o_cancel.stdout).expect("parse cancel json");
+    validate_run_receipt_schema(&d_cancel);
+    assert_eq!(d_cancel["outcome"], "not_started");
+    assert_eq!(d_cancel["reason"], "CANCELLED");
+    assert_eq!(d_cancel["exit_code"], 143);
+
+    // 3. Mid-run supervisor SIGKILL records real observed memory stats in the guardian's
+    //    `supervisor_lost` receipt (persisted into run.json on peak updates).
+    let ready_mem = workdir.path().join("mem.ready");
+    let mut c_mem = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_mem);
+    let mut child_mem = c_mem
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_mem)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args(["run", "--", fixture_bin(), "process", "--alloc-mib", "8"])
+        .spawn()
+        .expect("spawn memory run");
+    let (sup_mem_pid, leader_mem_pid, run_id_mem, _tmp_mem) =
+        wait_for_ready_file(&ready_mem, Duration::from_secs(5));
+    let run_json_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id_mem)
+        .join("run.json");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fs::read(&run_json_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["memory"]["samples"].as_u64())
+                .is_some_and(|s| s >= 1)
+        }),
+        "supervisor must persist memory stats into run.json during run"
+    );
+    send_signal_to_pid("KILL", sup_mem_pid);
+    let _ = child_mem.wait();
+
+    let rec_mem_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id_mem)
+        .join("receipt.json");
+    assert!(wait_until(Duration::from_secs(10), || {
+        rec_mem_path.exists() && !pid_is_live_non_zombie(leader_mem_pid)
+    }));
+    let rec_mem: Value = serde_json::from_slice(&fs::read(&rec_mem_path).expect("read rec_mem"))
+        .expect("parse rec_mem");
+    validate_run_receipt_schema(&rec_mem);
+    assert_eq!(rec_mem["outcome"], "supervisor_lost");
+    assert!(
+        rec_mem["memory"]["samples"].as_u64().unwrap_or(0) >= 1,
+        "supervisor_lost receipt must include persisted memory samples: {rec_mem}"
+    );
+    assert!(
+        rec_mem["memory"]["peak_enforced_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "supervisor_lost receipt must include positive peak_enforced_bytes: {rec_mem}"
+    );
+}

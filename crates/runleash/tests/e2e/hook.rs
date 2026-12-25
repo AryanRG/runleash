@@ -106,9 +106,25 @@ fn h1_normal_commands_containing_hook_word_do_not_take_hook_path() {
         .expect("run command with --label hook");
     assert_eq!(
         run_out.status.code(),
-        Some(125),
-        "expected normal `run` stub exit 125, not hook path exit 0"
+        Some(0),
+        "expected normal `run --label hook -- true` to succeed, stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
     );
+    // Proves `--label hook` invoked `run` (which creates a run receipt with label "hook")
+    // rather than taking the fail-open `hook` path (which never creates state_dir/runs).
+    let runs_dir = env.state_dir().join("runs");
+    let run_dir = fs::read_dir(&runs_dir)
+        .expect("normal `run` must create state_dir/runs")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("expected a run directory created by `run --label hook`");
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(run_dir.join("receipt.json")).expect("read run receipt"))
+            .expect("parse run receipt");
+    assert_eq!(receipt["schema"], "runleash.run/v1");
+    assert_eq!(receipt["label"], "hook");
+    assert_eq!(receipt["outcome"], "success");
 
     let mut prune_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
     env.apply_to_command(&mut prune_cmd);

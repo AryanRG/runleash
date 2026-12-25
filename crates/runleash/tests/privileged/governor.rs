@@ -194,9 +194,11 @@ min_disk_floor = "0"
         pid_file: pid_file.clone(),
     };
 
-    // Start a root-owned sleep via sudo -n in background so it lives across samples and reap.
+    // Have sudo -n spawn a detached root-owned background sleep and exit so a real
+    // root-owned process (RUID=0, EUID=0) remains that the non-root supervisor cannot signal.
+    // Ignore SIGHUP so sudo's PTY teardown (when Defaults use_pty is enabled) does not kill it.
     let script = format!(
-        "sudo -n /bin/sh -c 'echo $$ > \"{}\"; exec /bin/sleep 10' & sleep 1.5; exit 0",
+        "sudo -n /bin/sh -c 'trap \"\" HUP; /bin/sleep 10 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"' && exit 0",
         pid_file.display()
     );
 

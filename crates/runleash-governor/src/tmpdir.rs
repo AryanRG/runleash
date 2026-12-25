@@ -316,13 +316,16 @@ mod tests {
         assert!(!dir.path.exists());
 
         // Replacement with a different inode must be refused and left untouched.
+        // Create the sibling BEFORE removing `path2` so Linux ext4/tmpfs cannot reuse the inode.
         let dir2 = create_run_tmp_dir(&TmpRoot::Auto).unwrap();
         let recorded_id = dir2.id;
         let path2 = dir2.path.clone();
+        let sibling = path2.with_extension("replacement");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("sentinel.txt"), b"keep").unwrap();
         fs::remove_dir(&path2).unwrap();
-        fs::create_dir(&path2).unwrap();
+        fs::rename(&sibling, &path2).unwrap();
         let sentinel = path2.join("sentinel.txt");
-        fs::write(&sentinel, b"keep").unwrap();
 
         let err = remove_run_tmp_dir(&UnixSafeFs, &path2, recorded_id).unwrap_err();
         assert!(

@@ -320,10 +320,9 @@ fn run_guardian_with_fds(
             if let Some(frame) = ControlFrame::parse_line(&line) {
                 match frame {
                     ControlFrame::LeaderPid(pid) => {
-                        let start = table.lookup(pid).ok().and_then(|info| info.id.start);
-                        let id = ProcId { pid, start };
+                        let id = resolve_leader_pid_identity(table, pid);
                         mem_leader = Some(id);
-                        if start.is_some() {
+                        if id.start.is_some() {
                             mem_tracked.insert(id);
                         }
                         let _ = ignore_guardian_sigterm();
@@ -696,6 +695,18 @@ pub fn reap_for_recovery(
     (all_signals, final_survivors)
 }
 
+/// Resolves a `ControlFrame::LeaderPid(pid)` start time only if the live process is still
+/// the session leader (`info.sid == pid`), guarding against PID reuse if a failed child
+/// were somehow reaped early (R3).
+fn resolve_leader_pid_identity(table: &dyn ProcessTable, pid: i32) -> ProcId {
+    let start = table
+        .lookup(pid)
+        .ok()
+        .filter(|info| info.sid == pid)
+        .and_then(|info| info.id.start);
+    ProcId { pid, start }
+}
+
 fn record_signal_once(signals: &mut Vec<Signal>, sig: Signal) {
     if !signals.contains(&sig) {
         signals.push(sig);
@@ -1015,5 +1026,61 @@ mod tests {
         let sent = os.signals.lock().unwrap();
         assert_eq!(sent[0], (Some(500), None, Signal::Stop));
         assert_eq!(sent[1], (Some(500), None, Signal::Kill));
+    }
+
+    #[test]
+    fn leader_pid_lookup_requires_session_leader_sid_eq_pid() {
+        let os = FakeRecoveryOs {
+            procs: Mutex::new(vec![
+                ProcInfo {
+                    id: ProcId {
+                        pid: 700,
+                        start: Some(1111),
+                    },
+                    ppid: 1,
+                    pgid: 700,
+                    sid: 700, // Genuine session leader
+                    uid: 1000,
+                    name: OsString::from("workload"),
+                    zombie: false,
+                },
+                ProcInfo {
+                    id: ProcId {
+                        pid: 701,
+                        start: Some(2222),
+                    },
+                    ppid: 50,
+                    pgid: 50,
+                    sid: 50, // Reused PID in an unrelated session (sid != pid)
+                    uid: 1000,
+                    name: OsString::from("unrelated"),
+                    zombie: false,
+                },
+            ]),
+            signals: Mutex::new(Vec::new()),
+            kill_on_sigkill: false,
+        };
+
+        assert_eq!(
+            resolve_leader_pid_identity(&os, 700),
+            ProcId {
+                pid: 700,
+                start: Some(1111),
+            }
+        );
+        assert_eq!(
+            resolve_leader_pid_identity(&os, 701),
+            ProcId {
+                pid: 701,
+                start: None,
+            }
+        );
+        assert_eq!(
+            resolve_leader_pid_identity(&os, 702),
+            ProcId {
+                pid: 702,
+                start: None,
+            }
+        );
     }
 }

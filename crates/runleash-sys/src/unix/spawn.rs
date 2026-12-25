@@ -18,7 +18,7 @@ use std::ptr;
 use runleash_core::traits::{FileId, PipeId};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{self as rfs, Mode, OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd, read, write};
+use rustix::io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_setfd, read, write};
 use rustix::process::{Pid, Signal as RustixSignal, WaitId, WaitOptions, WaitidOptions};
 
 use crate::unix::safe_fs::{mode_from_u32, stat_id};
@@ -233,9 +233,11 @@ pub fn wait_child_nowait(pid: i32) -> io::Result<ChildWaitStatus> {
         ) {
             Ok(Some(status)) => return Ok(convert_waitid_status(status)),
             Ok(None) => {
-                return Err(io::Error::other(format!(
-                    "waitid(WNOWAIT) returned None without WNOHANG for pid {pid}"
-                )));
+                // On macOS, `waitid(P_PID, pid, WEXITED | WNOWAIT)` can return `si_pid == 0`
+                // (`Ok(None)`) when the child receives `SIGSTOP`. Sleep briefly and keep
+                // waiting until the child actually exits.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
             }
             Err(Errno::INTR) => continue,
             Err(err) => return Err(io::Error::from(err)),
@@ -354,17 +356,26 @@ impl GuardianInheritedFds {
 }
 
 fn adopt_fd_cloexec(raw: RawFd, label: &str) -> io::Result<OwnedFd> {
-    // SAFETY: We first borrow `raw` only to validate via `fcntl(F_GETFD)` that the
-    // supervisor actually passed an open descriptor at this fixed slot, then immediately
-    // take sole ownership of that descriptor for the guardian process.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(raw) };
-    fcntl_getfd(borrowed)
-        .map_err(|err| io::Error::other(format!("missing {label} fd {raw}: {err}")))?;
-    fcntl_setfd(borrowed, FdFlags::CLOEXEC)
+    if raw < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {label} fd {raw}"),
+        ));
+    }
+    // SAFETY: `fcntl(raw, F_GETFD)` accepts any integer descriptor and returns `-1` with
+    // `EBADF` when `raw` is not open, allowing us to verify openness without constructing
+    // a `BorrowedFd` or `OwnedFd` for a closed descriptor.
+    let rc = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::other(format!("missing {label} fd {raw}: {err}")));
+    }
+    // SAFETY: `raw >= 0` was verified open by `fcntl(F_GETFD) >= 0` above and belongs
+    // exclusively to this guardian process, which calls `adopt_from_process` at most once.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    fcntl_setfd(&owned, FdFlags::CLOEXEC)
         .map_err(|err| io::Error::other(format!("set CLOEXEC on {label} fd {raw}: {err}")))?;
-    // SAFETY: `raw` was verified open above and is inherited exclusively by the guardian
-    // entry point, which calls `adopt_from_process` at most once.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    Ok(owned)
 }
 
 /// Read-only private memory mapping of a regular file, unmapped on drop.
@@ -453,22 +464,37 @@ pub struct SpawnedWorkload {
 
 /// Error returned when launching a workload fails, distinguishing setup failures from
 /// `execve` failures (section 4.6).
+///
+/// When `fork()` succeeded before the failure, `pid` holds the uncollected child PID so
+/// the caller can keep the failed child's zombie reserved until the guardian exits,
+/// preventing PID reuse while `LEADER <pid>` may be in flight (R3).
 #[derive(Debug)]
 pub enum SpawnError {
     /// Failed before `execve` (or parent-side setup failed): maps to `INTERNAL` (exit 125).
-    Setup(io::Error),
+    Setup { source: io::Error, pid: Option<i32> },
     /// `execve` failed in the child: maps to `SPAWN_FAILED` (exit 127 for `ENOENT`, 126 else).
     Exec {
         raw_errno: i32,
         exit_code: i32,
         source: io::Error,
+        pid: Option<i32>,
     },
+}
+
+impl SpawnError {
+    /// Returns the uncollected child PID if `fork()` succeeded before failing.
+    #[must_use]
+    pub const fn child_pid(&self) -> Option<i32> {
+        match self {
+            Self::Setup { pid, .. } | Self::Exec { pid, .. } => *pid,
+        }
+    }
 }
 
 impl fmt::Display for SpawnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Setup(err) => write!(f, "workload setup failed: {err}"),
+            Self::Setup { source, .. } => write!(f, "workload setup failed: {source}"),
             Self::Exec { source, .. } => write!(f, "failed to exec workload: {source}"),
         }
     }
@@ -477,8 +503,7 @@ impl fmt::Display for SpawnError {
 impl std::error::Error for SpawnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Setup(err) => Some(err),
-            Self::Exec { source, .. } => Some(source),
+            Self::Setup { source, .. } | Self::Exec { source, .. } => Some(source),
         }
     }
 }
@@ -595,32 +620,33 @@ pub fn spawn_guardian_process(
 pub fn spawn_workload_in_session(
     cfg: &WorkloadSpawnConfig<'_>,
 ) -> Result<SpawnedWorkload, SpawnError> {
-    let cwd_cstr = os_to_cstring(cfg.cwd.as_os_str()).map_err(SpawnError::Setup)?;
+    let pre_fork_err = |source: io::Error| SpawnError::Setup { source, pid: None };
+    let cwd_cstr = os_to_cstring(cfg.cwd.as_os_str()).map_err(pre_fork_err)?;
     let (candidate_storage, candidate_ptrs) =
-        build_exec_candidates(cfg.program, cfg.env).map_err(SpawnError::Setup)?;
-    let (argv_storage, argv_ptrs) = build_argv(cfg.program, cfg.args).map_err(SpawnError::Setup)?;
-    let (env_storage, envp_ptrs) = build_envp(cfg.env).map_err(SpawnError::Setup)?;
+        build_exec_candidates(cfg.program, cfg.env).map_err(pre_fork_err)?;
+    let (argv_storage, argv_ptrs) = build_argv(cfg.program, cfg.args).map_err(pre_fork_err)?;
+    let (env_storage, envp_ptrs) = build_envp(cfg.env).map_err(pre_fork_err)?;
     let _keep = (&candidate_storage, &argv_storage, &env_storage);
 
     let stdin_null = if cfg.stdin_to_dev_null {
-        let f = open_dev_null_cloexec(OFlags::RDONLY).map_err(SpawnError::Setup)?;
+        let f = open_dev_null_cloexec(OFlags::RDONLY).map_err(pre_fork_err)?;
         let duped = fcntl_dupfd_cloexec(&f, SAFE_TEMP_FD_BASE)
-            .map_err(|e| SpawnError::Setup(io::Error::from(e)))?;
+            .map_err(|e| pre_fork_err(io::Error::from(e)))?;
         Some(duped)
     } else {
         None
     };
 
     let src_stdout = fcntl_dupfd_cloexec(cfg.stdout_write, SAFE_TEMP_FD_BASE)
-        .map_err(|e| SpawnError::Setup(io::Error::from(e)))?;
+        .map_err(|e| pre_fork_err(io::Error::from(e)))?;
     let src_stderr = fcntl_dupfd_cloexec(cfg.stderr_write, SAFE_TEMP_FD_BASE)
-        .map_err(|e| SpawnError::Setup(io::Error::from(e)))?;
+        .map_err(|e| pre_fork_err(io::Error::from(e)))?;
     let src_ctrl = fcntl_dupfd_cloexec(cfg.guardian_ctrl_write, SAFE_TEMP_FD_BASE)
-        .map_err(|e| SpawnError::Setup(io::Error::from(e)))?;
+        .map_err(|e| pre_fork_err(io::Error::from(e)))?;
 
-    let (res_read, res_write_raw) = cloexec_pipe().map_err(SpawnError::Setup)?;
+    let (res_read, res_write_raw) = cloexec_pipe().map_err(pre_fork_err)?;
     let res_write = fcntl_dupfd_cloexec(&res_write_raw, SAFE_TEMP_FD_BASE)
-        .map_err(|e| SpawnError::Setup(io::Error::from(e)))?;
+        .map_err(|e| pre_fork_err(io::Error::from(e)))?;
     drop(res_write_raw);
 
     let stdin_null_raw: RawFd = stdin_null.as_ref().map_or(-1, AsRawFd::as_raw_fd);
@@ -635,7 +661,7 @@ pub fn spawn_workload_in_session(
     // `sigprocmask`, `signal`, `execve`, `_exit`), with zero heap allocations.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        return Err(SpawnError::Setup(io::Error::last_os_error()));
+        return Err(pre_fork_err(io::Error::last_os_error()));
     }
 
     if pid == 0 {
@@ -700,21 +726,28 @@ pub fn spawn_workload_in_session(
     drop(src_stderr);
     drop(src_ctrl);
 
-    match read_exec_result(res_read.as_fd()).map_err(SpawnError::Setup)? {
-        None => Ok(SpawnedWorkload { pid }),
-        Some((STAGE_EXEC, raw_errno)) => {
-            let _ = reap_child_pid(pid, false);
+    // Do NOT reap `pid` here on failure: the child may have already sent `LEADER <pid>`
+    // to the guardian, so the caller must keep `pid` reserved as a zombie until the
+    // guardian has processed `SPAWN_FAILED` and exited (R3).
+    match read_exec_result(res_read.as_fd()) {
+        Ok(None) => Ok(SpawnedWorkload { pid }),
+        Ok(Some((STAGE_EXEC, raw_errno))) => {
             let exit_code = if raw_errno == libc::ENOENT { 127 } else { 126 };
             Err(SpawnError::Exec {
                 raw_errno,
                 exit_code,
                 source: io::Error::from_raw_os_error(raw_errno),
+                pid: Some(pid),
             })
         }
-        Some((_stage, raw_errno)) => {
-            let _ = reap_child_pid(pid, false);
-            Err(SpawnError::Setup(io::Error::from_raw_os_error(raw_errno)))
-        }
+        Ok(Some((_stage, raw_errno))) => Err(SpawnError::Setup {
+            source: io::Error::from_raw_os_error(raw_errno),
+            pid: Some(pid),
+        }),
+        Err(source) => Err(SpawnError::Setup {
+            source,
+            pid: Some(pid),
+        }),
     }
 }
 
@@ -1043,7 +1076,8 @@ mod tests {
         assert_eq!(&out_buf[..out_n], b"hi\n");
         drop(err_r);
 
-        // 2. Missing command returns SpawnError::Exec with exit_code 127.
+        // 2. Missing command returns SpawnError::Exec with exit_code 127 and keeps the
+        //    failed child uncollected so the caller can reap it after the guardian exits.
         let (_or2, ow2) = cloexec_pipe().unwrap();
         let (_er2, ew2) = cloexec_pipe().unwrap();
         let missing = spawn_workload_in_session(&WorkloadSpawnConfig {
@@ -1057,6 +1091,85 @@ mod tests {
             guardian_ctrl_write: ctrl_w.as_fd(),
         })
         .unwrap_err();
-        assert!(matches!(missing, SpawnError::Exec { exit_code: 127, .. }));
+        let failed_pid = match missing {
+            SpawnError::Exec {
+                exit_code: 127,
+                pid: Some(p),
+                ..
+            } => p,
+            other => panic!(
+                "expected SpawnError::Exec {{ exit_code: 127, pid: Some(_) }}, got {other:?}"
+            ),
+        };
+        assert!(failed_pid > 1);
+        // Zombie is still reserved until caller explicitly collects it.
+        assert_eq!(
+            wait_child_nowait(failed_pid).unwrap(),
+            ChildWaitStatus::Exited(127)
+        );
+        assert_eq!(
+            reap_child_pid(failed_pid, false).unwrap(),
+            Some(ChildWaitStatus::Exited(127))
+        );
+    }
+
+    #[test]
+    fn adopt_fd_cloexec_rejects_closed_or_negative_fd_and_sets_cloexec_on_open_fd() {
+        assert!(adopt_fd_cloexec(-1, "negative").is_err());
+
+        // Open a pipe, close one end to get a guaranteed-closed fd number, and ensure
+        // `adopt_fd_cloexec` fails cleanly without UB.
+        let (r, w) = cloexec_pipe().unwrap();
+        let closed_raw = r.as_raw_fd();
+        drop(r);
+        assert!(adopt_fd_cloexec(closed_raw, "closed").is_err());
+
+        // Duplicate an open fd without CLOEXEC, hand raw fd to `adopt_fd_cloexec`, and
+        // verify FD_CLOEXEC is set on the returned OwnedFd.
+        let duped = rustix::io::dup(&w).unwrap();
+        let raw_open = std::os::fd::IntoRawFd::into_raw_fd(duped);
+        let adopted = adopt_fd_cloexec(raw_open, "open").unwrap();
+        let flags = rustix::io::fcntl_getfd(&adopted).unwrap();
+        assert!(flags.contains(FdFlags::CLOEXEC));
+        drop(adopted);
+        drop(w);
+    }
+
+    #[test]
+    fn wait_child_nowait_survives_sigstop_until_exit() {
+        let (_ctrl_r, ctrl_w) = cloexec_pipe().unwrap();
+        let (_out_r, out_w) = cloexec_pipe().unwrap();
+        let (_err_r, err_w) = cloexec_pipe().unwrap();
+        let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let cwd = std::env::current_dir().unwrap();
+
+        let spawned = spawn_workload_in_session(&WorkloadSpawnConfig {
+            program: OsStr::new("/bin/sleep"),
+            args: &[OsString::from("10")],
+            cwd: &cwd,
+            env: &env,
+            stdin_to_dev_null: true,
+            stdout_write: out_w.as_fd(),
+            stderr_write: err_w.as_fd(),
+            guardian_ctrl_write: ctrl_w.as_fd(),
+        })
+        .unwrap();
+        let pid = spawned.pid;
+
+        let waiter = std::thread::spawn(move || wait_child_nowait(pid));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let rpid = Pid::from_raw(pid).unwrap();
+        rustix::process::kill_process(rpid, RustixSignal::Stop).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Still running (stopped), must not have exited yet.
+        assert_eq!(reap_child_pid(pid, true).unwrap(), None);
+        sigkill_direct_child(pid).unwrap();
+
+        let status = waiter.join().unwrap().unwrap();
+        assert_eq!(status, ChildWaitStatus::Signaled(libc::SIGKILL));
+        assert_eq!(
+            reap_child_pid(pid, false).unwrap(),
+            Some(ChildWaitStatus::Signaled(libc::SIGKILL))
+        );
     }
 }

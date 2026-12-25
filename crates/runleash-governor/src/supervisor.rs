@@ -27,7 +27,7 @@ use runleash_core::limits::{
     next_sample_interval,
 };
 use runleash_core::reap::{
-    LINGERING_WAIT, ReapAction, ReapState, next_reap_step, plan_signal_targets,
+    LINGERING_WAIT, ReapAction, ReapStage, ReapState, next_reap_step, plan_signal_targets,
 };
 use runleash_core::reason::{
     CheckReason, CheckVerdict, RunOutcome, RunReason, RunWarning, exit_code,
@@ -82,6 +82,12 @@ const DEFAULT_GUARDIAN_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Interval between Rule 4 `RUNLEASH_RUN_ID` marker scans (section 4.5: 1 s).
 const MARKER_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum interval between periodic `memory` snapshots persisted to `run.json` (section 3.3.9).
+const RUN_JSON_MEMORY_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum bounded extra reap passes when post-reap Rule 4 scan discovers newly visible escapees.
+const MAX_EXTRA_ESCAPEE_PASSES: usize = 4;
 
 /// Minimum interval between repeated queue waiting progress lines (section 3.3.3: 60 s).
 const WAIT_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
@@ -716,6 +722,12 @@ fn run_supervisor_with_probes(
         push_warning_unique(&mut warnings, RunWarning::TmpInMemory);
     }
 
+    let output_mode = if req.json_output {
+        OutputMode::Log
+    } else {
+        req.config.run.output
+    };
+    let write_to_log = matches!(output_mode, OutputMode::Log | OutputMode::Both);
     let log_path = run_dir.join("output.log");
     let (log_path_lossy, log_path_b64) = encode_json_path(&log_path);
 
@@ -789,8 +801,12 @@ fn run_supervisor_with_probes(
         tracked: Vec::new(),
         memory: None,
         disk_min_free_bytes: None,
-        log_path: Some(log_path_lossy.clone()),
-        log_path_b64: log_path_b64.clone(),
+        log_path: write_to_log.then(|| log_path_lossy.clone()),
+        log_path_b64: if write_to_log {
+            log_path_b64.clone()
+        } else {
+            None
+        },
         log_bytes: 0,
         log_truncated: false,
         warnings: warnings.clone(),
@@ -918,7 +934,33 @@ fn run_supervisor_with_probes(
     // Wait up to 5 seconds for 1 readiness byte from guardian.
     match wait_for_guardian_ready(ready_read.as_fd(), GUARDIAN_READY_TIMEOUT, &mut signal_pipe) {
         Ok(()) => {}
-        Err(err) => {
+        Err(GuardianReadyError::Cancelled(sig)) => {
+            let _ = sigkill_direct_child(guardian_pid);
+            let _ = reap_child_pid(guardian_pid, false);
+            drop(ctrl_write);
+            drop(ready_read);
+            drop(stdout_write);
+            drop(stderr_write);
+            drop(stdout_read);
+            drop(stderr_read);
+            let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
+            remove_reserve(&run_dir);
+            drop(run_lock);
+            let _ = fs::remove_dir_all(&run_dir);
+            drop(slot_lease);
+            return Ok(finish_not_started(
+                &req,
+                run_id,
+                receipt_command,
+                RunReason::Cancelled,
+                exit_code::from_signal(sig),
+                queued_at,
+                queue_ms,
+                limits_doc,
+                warnings,
+            ));
+        }
+        Err(GuardianReadyError::Failed(err)) => {
             let _ = sigkill_direct_child(guardian_pid);
             let _ = reap_child_pid(guardian_pid, false);
             drop(ctrl_write);
@@ -1023,16 +1065,21 @@ fn run_supervisor_with_probes(
         Err(SpawnError::Exec {
             exit_code: spawn_exit,
             source,
+            pid: failed_pid,
             ..
         }) => {
-            // Section 3.3.9 & 4.6: Tell guardian SPAWN_FAILED, wait for guardian exit,
-            // remove tmpdir and run_dir, return `not_started` `SPAWN_FAILED` (127 or 126).
+            // Section 3.3.9, 4.6, and R3: Tell guardian SPAWN_FAILED, close ctrl_write, and
+            // wait for guardian exit BEFORE reaping `failed_pid` so the OS cannot reuse the
+            // PID while `LEADER <pid>` may still be in flight.
             let _ = write_fd(
                 ctrl_write.as_fd(),
                 ControlFrame::SpawnFailed.encode().as_bytes(),
             );
             drop(ctrl_write);
             wait_or_kill_guardian(guardian_pid, guardian_shutdown_wait());
+            if let Some(child_pid) = failed_pid {
+                let _ = reap_child_pid(child_pid, false);
+            }
             drop(stdout_read);
             drop(stderr_read);
             let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
@@ -1059,13 +1106,20 @@ fn run_supervisor_with_probes(
                 warnings,
             ));
         }
-        Err(SpawnError::Setup(err)) => {
+        Err(SpawnError::Setup {
+            source: err,
+            pid: failed_pid,
+        }) => {
+            // Keep any forked child reserved as a zombie until guardian exits (R3).
             let _ = write_fd(
                 ctrl_write.as_fd(),
                 ControlFrame::SpawnFailed.encode().as_bytes(),
             );
             drop(ctrl_write);
             wait_or_kill_guardian(guardian_pid, guardian_shutdown_wait());
+            if let Some(child_pid) = failed_pid {
+                let _ = reap_child_pid(child_pid, false);
+            }
             drop(stdout_read);
             drop(stderr_read);
             return Ok(abort_setup_after_run_dir(
@@ -1151,8 +1205,9 @@ fn run_supervisor_with_probes(
     let guardian_watch_thread = thread::Builder::new()
         .name("runleash-guard-wait".to_owned())
         .spawn(move || {
-            let _ = wait_child_nowait(guardian_pid);
-            let _ = event_tx_guard.send(SupervisorEvent::GuardianExited);
+            if wait_child_nowait(guardian_pid).is_ok() {
+                let _ = event_tx_guard.send(SupervisorEvent::GuardianExited);
+            }
         })
         .ok();
 
@@ -1180,11 +1235,6 @@ fn run_supervisor_with_probes(
         })
         .ok();
 
-    let output_mode = if req.json_output {
-        OutputMode::Log
-    } else {
-        req.config.run.output
-    };
     let relay_handle = start_relays(
         stdout_read,
         stderr_read,
@@ -1235,6 +1285,7 @@ fn run_supervisor_with_probes(
     let mut last_marker_scan = Instant::now()
         .checked_sub(MARKER_SCAN_INTERVAL)
         .unwrap_or_else(Instant::now);
+    let mut last_memory_persist: Option<Instant> = None;
     let mut disk_min_free_bytes: Option<u64> = None;
 
     let mut leader_exit: Option<ChildWaitStatus> = None;
@@ -1260,11 +1311,11 @@ fn run_supervisor_with_probes(
                     leader_exit = Some(status);
                 }
                 SupervisorEvent::GuardianExited => {
-                    if !guardian_reaped {
-                        let _ = reap_child_pid(guardian_pid, true);
+                    if !guardian_reaped && matches!(reap_child_pid(guardian_pid, true), Ok(Some(_)))
+                    {
                         guardian_reaped = true;
+                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
                     }
-                    push_warning_unique(&mut warnings, RunWarning::GuardianLost);
                 }
                 SupervisorEvent::GuardianLost => {
                     push_warning_unique(&mut warnings, RunWarning::GuardianLost);
@@ -1305,11 +1356,12 @@ fn run_supervisor_with_probes(
                         break;
                     }
                     SupervisorEvent::GuardianExited => {
-                        if !guardian_reaped {
-                            let _ = reap_child_pid(guardian_pid, true);
+                        if !guardian_reaped
+                            && matches!(reap_child_pid(guardian_pid, true), Ok(Some(_)))
+                        {
                             guardian_reaped = true;
+                            push_warning_unique(&mut warnings, RunWarning::GuardianLost);
                         }
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
                         continue;
                     }
                     SupervisorEvent::GuardianLost => {
@@ -1375,8 +1427,22 @@ fn run_supervisor_with_probes(
                     persisted.tracked.push(id);
                 }
             }
+            if full_samples > 0 {
+                persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
+                    peak_enforced_bytes,
+                    peak_sum_bytes,
+                    peak_process_bytes,
+                    samples: full_samples,
+                    probe: probe_name.clone(),
+                    degraded: memory_degraded,
+                    top_at_peak: top_at_peak.clone(),
+                }));
+            }
+            persisted.disk_min_free_bytes = disk_min_free_bytes;
             persisted.warnings = warnings.clone();
-            let _ = persisted.write_to_dir(&run_dir);
+            if persisted.write_to_dir(&run_dir).is_ok() && full_samples > 0 {
+                last_memory_persist = Some(Instant::now());
+            }
         }
 
         #[cfg(feature = "test-hooks")]
@@ -1453,6 +1519,7 @@ fn run_supervisor_with_probes(
             let full_start = Instant::now();
             let mut per_proc: Vec<ProcessMemoryEntry> =
                 Vec::with_capacity(update.live_non_zombie.len());
+            let mut is_new_proc_peak = false;
 
             for proc in &update.live_non_zombie {
                 if proc.id.start.is_none() {
@@ -1474,6 +1541,9 @@ fn run_supervisor_with_probes(
                             }
                         }
                         let proc_peak = sample.lifetime_peak.unwrap_or(sample.physical_now);
+                        if peak_process_bytes.is_none_or(|cur| proc_peak > cur) {
+                            is_new_proc_peak = true;
+                        }
                         peak_process_bytes =
                             Some(peak_process_bytes.map_or(proc_peak, |cur| cur.max(proc_peak)));
                         per_proc.push(ProcessMemoryEntry {
@@ -1506,25 +1576,56 @@ fn run_supervisor_with_probes(
                 last_full_estimate = est_sum;
             }
 
-            full_samples = full_samples.saturating_add(1);
-            let enforced = sum_now.max(peak_one.unwrap_or(0));
+            // Section 3.3.9: Only record a sample and peaks when at least one live process
+            // was actually sampled so instant-exit workloads produce `samples == 0` and
+            // `null` peaks.
+            if !per_proc.is_empty() {
+                full_samples = full_samples.saturating_add(1);
+                let enforced = sum_now.max(peak_one.unwrap_or(0));
 
-            let is_new_enforced_peak = peak_enforced_bytes.is_none_or(|prev| enforced > prev);
-            peak_enforced_bytes =
-                Some(peak_enforced_bytes.map_or(enforced, |prev| prev.max(enforced)));
-            peak_sum_bytes = Some(peak_sum_bytes.map_or(sum_now, |prev| prev.max(sum_now)));
+                let is_new_enforced_peak = peak_enforced_bytes.is_none_or(|prev| enforced > prev);
+                let is_new_sum_peak = peak_sum_bytes.is_none_or(|prev| sum_now > prev);
+                peak_enforced_bytes =
+                    Some(peak_enforced_bytes.map_or(enforced, |prev| prev.max(enforced)));
+                peak_sum_bytes = Some(peak_sum_bytes.map_or(sum_now, |prev| prev.max(sum_now)));
 
-            if is_new_enforced_peak {
-                per_proc.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.pid.cmp(&b.pid)));
-                per_proc.truncate(TOP_AT_PEAK_COUNT);
-                top_at_peak = per_proc;
+                if is_new_enforced_peak {
+                    per_proc.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.pid.cmp(&b.pid)));
+                    per_proc.truncate(TOP_AT_PEAK_COUNT);
+                    top_at_peak = per_proc;
+                }
+
+                prev_full_reading = curr_full_reading;
+                curr_full_reading = Some(FullMemoryReading {
+                    elapsed,
+                    sum_now_bytes: sum_now,
+                });
+
+                // Section 3.3.9: Periodically persist observed memory stats into `run.json`
+                // (on peak updates or every 1 s) so a mid-run supervisor SIGKILL still
+                // records real memory stats in the guardian's `supervisor_lost` receipt.
+                let should_persist = is_new_enforced_peak
+                    || is_new_sum_peak
+                    || is_new_proc_peak
+                    || last_memory_persist
+                        .is_none_or(|t| t.elapsed() >= RUN_JSON_MEMORY_PERSIST_INTERVAL);
+                if should_persist {
+                    persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
+                        peak_enforced_bytes,
+                        peak_sum_bytes,
+                        peak_process_bytes,
+                        samples: full_samples,
+                        probe: probe_name.clone(),
+                        degraded: memory_degraded,
+                        top_at_peak: top_at_peak.clone(),
+                    }));
+                    persisted.disk_min_free_bytes = disk_min_free_bytes;
+                    persisted.warnings = warnings.clone();
+                    if persisted.write_to_dir(&run_dir).is_ok() {
+                        last_memory_persist = Some(Instant::now());
+                    }
+                }
             }
-
-            prev_full_reading = curr_full_reading;
-            curr_full_reading = Some(FullMemoryReading {
-                elapsed,
-                sum_now_bytes: sum_now,
-            });
         }
 
         // Only evaluate memory cap against full readings (never cheap estimates, section 3.3.7).
@@ -1620,11 +1721,12 @@ fn run_supervisor_with_probes(
                         break;
                     }
                     Ok(SupervisorEvent::GuardianExited) => {
-                        if !guardian_reaped {
-                            let _ = reap_child_pid(guardian_pid, true);
+                        if !guardian_reaped
+                            && matches!(reap_child_pid(guardian_pid, true), Ok(Some(_)))
+                        {
                             guardian_reaped = true;
+                            push_warning_unique(&mut warnings, RunWarning::GuardianLost);
                         }
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
                     }
                     Ok(SupervisorEvent::GuardianLost) => {
                         push_warning_unique(&mut warnings, RunWarning::GuardianLost);
@@ -1668,166 +1770,34 @@ fn run_supervisor_with_probes(
 
     if need_reap {
         let immediate_kill = second_cancel || limit_hit.is_some_and(|r| r.immediate_kill);
-        let mut reap_state = ReapState::new(
-            req.config.run.grace.interrupt,
-            req.config.run.grace.terminate,
-            req.config.run.grace.kill,
+        let reap_cfg = ReapLoopConfig {
+            run_id: &run_id,
+            supervisor_pid,
+            leader_pid,
+            guardian_pid,
+            preexisting_children: &preexisting_children,
+            excluded_pids: &excluded_pids,
+            interrupt_grace: req.config.run.grace.interrupt,
+            terminate_grace: req.config.run.grace.terminate,
+            kill_grace: req.config.run.grace.kill,
             immediate_kill,
+        };
+        let mut reap_out = ReapLoopState {
+            first_cancel_sig: &mut first_cancel_sig,
+            leader_exit: &mut leader_exit,
+            guardian_reaped: &mut guardian_reaped,
+            warnings: &mut warnings,
+            signals_sent: &mut signals_sent,
+            survivor_entries: &mut survivor_entries,
+        };
+        run_supervisor_reap_loop(
+            table,
+            control,
+            &mut tree,
+            &event_rx,
+            &reap_cfg,
+            &mut reap_out,
         );
-        let reap_origin = Instant::now();
-        let mut first_reap_scan = true;
-
-        loop {
-            // Drain any pending signals (a second cancel signal escalates immediately to SIGKILL!).
-            while let Ok(ev) = event_rx.try_recv() {
-                match ev {
-                    SupervisorEvent::CancelSignal(sig) => {
-                        if first_cancel_sig.is_none() {
-                            first_cancel_sig = Some(sig);
-                        } else {
-                            reap_state.escalate_to_kill();
-                        }
-                    }
-                    SupervisorEvent::LeaderExited(status) => {
-                        leader_exit = Some(status);
-                    }
-                    SupervisorEvent::GuardianExited => {
-                        if !guardian_reaped {
-                            let _ = reap_child_pid(guardian_pid, true);
-                            guardian_reaped = true;
-                        }
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
-                    }
-                    SupervisorEvent::GuardianLost => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
-                    }
-                    SupervisorEvent::GuardianStalled => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
-                    }
-                    SupervisorEvent::LogCapReached => {}
-                }
-            }
-
-            let live_non_zombie = scan_live_non_zombie(
-                table,
-                &mut tree,
-                &run_id,
-                supervisor_pid,
-                &preexisting_children,
-                &excluded_pids,
-                first_reap_scan,
-            );
-            first_reap_scan = false;
-
-            let alive_ids: Vec<ProcId> = live_non_zombie.iter().map(|p| p.id).collect();
-            let now = reap_origin.elapsed();
-
-            match next_reap_step(&reap_state, &alive_ids, now) {
-                ReapAction::Finished => {
-                    // Section 4.5: Run Rule 4 marker scan once after reap to ensure no
-                    // escaped process was missed.
-                    let post_check = scan_live_non_zombie(
-                        table,
-                        &mut tree,
-                        &run_id,
-                        supervisor_pid,
-                        &preexisting_children,
-                        &excluded_pids,
-                        true,
-                    );
-                    if post_check.is_empty() {
-                        break;
-                    }
-                    // Found a newly visible escapee; continue reaping it.
-                    continue;
-                }
-                ReapAction::Wait(dur) => match event_rx.recv_timeout(dur) {
-                    Ok(SupervisorEvent::CancelSignal(sig)) => {
-                        if first_cancel_sig.is_none() {
-                            first_cancel_sig = Some(sig);
-                        } else {
-                            reap_state.escalate_to_kill();
-                        }
-                    }
-                    Ok(SupervisorEvent::LeaderExited(status)) => {
-                        leader_exit = Some(status);
-                    }
-                    Ok(SupervisorEvent::GuardianExited) => {
-                        if !guardian_reaped {
-                            let _ = reap_child_pid(guardian_pid, true);
-                            guardian_reaped = true;
-                        }
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
-                    }
-                    Ok(SupervisorEvent::GuardianLost) => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianLost);
-                    }
-                    Ok(SupervisorEvent::GuardianStalled) => {
-                        push_warning_unique(&mut warnings, RunWarning::GuardianStalled);
-                    }
-                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {}
-                },
-                ReapAction::SendSignal {
-                    signal,
-                    follow_with_cont,
-                    stop_before_kill,
-                } => {
-                    let targets = plan_signal_targets(
-                        &live_non_zombie,
-                        Some(leader_pid),
-                        true,
-                        &excluded_pids,
-                    );
-
-                    if stop_before_kill {
-                        record_signal_once(&mut signals_sent, Signal::Stop);
-                        dispatch_signal_targets(control, &targets, Signal::Stop, &excluded_pids);
-                        let fresh = scan_live_non_zombie(
-                            table,
-                            &mut tree,
-                            &run_id,
-                            supervisor_pid,
-                            &preexisting_children,
-                            &excluded_pids,
-                            true,
-                        );
-                        let fresh_targets =
-                            plan_signal_targets(&fresh, Some(leader_pid), true, &excluded_pids);
-                        record_signal_once(&mut signals_sent, Signal::Kill);
-                        dispatch_signal_targets(
-                            control,
-                            &fresh_targets,
-                            Signal::Kill,
-                            &excluded_pids,
-                        );
-                    } else {
-                        record_signal_once(&mut signals_sent, signal);
-                        dispatch_signal_targets(control, &targets, signal, &excluded_pids);
-                        if follow_with_cont {
-                            record_signal_once(&mut signals_sent, Signal::Continue);
-                            dispatch_signal_targets(
-                                control,
-                                &targets,
-                                Signal::Continue,
-                                &excluded_pids,
-                            );
-                        }
-                    }
-                    reap_state.record_signal_sent(signal, now);
-                }
-                ReapAction::Incomplete { .. } => {
-                    for p in &live_non_zombie {
-                        survivor_entries.push(ReapProcessEntry {
-                            pid: p.id.pid,
-                            name: p.name.to_string_lossy().into_owned(),
-                            status: None,
-                        });
-                    }
-                    break;
-                }
-            }
-        }
     }
 
     // Collect the leader's zombie now that the process group is empty (section 5.2).
@@ -1856,12 +1826,17 @@ fn run_supervisor_with_probes(
         .map(|h| h.drain_and_finish(POST_REAP_DRAIN_LIMIT))
         .unwrap_or_default();
 
-    // Fault-injection point: swap tmpdir with a new directory and self-SIGKILL before cleanup.
+    // Fault-injection point: swap tmpdir with a new directory (different inode) and
+    // self-SIGKILL before cleanup. Create the sibling BEFORE removing `run_tmp.path` so
+    // Linux ext4/tmpfs cannot immediately reuse the freed inode.
     #[cfg(feature = "test-hooks")]
     if std::env::var("RUNLEASH_TEST_FAULT").as_deref() == Ok("replace_tmpdir_then_kill") {
-        let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
-        let _ = fs::create_dir(&run_tmp.path);
-        let _ = fs::write(run_tmp.path.join("sentinel.txt"), b"keep-me\n");
+        let sibling = run_tmp.path.with_extension("replacement");
+        if fs::create_dir(&sibling).is_ok() {
+            let _ = fs::write(sibling.join("sentinel.txt"), b"keep-me\n");
+            let _ = remove_run_tmp_dir(&UnixSafeFs, &run_tmp.path, run_tmp.id);
+            let _ = fs::rename(&sibling, &run_tmp.path);
+        }
         let _ = sigkill_direct_child(supervisor_pid);
     }
 
@@ -1966,11 +1941,15 @@ fn run_supervisor_with_probes(
         top_at_peak,
     });
     let disk_doc = disk_min_free_bytes.map(|min_free_bytes| DiskReceipt { min_free_bytes });
-    let log_doc = LogReceipt {
-        path: log_path_lossy,
-        path_b64: log_path_b64,
-        bytes: relay_summary.bytes_written,
-        truncated: relay_summary.truncated,
+    let log_doc = if write_to_log {
+        Some(LogReceipt {
+            path: log_path_lossy,
+            path_b64: log_path_b64,
+            bytes: relay_summary.bytes_written,
+            truncated: relay_summary.truncated,
+        })
+    } else {
+        None
     };
     let reap_doc = ReapReceipt {
         signals: signals_sent,
@@ -2002,7 +1981,7 @@ fn run_supervisor_with_probes(
         limits: limits_doc,
         memory: Some(memory_doc),
         disk: disk_doc,
-        log: Some(log_doc),
+        log: log_doc,
         reap: Some(reap_doc),
         warnings,
     };
@@ -2096,6 +2075,224 @@ fn run_supervisor_with_probes(
     })
 }
 
+struct ReapLoopConfig<'a> {
+    run_id: &'a str,
+    supervisor_pid: i32,
+    leader_pid: i32,
+    guardian_pid: i32,
+    preexisting_children: &'a HashSet<ProcId>,
+    excluded_pids: &'a HashSet<i32>,
+    interrupt_grace: Duration,
+    terminate_grace: Duration,
+    kill_grace: Duration,
+    immediate_kill: bool,
+}
+
+struct ReapLoopState<'a> {
+    first_cancel_sig: &'a mut Option<i32>,
+    leader_exit: &'a mut Option<ChildWaitStatus>,
+    guardian_reaped: &'a mut bool,
+    warnings: &'a mut Vec<RunWarning>,
+    signals_sent: &'a mut Vec<Signal>,
+    survivor_entries: &'a mut Vec<ReapProcessEntry>,
+}
+
+fn run_supervisor_reap_loop(
+    table: &dyn ProcessTable,
+    control: &dyn ProcessControl,
+    tree: &mut TrackedTree,
+    event_rx: &mpsc::Receiver<SupervisorEvent>,
+    cfg: &ReapLoopConfig<'_>,
+    state: &mut ReapLoopState<'_>,
+) {
+    let mut reap_state = ReapState::new(
+        cfg.interrupt_grace,
+        cfg.terminate_grace,
+        cfg.kill_grace,
+        cfg.immediate_kill,
+    );
+    let mut reap_origin = Instant::now();
+    let mut first_reap_scan = true;
+    let mut extra_escapee_passes: usize = 0;
+
+    loop {
+        // Drain any pending signals (a second cancel signal escalates immediately to SIGKILL!).
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                SupervisorEvent::CancelSignal(sig) => {
+                    if state.first_cancel_sig.is_none() {
+                        *state.first_cancel_sig = Some(sig);
+                    } else {
+                        reap_state.escalate_to_kill();
+                    }
+                }
+                SupervisorEvent::LeaderExited(status) => {
+                    *state.leader_exit = Some(status);
+                }
+                SupervisorEvent::GuardianExited => {
+                    if !*state.guardian_reaped
+                        && matches!(reap_child_pid(cfg.guardian_pid, true), Ok(Some(_)))
+                    {
+                        *state.guardian_reaped = true;
+                        push_warning_unique(state.warnings, RunWarning::GuardianLost);
+                    }
+                }
+                SupervisorEvent::GuardianLost => {
+                    push_warning_unique(state.warnings, RunWarning::GuardianLost);
+                }
+                SupervisorEvent::GuardianStalled => {
+                    push_warning_unique(state.warnings, RunWarning::GuardianStalled);
+                }
+                SupervisorEvent::LogCapReached => {}
+            }
+        }
+
+        let live_non_zombie = scan_live_non_zombie(
+            table,
+            tree,
+            cfg.run_id,
+            cfg.supervisor_pid,
+            cfg.preexisting_children,
+            cfg.excluded_pids,
+            first_reap_scan,
+        );
+        first_reap_scan = false;
+
+        let alive_ids: Vec<ProcId> = live_non_zombie.iter().map(|p| p.id).collect();
+        let now = reap_origin.elapsed();
+
+        match next_reap_step(&reap_state, &alive_ids, now) {
+            ReapAction::Finished => {
+                // Section 4.5: Run Rule 4 marker scan once after reap to ensure no
+                // escaped process was missed.
+                let post_check = scan_live_non_zombie(
+                    table,
+                    tree,
+                    cfg.run_id,
+                    cfg.supervisor_pid,
+                    cfg.preexisting_children,
+                    cfg.excluded_pids,
+                    true,
+                );
+                if post_check.is_empty() {
+                    break;
+                }
+                // Found newly visible escapees: reset reap_state for a bounded number of
+                // extra passes so they are actually signalled and reaped rather than
+                // immediately falling out of an expired Kill stage unsignalled.
+                if extra_escapee_passes >= MAX_EXTRA_ESCAPEE_PASSES {
+                    for p in &post_check {
+                        state.survivor_entries.push(ReapProcessEntry {
+                            pid: p.id.pid,
+                            name: p.name.to_string_lossy().into_owned(),
+                            status: None,
+                        });
+                    }
+                    break;
+                }
+                extra_escapee_passes += 1;
+                let next_immediate_kill =
+                    reap_state.stage == ReapStage::Kill || reap_state.immediate_kill;
+                reap_state = ReapState::new(
+                    cfg.interrupt_grace,
+                    cfg.terminate_grace,
+                    cfg.kill_grace,
+                    next_immediate_kill,
+                );
+                reap_origin = Instant::now();
+                first_reap_scan = true;
+                continue;
+            }
+            ReapAction::Wait(dur) => match event_rx.recv_timeout(dur) {
+                Ok(SupervisorEvent::CancelSignal(sig)) => {
+                    if state.first_cancel_sig.is_none() {
+                        *state.first_cancel_sig = Some(sig);
+                    } else {
+                        reap_state.escalate_to_kill();
+                    }
+                }
+                Ok(SupervisorEvent::LeaderExited(status)) => {
+                    *state.leader_exit = Some(status);
+                }
+                Ok(SupervisorEvent::GuardianExited) => {
+                    if !*state.guardian_reaped
+                        && matches!(reap_child_pid(cfg.guardian_pid, true), Ok(Some(_)))
+                    {
+                        *state.guardian_reaped = true;
+                        push_warning_unique(state.warnings, RunWarning::GuardianLost);
+                    }
+                }
+                Ok(SupervisorEvent::GuardianLost) => {
+                    push_warning_unique(state.warnings, RunWarning::GuardianLost);
+                }
+                Ok(SupervisorEvent::GuardianStalled) => {
+                    push_warning_unique(state.warnings, RunWarning::GuardianStalled);
+                }
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            },
+            ReapAction::SendSignal {
+                signal,
+                follow_with_cont,
+                stop_before_kill,
+            } => {
+                let targets = plan_signal_targets(
+                    &live_non_zombie,
+                    Some(cfg.leader_pid),
+                    true,
+                    cfg.excluded_pids,
+                );
+
+                if stop_before_kill {
+                    record_signal_once(state.signals_sent, Signal::Stop);
+                    dispatch_signal_targets(control, &targets, Signal::Stop, cfg.excluded_pids);
+                    let fresh = scan_live_non_zombie(
+                        table,
+                        tree,
+                        cfg.run_id,
+                        cfg.supervisor_pid,
+                        cfg.preexisting_children,
+                        cfg.excluded_pids,
+                        true,
+                    );
+                    let fresh_targets =
+                        plan_signal_targets(&fresh, Some(cfg.leader_pid), true, cfg.excluded_pids);
+                    record_signal_once(state.signals_sent, Signal::Kill);
+                    dispatch_signal_targets(
+                        control,
+                        &fresh_targets,
+                        Signal::Kill,
+                        cfg.excluded_pids,
+                    );
+                } else {
+                    record_signal_once(state.signals_sent, signal);
+                    dispatch_signal_targets(control, &targets, signal, cfg.excluded_pids);
+                    if follow_with_cont {
+                        record_signal_once(state.signals_sent, Signal::Continue);
+                        dispatch_signal_targets(
+                            control,
+                            &targets,
+                            Signal::Continue,
+                            cfg.excluded_pids,
+                        );
+                    }
+                }
+                reap_state.record_signal_sent(signal, now);
+            }
+            ReapAction::Incomplete { .. } => {
+                for p in &live_non_zombie {
+                    state.survivor_entries.push(ReapProcessEntry {
+                        pid: p.id.pid,
+                        name: p.name.to_string_lossy().into_owned(),
+                        status: None,
+                    });
+                }
+                break;
+            }
+        }
+    }
+}
+
 fn guardian_stall_threshold() -> Duration {
     #[cfg(feature = "test-hooks")]
     if let Ok(ms_str) = std::env::var("RUNLEASH_TEST_STALL_THRESHOLD_MS") {
@@ -2116,39 +2313,41 @@ fn guardian_shutdown_wait() -> Duration {
     DEFAULT_GUARDIAN_SHUTDOWN_WAIT
 }
 
+enum GuardianReadyError {
+    Cancelled(i32),
+    Failed(io::Error),
+}
+
 fn wait_for_guardian_ready(
     ready_read: std::os::fd::BorrowedFd<'_>,
     timeout: Duration,
     signal_pipe: &mut SignalPipe,
-) -> io::Result<()> {
+) -> Result<(), GuardianReadyError> {
     let deadline = Instant::now() + timeout;
     loop {
-        if signal_pipe.try_recv().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "cancelled while waiting for guardian readiness",
-            ));
+        if let Some(sig) = signal_pipe.try_recv() {
+            return Err(GuardianReadyError::Cancelled(sig));
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(io::Error::new(
+            return Err(GuardianReadyError::Failed(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "guardian did not signal readiness within 5s",
-            ));
+            )));
         }
         let rem_ms = deadline.saturating_duration_since(now).as_millis();
         let slice = i32::try_from(rem_ms).unwrap_or(50).clamp(1, 50);
-        let status = poll_readable(ready_read, slice)?;
+        let status = poll_readable(ready_read, slice).map_err(GuardianReadyError::Failed)?;
         if status.ready || status.hup || status.err {
             let mut byte = [0u8; 1];
-            let n = read_fd(ready_read, &mut byte)?;
+            let n = read_fd(ready_read, &mut byte).map_err(GuardianReadyError::Failed)?;
             if n == 1 {
                 return Ok(());
             }
-            return Err(io::Error::new(
+            return Err(GuardianReadyError::Failed(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "guardian closed ready pipe before signalling ready",
-            ));
+            )));
         }
     }
 }
@@ -2454,5 +2653,272 @@ fn is_system_pressure_critical(system: &dyn SystemProbe) -> bool {
 fn record_signal_once(signals: &mut Vec<Signal>, sig: Signal) {
     if !signals.contains(&sig) {
         signals.push(sig);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runleash_core::traits::{CommandLine, RunMarker};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type RecordedSignal = (Option<i32>, Option<ProcId>, Signal);
+
+    struct FakeEscapeeOs {
+        run_id: OsString,
+        procs: Mutex<Vec<ProcInfo>>,
+        /// Queued escapees revealed one at a time once `procs` becomes empty (after a reap pass).
+        pending_escapees: Mutex<VecDeque<ProcInfo>>,
+        /// Signals recorded as `(pgid, individual_id, signal)`.
+        signals: Mutex<Vec<RecordedSignal>>,
+        /// Number of `snapshot()` calls observed.
+        snapshot_calls: AtomicUsize,
+    }
+
+    impl FakeEscapeeOs {
+        fn new(run_id: &str, initial: Vec<ProcInfo>, escapees: Vec<ProcInfo>) -> Self {
+            Self {
+                run_id: OsString::from(run_id),
+                procs: Mutex::new(initial),
+                pending_escapees: Mutex::new(VecDeque::from(escapees)),
+                signals: Mutex::new(Vec::new()),
+                snapshot_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ProcessTable for FakeEscapeeOs {
+        fn snapshot(&self) -> io::Result<Vec<ProcInfo>> {
+            let call = self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            let mut procs = self.procs.lock().unwrap();
+            // Once the first pass finishes and its empty scan triggers `post_check`, reveal the
+            // next escaped process on that `post_check` scan (which happens right after an empty
+            // scan when `procs.is_empty()`).
+            if procs.is_empty() && call > 0 {
+                // Only reveal on every second empty scan so `ReapAction::Finished` triggers
+                // on the first empty scan, and `post_check` immediately sees the escapee.
+                let mut pending = self.pending_escapees.lock().unwrap();
+                if let Some(next_esc) = pending.front() {
+                    if next_esc.ppid == -1 {
+                        // Sentinel meaning: already staged on the prior empty scan; reveal now!
+                        let mut revealed = pending.pop_front().unwrap();
+                        revealed.ppid = 1;
+                        procs.push(revealed);
+                    } else {
+                        // Mark ready for the very next snapshot (the post_check scan).
+                        pending.front_mut().unwrap().ppid = -1;
+                    }
+                }
+            }
+            Ok(procs.clone())
+        }
+
+        fn lookup(&self, pid: i32) -> Result<ProcInfo, ProbeError> {
+            self.procs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.id.pid == pid)
+                .cloned()
+                .ok_or(ProbeError::Gone)
+        }
+
+        fn run_marker(&self, id: ProcId) -> RunMarker {
+            let procs = self.procs.lock().unwrap();
+            if procs.iter().any(|p| p.id == id) {
+                RunMarker::Value(self.run_id.clone())
+            } else {
+                RunMarker::Unreadable
+            }
+        }
+
+        fn holds_pipe(&self, _id: ProcId, _pipes: &[PipeId]) -> Result<bool, ProbeError> {
+            Ok(false)
+        }
+
+        fn command(&self, _id: ProcId) -> Option<CommandLine> {
+            None
+        }
+    }
+
+    impl ProcessControl for FakeEscapeeOs {
+        fn signal_group(&self, pgid: i32, signal: Signal) -> io::Result<()> {
+            self.signals
+                .lock()
+                .unwrap()
+                .push((Some(pgid), None, signal));
+            if signal == Signal::Kill {
+                self.procs.lock().unwrap().retain(|p| p.pgid != pgid);
+            }
+            Ok(())
+        }
+
+        fn signal_process(&self, id: ProcId, signal: Signal) -> Result<(), ProbeError> {
+            self.signals.lock().unwrap().push((None, Some(id), signal));
+            if signal == Signal::Kill {
+                self.procs.lock().unwrap().retain(|p| p.id != id);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reap_loop_signals_post_reap_rule4_escapee_discovered_after_kill_stage() {
+        let leader = ProcId {
+            pid: 500,
+            start: Some(1000),
+        };
+        let escapee = ProcId {
+            pid: 900,
+            start: Some(2000),
+        };
+        let os = FakeEscapeeOs::new(
+            "RUN-TEST-1",
+            vec![ProcInfo {
+                id: leader,
+                ppid: 100,
+                pgid: 500,
+                sid: 500,
+                uid: 1000,
+                name: OsString::from("leader"),
+                zombie: false,
+            }],
+            vec![ProcInfo {
+                id: escapee,
+                ppid: 1,
+                pgid: 900, // Escaped into its own session/pgrp; only Rule 4 finds it!
+                sid: 900,
+                uid: 1000,
+                name: OsString::from("escapee"),
+                zombie: false,
+            }],
+        );
+
+        let mut tree = TrackedTree::new(leader);
+        let (_tx, rx) = mpsc::channel();
+        let preexisting = HashSet::new();
+        let excluded = HashSet::from([100, 101]);
+        let cfg = ReapLoopConfig {
+            run_id: "RUN-TEST-1",
+            supervisor_pid: 100,
+            leader_pid: 500,
+            guardian_pid: 101,
+            preexisting_children: &preexisting,
+            excluded_pids: &excluded,
+            interrupt_grace: Duration::from_millis(10),
+            terminate_grace: Duration::from_millis(10),
+            kill_grace: Duration::from_millis(20),
+            immediate_kill: false,
+        };
+        let mut first_cancel_sig = None;
+        let mut leader_exit = None;
+        let mut guardian_reaped = false;
+        let mut warnings = Vec::new();
+        let mut signals_sent = Vec::new();
+        let mut survivor_entries = Vec::new();
+        let mut state = ReapLoopState {
+            first_cancel_sig: &mut first_cancel_sig,
+            leader_exit: &mut leader_exit,
+            guardian_reaped: &mut guardian_reaped,
+            warnings: &mut warnings,
+            signals_sent: &mut signals_sent,
+            survivor_entries: &mut survivor_entries,
+        };
+
+        run_supervisor_reap_loop(&os, &os, &mut tree, &rx, &cfg, &mut state);
+
+        assert!(
+            survivor_entries.is_empty(),
+            "post-reap escapee should be signalled and reaped, not left as survivor: {survivor_entries:?}"
+        );
+        let recorded = os.signals.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|&(_, id, sig)| id == Some(escapee) && sig == Signal::Kill),
+            "expected individual SIGKILL to post-reap escapee {escapee:?}, got: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn reap_loop_bounds_extra_post_reap_escapee_passes() {
+        let leader = ProcId {
+            pid: 500,
+            start: Some(1000),
+        };
+        let escapees: Vec<ProcInfo> = (0..(MAX_EXTRA_ESCAPEE_PASSES + 2))
+            .map(|i| {
+                let p = 900 + i32::try_from(i).unwrap();
+                ProcInfo {
+                    id: ProcId {
+                        pid: p,
+                        start: Some(2000 + u64::try_from(i).unwrap()),
+                    },
+                    ppid: 1,
+                    pgid: p,
+                    sid: p,
+                    uid: 1000,
+                    name: OsString::from(format!("esc-{i}")),
+                    zombie: false,
+                }
+            })
+            .collect();
+
+        let os = FakeEscapeeOs::new(
+            "RUN-TEST-BOUND",
+            vec![ProcInfo {
+                id: leader,
+                ppid: 100,
+                pgid: 500,
+                sid: 500,
+                uid: 1000,
+                name: OsString::from("leader"),
+                zombie: false,
+            }],
+            escapees,
+        );
+
+        let mut tree = TrackedTree::new(leader);
+        let (_tx, rx) = mpsc::channel();
+        let preexisting = HashSet::new();
+        let excluded = HashSet::from([100, 101]);
+        let cfg = ReapLoopConfig {
+            run_id: "RUN-TEST-BOUND",
+            supervisor_pid: 100,
+            leader_pid: 500,
+            guardian_pid: 101,
+            preexisting_children: &preexisting,
+            excluded_pids: &excluded,
+            interrupt_grace: Duration::from_millis(5),
+            terminate_grace: Duration::from_millis(5),
+            kill_grace: Duration::from_millis(10),
+            immediate_kill: true,
+        };
+        let mut first_cancel_sig = None;
+        let mut leader_exit = None;
+        let mut guardian_reaped = false;
+        let mut warnings = Vec::new();
+        let mut signals_sent = Vec::new();
+        let mut survivor_entries = Vec::new();
+        let mut state = ReapLoopState {
+            first_cancel_sig: &mut first_cancel_sig,
+            leader_exit: &mut leader_exit,
+            guardian_reaped: &mut guardian_reaped,
+            warnings: &mut warnings,
+            signals_sent: &mut signals_sent,
+            survivor_entries: &mut survivor_entries,
+        };
+
+        run_supervisor_reap_loop(&os, &os, &mut tree, &rx, &cfg, &mut state);
+
+        assert_eq!(
+            survivor_entries.len(),
+            1,
+            "loop must stop after MAX_EXTRA_ESCAPEE_PASSES and report remaining escapee as survivor"
+        );
+        assert_eq!(
+            survivor_entries[0].pid,
+            900 + i32::try_from(MAX_EXTRA_ESCAPEE_PASSES).unwrap()
+        );
     }
 }

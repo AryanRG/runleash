@@ -193,6 +193,7 @@ pub struct RelayHandle {
     sink: Arc<Mutex<LogSink>>,
     live_log_bytes: Arc<AtomicU64>,
     log_cap_hit: Arc<AtomicBool>,
+    drain_active: Arc<AtomicBool>,
     drain_deadline: Arc<Mutex<Option<Instant>>>,
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
@@ -219,6 +220,7 @@ impl RelayHandle {
         if let Ok(mut guard) = self.drain_deadline.lock() {
             *guard = Some(deadline);
         }
+        self.drain_active.store(true, Ordering::Release);
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
         }
@@ -275,12 +277,14 @@ pub fn start_relays(
     )));
     let live_log_bytes = Arc::new(AtomicU64::new(0));
     let log_cap_hit = Arc::new(AtomicBool::new(false));
+    let drain_active = Arc::new(AtomicBool::new(false));
     let drain_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     let stdout_thread = {
         let sink = Arc::clone(&sink);
         let live_bytes = Arc::clone(&live_log_bytes);
         let hit_flag = Arc::clone(&log_cap_hit);
+        let drain_flag = Arc::clone(&drain_active);
         let deadline = Arc::clone(&drain_deadline);
         thread::Builder::new()
             .name("runleash-stdout".to_owned())
@@ -292,6 +296,7 @@ pub fn start_relays(
                     sink,
                     live_bytes,
                     hit_flag,
+                    drain_flag,
                     deadline,
                 );
             })?
@@ -301,6 +306,7 @@ pub fn start_relays(
         let sink = Arc::clone(&sink);
         let live_bytes = Arc::clone(&live_log_bytes);
         let hit_flag = Arc::clone(&log_cap_hit);
+        let drain_flag = Arc::clone(&drain_active);
         let deadline = Arc::clone(&drain_deadline);
         thread::Builder::new()
             .name("runleash-stderr".to_owned())
@@ -312,6 +318,7 @@ pub fn start_relays(
                     sink,
                     live_bytes,
                     hit_flag,
+                    drain_flag,
                     deadline,
                 );
             })?
@@ -321,12 +328,14 @@ pub fn start_relays(
         sink,
         live_log_bytes,
         log_cap_hit,
+        drain_active,
         drain_deadline,
         stdout_thread: Some(stdout_thread),
         stderr_thread: Some(stderr_thread),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay_loop(
     pipe_read: OwnedFd,
     stream: CallerStream,
@@ -334,12 +343,16 @@ fn relay_loop(
     sink: Arc<Mutex<LogSink>>,
     live_bytes: Arc<AtomicU64>,
     hit_flag: Arc<AtomicBool>,
+    drain_active: Arc<AtomicBool>,
     drain_deadline: Arc<Mutex<Option<Instant>>>,
 ) {
     let mut buf = [0u8; RELAY_CHUNK_BYTES];
+    let mut deadline_opt: Option<Instant> = None;
 
     loop {
-        let deadline_opt = drain_deadline.lock().ok().and_then(|g| *g);
+        if deadline_opt.is_none() && drain_active.load(Ordering::Acquire) {
+            deadline_opt = drain_deadline.lock().ok().and_then(|g| *g);
+        }
         let poll_ms = match deadline_opt {
             Some(dl) => {
                 let now = Instant::now();
@@ -364,6 +377,15 @@ fn relay_loop(
         }
 
         loop {
+            // Section 5.2: enforce the 2 s drain bound even if a surviving child
+            // (`REAP_INCOMPLETE`) continuously floods the pipe without hitting WouldBlock.
+            if deadline_opt.is_none() && drain_active.load(Ordering::Acquire) {
+                deadline_opt = drain_deadline.lock().ok().and_then(|g| *g);
+            }
+            if deadline_opt.is_some_and(|dl| Instant::now() >= dl) {
+                return;
+            }
+
             match read_fd(pipe_read.as_fd(), &mut buf) {
                 Ok(0) => {
                     // Clean EOF on workload pipe.
@@ -532,6 +554,51 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "relay drain blocked despite bounded deadline"
+        );
+    }
+
+    #[test]
+    fn post_reap_drain_completes_within_deadline_even_while_surviving_child_floods_pipe() {
+        let dir = TempDir::new().unwrap();
+        let log_path = dir.path().join("output.log");
+        let (out_r, out_w) = cloexec_pipe().unwrap();
+        let (err_r, _held_err_w) = cloexec_pipe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+
+        let handle = start_relays(
+            out_r,
+            err_r,
+            RelayConfig {
+                log_path: &log_path,
+                output_mode: OutputMode::Log,
+                log_cap_bytes: 64 * 1024,
+                on_log_cap: OnLogCap::Truncate,
+                notify_cap_hit: None,
+            },
+        )
+        .unwrap();
+
+        // Continuously flood stdout so the relay stays in its inner read_fd loop.
+        let flooder = thread::spawn(move || {
+            let chunk = [b'F'; 4096];
+            while !stop_writer.load(Ordering::Relaxed) {
+                if write_fd(out_w.as_fd(), &chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        let _summary = handle.drain_and_finish(Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let _ = flooder.join();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "relay drain blocked past deadline under continuous flood: {elapsed:?}"
         );
     }
 }
