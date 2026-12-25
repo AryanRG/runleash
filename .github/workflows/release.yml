@@ -1,0 +1,265 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "runleash") | .version')
+          if [ -z "$VERSION" ]; then
+            echo "error: failed to read runleash version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "error: tag '${TAG}' does not match workspace version 'v${VERSION}'" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [verify-tag]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            kind: macos-native
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            kind: macos-cross
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            kind: linux-musl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            kind: linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl-tools
+        if: matrix.kind == 'linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Add Rust target
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Build release binary (without test-hooks)
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          if [[ "$KIND" == macos-* ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
+          fi
+          if cargo tree -p runleash --locked -e features | grep -Fq "test-hooks"; then
+            echo "error: test-hooks feature must not be enabled in release builds" >&2
+            exit 1
+          fi
+          cargo build --release --locked -p runleash --target "$TARGET"
+          BIN="target/${TARGET}/release/runleash"
+          FIXTURE="target/${TARGET}/release/leash-fixture"
+          if [ -e "$FIXTURE" ]; then
+            echo "error: leash-fixture must not be built in release mode" >&2
+            exit 1
+          fi
+          UNSTRIPPED_BYTES=$(wc -c < "$BIN" | tr -d '[:space:]')
+          strip "$BIN"
+          STRIPPED_BYTES=$(wc -c < "$BIN" | tr -d '[:space:]')
+          echo "Binary size for ${TARGET}: stripped=${STRIPPED_BYTES} bytes, unstripped=${UNSTRIPPED_BYTES} bytes"
+          if [ "$STRIPPED_BYTES" -ge 6000000 ]; then
+            echo "error: stripped binary size (${STRIPPED_BYTES} bytes) exceeds 6 MB budget" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          printf 'target=%s\nstripped_bytes=%s\nunstripped_bytes=%s\n' \
+            "$TARGET" "$STRIPPED_BYTES" "$UNSTRIPPED_BYTES" > "dist/meta-${TARGET}.txt"
+
+      - name: Smoke-test release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="$PWD/target/${TARGET}/release/runleash"
+          TMP_STATE=$(mktemp -d)
+          trap 'rm -rf "$TMP_STATE"' EXIT
+
+          run_smoke() {
+            local prefix=("$@")
+            local ver
+            ver=$("${prefix[@]}" "$BIN" --version)
+            echo "$ver"
+            grep -Fq "$VERSION" <<<"$ver"
+            local check_json check_rc=0
+            check_json=$(RUNLEASH_STATE_DIR="$TMP_STATE" RUNLEASH_CONFIG="" \
+              "${prefix[@]}" "$BIN" --no-global-config --no-project-config check --json) || check_rc=$?
+            if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
+              echo "error: check --json exited with unexpected status ${check_rc}" >&2
+              exit 1
+            fi
+            jq -e '.schema == "runleash.check/v1"' <<<"$check_json" >/dev/null
+            RUNLEASH_STATE_DIR="$TMP_STATE" RUNLEASH_CONFIG="" \
+              "${prefix[@]}" "$BIN" --no-global-config --no-project-config run -- true
+          }
+
+          if [ "$KIND" = "macos-cross" ]; then
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              run_smoke arch -x86_64
+              echo "smoke=rosetta-pass" >> "dist/meta-${TARGET}.txt"
+            else
+              echo "warning: Rosetta 2 unavailable; x86_64-apple-darwin binary was built but not executed"
+              echo "smoke=built-not-run" >> "dist/meta-${TARGET}.txt"
+            fi
+          else
+            run_smoke
+            echo "smoke=native-pass" >> "dist/meta-${TARGET}.txt"
+          fi
+
+          if [ "$KIND" = "linux-musl" ] && command -v docker >/dev/null 2>&1; then
+            docker run --rm --user 65432:65432 \
+              -e HOME=/tmp \
+              -v "${BIN}:/usr/local/bin/runleash:ro" \
+              alpine:3.21 \
+              sh -eu -c '
+                runleash --version
+                check_rc=0
+                check_out=$(runleash --no-project-config check --json) || check_rc=$?
+                if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
+                  echo "error: unmapped-UID check --json exited with ${check_rc}" >&2
+                  exit 1
+                fi
+                echo "$check_out" | grep -Fq "\"schema\":\"runleash.check/v1\""
+                echo "$check_out" | grep -Fq "\"home_from_env\""
+                runleash --no-project-config run -- true
+              '
+            echo "unmapped_uid_smoke=pass" >> "dist/meta-${TARGET}.txt"
+          fi
+
+      - name: Package release archive
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          cp "target/${TARGET}/release/runleash" "$STAGE/runleash"
+          chmod 0755 "$STAGE/runleash"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          tar -C "$STAGE" -czf "dist/runleash-${TAG}-${TARGET}.tar.gz" \
+            runleash README.md LICENSE-MIT LICENSE-APACHE
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/runleash-${{ needs.verify-tag.outputs.tag }}-${{ matrix.target }}.tar.gz
+            dist/meta-${{ matrix.target }}.txt
+          if-no-files-found: error
+
+  release:
+    needs: [verify-tag, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and draft release notes
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum runleash-*.tar.gz > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+          {
+            echo "## runleash ${TAG}"
+            echo ""
+            echo "### Build summary"
+            echo ""
+            echo "| Target | Stripped size (bytes) | Smoke test |"
+            echo "| --- | --- | --- |"
+            for meta in dist/meta-*.txt; do
+              target=$(grep '^target=' "$meta" | cut -d= -f2)
+              stripped=$(grep '^stripped_bytes=' "$meta" | cut -d= -f2)
+              smoke=$(grep '^smoke=' "$meta" | cut -d= -f2)
+              echo "| \`${target}\` | \`${stripped}\` | \`${smoke}\` |"
+            done
+            echo ""
+            if grep -q '^smoke=built-not-run$' dist/meta-x86_64-apple-darwin.txt 2>/dev/null; then
+              echo "Note: \`x86_64-apple-darwin\` was cross-compiled on Apple Silicon and not executed on the runner because Rosetta 2 was unavailable."
+              echo ""
+            fi
+            echo "See \`CHANGELOG.md\` and \`docs/limitations.md\` for full details."
+          } > release-notes.md
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/runleash-*.tar.gz"
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            dist/runleash-*.tar.gz \
+            dist/SHA256SUMS \
+            --draft \
+            --title "runleash ${TAG}" \
+            --notes-file release-notes.md

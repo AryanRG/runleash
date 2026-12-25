@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/runleash-governor"
+keywords = ["runleash", "supervisor", "process", "limits"]
+categories = ["development-tools", "os::unix-apis"]
 
 [lints]
 workspace = true

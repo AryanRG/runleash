@@ -16,6 +16,8 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AryanRG/runleash"
+homepage = "https://github.com/AryanRG/runleash"
+readme = "README.md"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
@@ -30,11 +32,11 @@ disallowed_methods = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
-runleash-core = { path = "crates/runleash-core" }
-runleash-sys = { path = "crates/runleash-sys" }
-runleash-governor = { path = "crates/runleash-governor" }
-runleash-prune = { path = "crates/runleash-prune" }
-runleash-hook = { path = "crates/runleash-hook" }
+runleash-core = { version = "0.1.0", path = "crates/runleash-core" }
+runleash-sys = { version = "0.1.0", path = "crates/runleash-sys" }
+runleash-governor = { version = "0.1.0", path = "crates/runleash-governor" }
+runleash-prune = { version = "0.1.0", path = "crates/runleash-prune" }
+runleash-hook = { version = "0.1.0", path = "crates/runleash-hook" }
 runleash-testkit = { path = "crates/runleash-testkit" }
 
 clap = { version = "4", features = ["derive"] }

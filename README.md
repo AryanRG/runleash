@@ -12,24 +12,143 @@ Agents are cheap while they type. They get expensive when four of them run the t
 
 One binary. macOS and Linux. No daemon, no account, no telemetry.
 
-## Status
+## Concurrent runs in action
 
-`runleash` v0.1 is currently under active implementation. The complete v0.1 architecture, safety invariants, and milestone plan live in [docs/design.md](docs/design.md).
+Three coding agents start heavy test suites at the same time on a 2-slot machine:
 
-## What it does
+```text
+# Terminal 1 (agent A, acquires slot 0)
+$ runleash run --memory 4GiB -- cargo test
+...
+runleash: stopped: MEMORY_CAP. The process tree reached 4.2 GiB (cap 4.0 GiB) after 14s.
+runleash: this is a resource limit, not a test failure. Lower the worker count or run fewer tests, then retry.
+runleash: receipt: ~/.local/state/runleash/runs/20260410T142201Z-a8c3f1/receipt.json
+# exits 121 after reaping the entire process tree and private TMPDIR
 
-- **`runleash run`**: shared cross-process slot queue, physical-memory cap (`ri_phys_footprint` on macOS, anon/shmem/swap accounting on Linux), disk-space floor, timeout, private short-path `TMPDIR` cleanup, guardian-backed orphan reaping, and structured JSON receipts.
-- **`runleash check`**: machine-readable `GO` or `HOLD` capacity gate using OS memory pressure, swap, cgroup v2 limits, disk space, and active slots.
-- **`runleash prune`**: dry-run-by-default safe workspace reaper for regenerable build caches, environments, and stale git worktrees with open-handle checks, descriptor-based symlink/mount defenses, and git unpushed-commit guards.
-- **`runleash status`**: inspect running slots, queued jobs, recent receipts, and live pressure readings.
-- **`runleash hook`**: fail-open Claude Code and Codex `PreToolUse` hook integration.
+# Terminal 2 (agent B, acquires slot 1)
+$ runleash run -- pytest
+================ 184 passed in 21.4s ================
+
+# Terminal 3 (agent C, queued while slots 0 and 1 are busy)
+$ runleash run -- npm test
+runleash: waiting for a slot (2 of 2 busy, position 1). Do not cancel or retry.
+# acquires slot 0 as soon as agent A is reaped and finishes cleanly
+
+# Meanwhile, inspect live slots, queue waiters, and pressure from any shell:
+$ runleash status
+System   pressure normal   swap 512 MiB   disk 48.2 GiB free   agents 3/8
+
+ACTIVE (2 of 2 slots)
+  slot 0  01JFW3N0  cargo test        12s of 30m      2.8 GiB of 4.0 GiB  ~/code/api
+  slot 1  01JFW3P4  pytest            10s of 30m      1.4 GiB of 4.0 GiB  ~/code/ml
+
+WAITING (1)
+  1       01JFW3Q7  npm test          8s              ~/code/web
+```
+
+## Install
+
+### Prebuilt binaries (GitHub Releases)
+
+Release archives and `SHA256SUMS` are published on [GitHub Releases](https://github.com/AryanRG/runleash/releases) for four targets:
+
+- `aarch64-apple-darwin` (Apple Silicon macOS 13+)
+- `x86_64-apple-darwin` (Intel macOS 13+)
+- `x86_64-unknown-linux-musl` (static Linux x86_64)
+- `aarch64-unknown-linux-musl` (static Linux arm64)
+
+Example (Linux x86_64):
+
+```sh
+VERSION="0.1.0"
+TARGET="x86_64-unknown-linux-musl"
+curl -fsSLO "https://github.com/AryanRG/runleash/releases/download/v${VERSION}/runleash-v${VERSION}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/AryanRG/runleash/releases/download/v${VERSION}/SHA256SUMS"
+grep "runleash-v${VERSION}-${TARGET}.tar.gz" SHA256SUMS | sha256sum -c -
+tar -xzf "runleash-v${VERSION}-${TARGET}.tar.gz"
+install -m 0755 runleash ~/.local/bin/runleash
+```
+
+### Cargo (MSRV 1.85)
+
+```sh
+cargo install runleash
+```
+
+### Homebrew (macOS)
+
+v0.1 release binaries are not Apple-notarized, so Homebrew or `cargo install` is recommended on macOS:
+
+```sh
+brew install AryanRG/tap/runleash
+```
+
+(The Homebrew tap formula is published alongside `v0.1.0`.)
+
+## Configuration
+
+`runleash` derives safe defaults from your machine's memory (or Linux cgroup v2 limit). To override them, create `~/.config/runleash/runleash.toml`:
+
+```toml
+version = 1
+
+[slots]
+count = 2
+
+[run]
+memory = "4GiB"
+timeout = "30m"
+disk_floor = "10GiB"
+
+[prune]
+older_than = "7d"
+consumer_roots = ["~/code"]
+```
+
+Inspect effective settings and where each value came from with `runleash config show` and `runleash config validate`.
+
+## Agent hook setup
+
+`runleash hook` integrates with Claude Code and Codex `PreToolUse` hooks to steer unwrapped heavy commands (such as `cargo test`, `pytest`, or `npm test`) into `runleash run`. The hook always exits `0`, fails open on errors, and never emits `allow`.
+
+Print the exact JSON snippet with a stable binary path and sandbox write allowlist:
+
+```sh
+runleash hook print-config --agent claude
+runleash hook print-config --agent codex
+```
+
+Paste the snippet into `~/.claude/settings.json` (Claude Code) or `~/.codex/hooks.json` (Codex). See [docs/agents.md](docs/agents.md) for `steer` vs `observe` modes and Seatbelt/Landlock writable-path setup.
+
+## Measured performance and binary size
+
+Section 2.4 of [docs/design.md](docs/design.md) sets quantitative release budgets for v0.1. Measurements below are from a **Linux x86_64 VM** (Ubuntu 24.04, kernel `6.18.65`, release build without `test-hooks`); macOS binary sizes and runtime overheads are measured on macOS release runners and recorded in the release notes.
+
+| Metric | v0.1 budget | Measured (Linux x86_64 VM) |
+| --- | --- | --- |
+| Stripped release binary size | `< 6 MB` | `4.78 MB` (`4,782,600` bytes; `5.64 MB` unstripped) |
+| `runleash run -- true` median overhead | `<= 100 ms` | `70.45 ms` on overlayfs (`45.46 ms` on `tmpfs`) |
+| 20-process tree sampling CPU at 500 ms | `< 2%` of 1 core | `1.58%` of 1 core |
+
+## Documentation
+
+- [docs/configuration.md](docs/configuration.md): full configuration reference, precedence, `[policy]` ceilings, and state directory layout
+- [docs/agents.md](docs/agents.md): Claude Code and Codex `PreToolUse` hook setup, modes, and sandbox allowlists
+- [docs/prune-safety.md](docs/prune-safety.md): `prune` invariants P1 to P5, artifact signatures, 7-edge dependency graph, hardened Git checks, and worktree rescue refs
+- [docs/limitations.md](docs/limitations.md): architectural limits, build-tool daemon caveats, and detailed measurements
+- [docs/design.md](docs/design.md): complete v0.1 architecture and design specification
+- [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)
 
 ## Limits of this tool
 
 - The memory cap is enforced by sampling. A process can exceed it briefly between samples.
 - `runleash` is not a sandbox and does not contain hostile code.
 - Only commands started through `runleash` are governed.
-- On macOS, a process that detaches itself completely within one sampling interval can escape cleanup (see section 5.2 of [docs/design.md](docs/design.md)).
+- On macOS, a process that detaches itself completely within one sampling interval can escape cleanup (see [docs/limitations.md](docs/limitations.md)).
+
+## Related tools
+
+`runleash` builds on ideas from earlier tools in this space, including `heavy-gate` and `agent-throttle`, combining slot-based heavy-command queueing with process-tree memory caps, guardian reaping, agent hooks, and safe workspace pruning in one binary.
 
 ## License
 
