@@ -39,11 +39,11 @@ $ runleash status
 System   pressure normal   swap 512 MiB   disk 48.2 GiB free   agents 3/8
 
 ACTIVE (2 of 2 slots)
-  slot 0  20260410T142201Z-a8c3  cargo test        12s of 30m      2.8 GiB of 4.0 GiB  ~/code/api
-  slot 1  20260410T142203Z-9f12  pytest            10s of 30m      1.4 GiB of 4.0 GiB  ~/code/ml
+  slot 0  01JFW3N0  cargo test        12s of 30m      2.8 GiB of 4.0 GiB  ~/code/api
+  slot 1  01JFW3P4  pytest            10s of 30m      1.4 GiB of 4.0 GiB  ~/code/ml
 
 WAITING (1)
-  1       20260410T142205Z-4b0e  npm test          8s              ~/code/web
+  1       01JFW3Q7  npm test          8s              ~/code/web
 ```
 
 ## Install
@@ -145,6 +145,10 @@ Section 2.4 of [docs/design.md](docs/design.md) sets quantitative release budget
 - `runleash` is not a sandbox and does not contain hostile code.
 - Only commands started through `runleash` are governed.
 - On macOS, a process that detaches itself completely within one sampling interval can escape cleanup (see [docs/limitations.md](docs/limitations.md)).
+
+## Related tools
+
+`runleash` builds on ideas from earlier tools in this space, including `heavy-gate` and `agent-throttle`, combining slot-based heavy-command queueing with process-tree memory caps, guardian reaping, agent hooks, and safe workspace pruning in one binary.
 
 ## License
 

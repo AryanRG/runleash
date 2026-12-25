@@ -88,6 +88,10 @@ jobs:
           if [[ "$KIND" == macos-* ]]; then
             export MACOSX_DEPLOYMENT_TARGET=13.0
           fi
+          if cargo tree -p runleash --locked -e features | grep -Fq "test-hooks"; then
+            echo "error: test-hooks feature must not be enabled in release builds" >&2
+            exit 1
+          fi
           cargo build --release --locked -p runleash --target "$TARGET"
           BIN="target/${TARGET}/release/runleash"
           FIXTURE="target/${TARGET}/release/leash-fixture"
@@ -124,9 +128,13 @@ jobs:
             ver=$("${prefix[@]}" "$BIN" --version)
             echo "$ver"
             grep -Fq "$VERSION" <<<"$ver"
-            local check_json
+            local check_json check_rc=0
             check_json=$(RUNLEASH_STATE_DIR="$TMP_STATE" RUNLEASH_CONFIG="" \
-              "${prefix[@]}" "$BIN" --no-global-config --no-project-config check --json)
+              "${prefix[@]}" "$BIN" --no-global-config --no-project-config check --json) || check_rc=$?
+            if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
+              echo "error: check --json exited with unexpected status ${check_rc}" >&2
+              exit 1
+            fi
             jq -e '.schema == "runleash.check/v1"' <<<"$check_json" >/dev/null
             RUNLEASH_STATE_DIR="$TMP_STATE" RUNLEASH_CONFIG="" \
               "${prefix[@]}" "$BIN" --no-global-config --no-project-config run -- true
@@ -148,14 +156,19 @@ jobs:
           if [ "$KIND" = "linux-musl" ] && command -v docker >/dev/null 2>&1; then
             docker run --rm --user 65432:65432 \
               -e HOME=/tmp \
-              -e RUNLEASH_STATE_DIR=/tmp/rl-state \
-              -e RUNLEASH_CONFIG= \
               -v "${BIN}:/usr/local/bin/runleash:ro" \
               alpine:3.21 \
               sh -eu -c '
                 runleash --version
-                runleash --no-global-config --no-project-config check --json >/dev/null
-                runleash --no-global-config --no-project-config run -- true
+                check_rc=0
+                check_out=$(runleash --no-project-config check --json) || check_rc=$?
+                if [ "$check_rc" -ne 0 ] && [ "$check_rc" -ne 1 ]; then
+                  echo "error: unmapped-UID check --json exited with ${check_rc}" >&2
+                  exit 1
+                fi
+                echo "$check_out" | grep -Fq "\"schema\":\"runleash.check/v1\""
+                echo "$check_out" | grep -Fq "\"home_from_env\""
+                runleash --no-project-config run -- true
               '
             echo "unmapped_uid_smoke=pass" >> "dist/meta-${TARGET}.txt"
           fi
