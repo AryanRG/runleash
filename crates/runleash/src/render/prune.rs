@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use runleash_core::reason::PruneDecision;
+use runleash_core::reason::{ArtifactKind, PruneApplyResult, PruneDecision};
 use runleash_core::schema::prune::{PruneItemDoc, PruneModeDoc, PruneReport};
 
 const KIB: f64 = 1024.0;
@@ -17,7 +17,7 @@ pub fn format_prune_human(report: &PruneReport) -> String {
 }
 
 /// Formats a `PruneReport` for human output, optionally showing every refusal reason
-/// for every kept item (`explain = true`).
+/// for every kept or refused item (`explain = true`).
 #[must_use]
 pub fn format_prune_human_with_options(report: &PruneReport, explain: bool) -> String {
     let mut out = String::new();
@@ -58,14 +58,39 @@ pub fn format_prune_human_with_options(report: &PruneReport, explain: bool) -> S
             );
         }
         PruneModeDoc::Apply => {
-            let _ = writeln!(
-                out,
-                "Apply finished. {} {} selected ({remove_size}). {} {} kept.",
-                report.totals.remove_count,
-                plural(report.totals.remove_count, "item", "items"),
-                report.totals.keep_count,
-                plural(report.totals.keep_count, "item", "items"),
-            );
+            let mut removed = 0usize;
+            let mut refused = 0usize;
+            let mut restored = 0usize;
+            let mut failed = 0usize;
+            let mut kept = 0usize;
+            for item in &report.items {
+                match item.result {
+                    Some(PruneApplyResult::Removed) => removed += 1,
+                    Some(PruneApplyResult::Refused) => refused += 1,
+                    Some(PruneApplyResult::Restored) => restored += 1,
+                    Some(PruneApplyResult::Failed) => failed += 1,
+                    None => kept += 1,
+                }
+            }
+            let mut summary_parts = vec![format!("{removed} removed")];
+            if refused > 0 {
+                summary_parts.push(format!("{refused} refused"));
+            }
+            if restored > 0 {
+                summary_parts.push(format!("{restored} restored"));
+            }
+            if failed > 0 {
+                summary_parts.push(format!("{failed} failed"));
+            }
+            summary_parts.push(format!("{kept} kept"));
+            let _ = writeln!(out, "Apply finished. {}.", summary_parts.join(", "));
+            if let Some(freed) = report.totals.measured_freed_bytes {
+                let _ = writeln!(
+                    out,
+                    "Measured free space change: {}.",
+                    format_signed_bytes(freed)
+                );
+            }
         }
     }
 
@@ -80,66 +105,118 @@ pub fn format_prune_human_with_options(report: &PruneReport, explain: bool) -> S
     out
 }
 
+/// Formats an interactive confirmation prompt for `prune --apply` on a TTY
+/// (sections 3.5.1 and 3.5.8).
+#[must_use]
+pub fn format_confirm_prompt(report: &PruneReport, has_worktrees: bool) -> String {
+    let mut out = String::new();
+    let remove_items: Vec<&PruneItemDoc> = report
+        .items
+        .iter()
+        .filter(|i| i.decision == PruneDecision::Remove)
+        .collect();
+    let total_size = format_human_bytes(report.totals.remove_allocated_bytes);
+    let _ = writeln!(
+        out,
+        "About to remove {} {} ({total_size}):",
+        remove_items.len(),
+        plural(remove_items.len(), "item", "items")
+    );
+    for item in &remove_items {
+        let size = format_human_bytes(item.allocated_bytes);
+        let kind = item.kind.as_str();
+        let safe_path = escape_terminal_control(&item.path);
+        let _ = writeln!(out, "  REMOVE {size:>9}  {kind:<12}  {safe_path}");
+    }
+    let any_wt = has_worktrees
+        || remove_items
+            .iter()
+            .any(|i| i.kind == ArtifactKind::Worktree);
+    if any_wt {
+        let _ = writeln!(
+            out,
+            "Note: removing a worktree deletes its regenerable artifacts before final Git checks; if the worktree changes during apply, it is kept while artifacts may already be gone."
+        );
+    }
+    out.push_str("Proceed with deletion? [y/N] ");
+    out
+}
+
 /// Formats a `PruneReport` as pretty JSON (`runleash.prune/v1`).
 pub fn format_prune_json(report: &PruneReport) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(report)
 }
 
 fn format_item_line(out: &mut String, item: &PruneItemDoc, path_width: usize, explain: bool) {
-    let decision = item.decision.as_str();
+    let label = match item.result {
+        Some(PruneApplyResult::Removed) => "REMOVED",
+        Some(PruneApplyResult::Refused) => "REFUSED",
+        Some(PruneApplyResult::Restored) => "RESTORED",
+        Some(PruneApplyResult::Failed) => "FAILED",
+        None => item.decision.as_str(),
+    };
     let size = format_human_bytes(item.allocated_bytes);
     let kind = item.kind.as_str();
     let safe_path = escape_terminal_control(&item.path);
 
-    let detail = match item.decision {
-        PruneDecision::Remove => {
-            let mut parts = Vec::new();
-            if let Some(ts) = &item.last_activity {
-                parts.push(format!("last {}", escape_terminal_control(ts)));
-            }
-            if item.directories.len() > 1 {
-                parts.push(format!("{} dirs", item.directories.len()));
-            }
-            if let Some(repo) = &item.repository {
-                if item.kind == runleash_core::reason::ArtifactKind::Worktree {
-                    parts.push("clean, pushed".to_owned());
-                    if let Some(branch) = &repo.branch {
-                        parts.push(format!("branch {}", escape_terminal_control(branch)));
-                    }
+    let show_reasons = item.decision == PruneDecision::Keep
+        || matches!(
+            item.result,
+            Some(PruneApplyResult::Refused | PruneApplyResult::Restored | PruneApplyResult::Failed)
+        );
+
+    let detail = if !show_reasons {
+        let mut parts = Vec::new();
+        if let Some(ts) = &item.last_activity {
+            parts.push(format!("last {}", escape_terminal_control(ts)));
+        }
+        if item.directories.len() > 1 {
+            parts.push(format!("{} dirs", item.directories.len()));
+        }
+        if let Some(repo) = &item.repository {
+            if item.kind == ArtifactKind::Worktree {
+                parts.push("clean, pushed".to_owned());
+                if let Some(branch) = &repo.branch {
+                    parts.push(format!("branch {}", escape_terminal_control(branch)));
+                }
+                if !repo.rescue_refs.is_empty() {
+                    let safe_refs: Vec<String> = repo
+                        .rescue_refs
+                        .iter()
+                        .map(|r| escape_terminal_control(r))
+                        .collect();
+                    parts.push(format!("rescue refs: {}", safe_refs.join(", ")));
                 }
             }
-            parts.join(", ")
         }
-        PruneDecision::Keep => {
-            if explain {
-                String::new()
-            } else if let Some(first) = item.reasons.first() {
-                let first_msg = escape_terminal_control(&first.message);
-                if item.reasons.len() > 1 {
-                    format!(
-                        "{} ({first_msg}) (+{} more; use --explain)",
-                        first.code,
-                        item.reasons.len() - 1
-                    )
-                } else {
-                    format!("{} ({first_msg})", first.code)
-                }
-            } else {
-                "KEEP".to_owned()
-            }
+        parts.join(", ")
+    } else if explain {
+        String::new()
+    } else if let Some(first) = item.reasons.first() {
+        let first_msg = escape_terminal_control(&first.message);
+        if item.reasons.len() > 1 {
+            format!(
+                "{} ({first_msg}) (+{} more; use --explain)",
+                first.code,
+                item.reasons.len() - 1
+            )
+        } else {
+            format!("{} ({first_msg})", first.code)
         }
+    } else {
+        label.to_owned()
     };
 
     if detail.is_empty() {
-        let _ = writeln!(out, "  {decision:<6} {size:>9}  {kind:<12}  {safe_path}");
+        let _ = writeln!(out, "  {label:<8} {size:>9}  {kind:<12}  {safe_path}");
     } else {
         let _ = writeln!(
             out,
-            "  {decision:<6} {size:>9}  {kind:<12}  {safe_path:<path_width$}  {detail}"
+            "  {label:<8} {size:>9}  {kind:<12}  {safe_path:<path_width$}  {detail}"
         );
     }
 
-    if explain && item.decision == PruneDecision::Keep {
+    if explain && show_reasons {
         for reason in &item.reasons {
             let _ = writeln!(
                 out,
@@ -190,6 +267,19 @@ pub fn format_human_bytes(bytes: u64) -> String {
     }
 }
 
+fn format_signed_bytes(delta: i64) -> String {
+    if delta == 0 {
+        return "0 B".to_owned();
+    }
+    let abs = delta.unsigned_abs();
+    let mag = format_human_bytes(abs);
+    if delta > 0 {
+        format!("+{mag}")
+    } else {
+        format!("-{mag}")
+    }
+}
+
 fn plural<'a>(count: usize, singular: &'a str, plural_form: &'a str) -> &'a str {
     if count == 1 { singular } else { plural_form }
 }
@@ -197,9 +287,9 @@ fn plural<'a>(count: usize, singular: &'a str, plural_form: &'a str) -> &'a str 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runleash_core::reason::{ArtifactKind, PruneReason};
+    use runleash_core::reason::PruneReason;
     use runleash_core::schema::PRUNE_SCHEMA_V1;
-    use runleash_core::schema::prune::{PruneReasonEntry, PruneTotalsDoc};
+    use runleash_core::schema::prune::{PruneReasonEntry, PruneRepoDoc, PruneTotalsDoc};
 
     #[test]
     fn escapes_terminal_control_sequences() {
@@ -257,5 +347,53 @@ mod tests {
         let explained = format_prune_human_with_options(&report, true);
         assert!(explained.contains("RECENT: last activity was 1h ago"));
         assert!(explained.contains("KEPT: protected by keep rule"));
+    }
+
+    #[test]
+    fn apply_report_shows_results_rescue_refs_and_freed_bytes() {
+        let report = PruneReport {
+            schema: PRUNE_SCHEMA_V1.to_owned(),
+            mode: PruneModeDoc::Apply,
+            roots: vec!["/code".to_owned()],
+            items: vec![PruneItemDoc {
+                id: "wt-1".to_owned(),
+                path: "/code/wt-a".to_owned(),
+                path_b64: None,
+                kind: ArtifactKind::Worktree,
+                decision: PruneDecision::Remove,
+                reasons: Vec::new(),
+                allocated_bytes: 4 * 1024 * 1024,
+                last_activity: None,
+                directories: Vec::new(),
+                repository: Some(PruneRepoDoc {
+                    root: "/code/wt-a".to_owned(),
+                    root_b64: None,
+                    branch: Some("feat-a".to_owned()),
+                    head: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                    rescue_refs: vec!["refs/runleash/rescue/apply-1/wt-1-0".to_owned()],
+                }),
+                rebuild: None,
+                result: Some(PruneApplyResult::Removed),
+            }],
+            totals: PruneTotalsDoc {
+                candidate_count: 1,
+                remove_count: 1,
+                keep_count: 0,
+                remove_allocated_bytes: 4 * 1024 * 1024,
+                keep_allocated_bytes: 0,
+                measured_freed_bytes: Some(4 * 1024 * 1024),
+            },
+            limitations: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let rendered = format_prune_human(&report);
+        assert!(rendered.contains("REMOVED"));
+        assert!(rendered.contains("refs/runleash/rescue/apply-1/wt-1-0"));
+        assert!(rendered.contains("Measured free space change: +4.0 MiB."));
+
+        let prompt = format_confirm_prompt(&report, true);
+        assert!(prompt.contains("About to remove 1 item"));
+        assert!(prompt.contains("regenerable artifacts before final Git checks"));
     }
 }

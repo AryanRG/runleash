@@ -358,9 +358,14 @@ fn reaper_p1_dry_run_changes_nothing_and_validates_schema_and_save_plan() {
             .all(|i| i.kind != ArtifactKind::Worktree)
     );
 
-    // `--apply` exits 125 (deferred to Milestone 10), forbidden roots exit 2.
+    // `--apply` without `--yes` on non-TTY stdin exits 2 (usage error) and changes nothing;
+    // forbidden roots also exit 2.
     let apply_out = run_prune(&env, &[workspace.to_str().unwrap(), "--apply"]);
-    assert_eq!(apply_out.status.code(), Some(125));
+    assert_eq!(apply_out.status.code(), Some(2));
+    assert!(
+        !env.state_dir().exists(),
+        "refused --apply must not create state dir"
+    );
     let root_out = run_prune(&env, &["/"]);
     assert_eq!(root_out.status.code(), Some(2));
     let etc_out = run_prune(&env, &["/etc"]);
@@ -1469,4 +1474,1067 @@ fn reaper_cli_git_inspector_verifies_subdir_and_scans_rewritten_refs() {
         unprotected.iter().any(|oid| oid.as_str() == ephemeral_oid),
         "expected ephemeral commit in unprotected_tips: {unprotected:?}"
     );
+}
+
+#[test]
+fn reaper_m10_p2_symlink_sentinel_parent_swap_and_missing_keep_refused() {
+    use runleash_core::reason::PruneApplyResult;
+    use runleash_core::schema::prune::PruneModeDoc;
+
+    let env = TestEnv::new().expect("create test env");
+    let workspace = env.root_dir().join("work");
+    let outside = env.root_dir().join("outside-sentinel");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel_file = outside.join("do-not-delete.txt");
+    fs::write(&sentinel_file, b"precious").unwrap();
+
+    // 1. Symlink inside `.venv` pointing to outside sentinel file (P2):
+    //    `--apply --yes --json` removes `.venv`, leaves sentinel file untouched,
+    //    validates against `schemas/prune.v1.json`, and writes a receipt.
+    let venv_dir = workspace.join("pyapp/.venv");
+    create_venv_layout(&venv_dir, false, false);
+    symlink(&sentinel_file, venv_dir.join("lib/sentinel-link")).unwrap();
+
+    let out = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = parse_and_validate_report(&out.stdout);
+    assert_eq!(report.mode, PruneModeDoc::Apply);
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(report.items[0].result, Some(PruneApplyResult::Removed));
+    assert!(!venv_dir.exists(), "venv should be removed");
+    assert_eq!(
+        fs::read(&sentinel_file).unwrap(),
+        b"precious",
+        "sentinel pointed to by symlink inside artifact must be untouched"
+    );
+
+    // Verify receipt was written under `<state>/prune/receipts/*.json`.
+    let receipts_dir = env.state_dir().join("prune/receipts");
+    let receipts: Vec<PathBuf> = fs::read_dir(&receipts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    let _ = parse_and_validate_report(&fs::read(&receipts[0]).unwrap());
+
+    // 2. Parent replaced by symlink between `--save-plan` and `--apply --yes --plan` (P2):
+    //    must be refused and target sentinel untouched!
+    let swap_parent = workspace.join("swap-parent");
+    let swap_venv = swap_parent.join(".venv");
+    create_venv_layout(&swap_venv, false, false);
+
+    let decoy_target = outside.join("decoy-target");
+    create_venv_layout(&decoy_target.join(".venv"), false, false);
+    fs::write(decoy_target.join("keep-me.txt"), b"decoy").unwrap();
+
+    let plan_file = env.root_dir().join("swap-plan.json");
+    let plan_out = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--save-plan",
+            plan_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(plan_out.status.code(), Some(0));
+
+    // Replace `swap-parent` with a symlink pointing to `decoy-target`!
+    fs::remove_dir_all(&swap_parent).unwrap();
+    symlink(&decoy_target, &swap_parent).unwrap();
+
+    let swap_apply = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--plan",
+            plan_file.to_str().unwrap(),
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(swap_apply.status.code(), Some(1));
+    let _ = parse_and_validate_report(&swap_apply.stdout);
+    assert!(
+        decoy_target.join(".venv").exists(),
+        "symlink swap target must NEVER be deleted"
+    );
+    assert_eq!(
+        fs::read(decoy_target.join("keep-me.txt")).unwrap(),
+        b"decoy"
+    );
+
+    // 3. Nonexistent `--keep` path refuses `prune --apply` with config error (exit 2).
+    let bad_keep = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--keep",
+            env.root_dir().join("does-not-exist").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad_keep.status.code(), Some(2));
+}
+
+#[test]
+fn reaper_m10_p2_racing_thread_swaps_directories_during_deletion() {
+    use std::ffi::OsStr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use runleash_core::traits::{FileId, SafeFs};
+    use runleash_sys::unix::safe_fs::UnixSafeFs;
+
+    let env = TestEnv::new().expect("create test env");
+    let arena = env.root_dir().join("race-arena");
+    let sentinel_dir = env.root_dir().join("race-sentinel");
+    fs::create_dir_all(&arena).unwrap();
+    fs::create_dir_all(&sentinel_dir).unwrap();
+    let sentinel_file = sentinel_dir.join("never-delete.txt");
+    fs::write(&sentinel_file, b"intact").unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let arena_bg = arena.clone();
+    let sentinel_bg = sentinel_dir.clone();
+
+    // Background thread repeatedly swaps a child `sub` entry between a real dir and a symlink
+    // to `sentinel_dir` across 1,000 deletion rounds (section 7.2).
+    let racer = std::thread::spawn(move || {
+        let mut i = 0u64;
+        while !stop_bg.load(Ordering::Relaxed) {
+            let link_path = arena_bg.join(format!("round-{}", i % 32)).join("sub");
+            if link_path.exists() || fs::symlink_metadata(&link_path).is_ok() {
+                let _ = fs::remove_file(&link_path);
+                let _ = fs::remove_dir_all(&link_path);
+                let _ = symlink(&sentinel_bg, &link_path);
+            }
+            i = i.wrapping_add(1);
+        }
+    });
+
+    let safe_fs = UnixSafeFs;
+    let parent = safe_fs.open_root(&arena).unwrap();
+    for round in 0..1_000u64 {
+        let name = format!("round-{}", round % 32);
+        let dir = arena.join(&name);
+        let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(dir.join("sub"));
+        let _ = fs::write(dir.join("sub/file.txt"), b"x");
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            let expected = FileId {
+                device: meta.dev(),
+                inode: meta.ino(),
+            };
+            let _ = safe_fs.remove_tree(&parent, OsStr::new(&name), expected);
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    racer.join().unwrap();
+
+    assert_eq!(
+        fs::read(&sentinel_file).unwrap(),
+        b"intact",
+        "outside sentinel must remain untouched after 1,000 swap-race rounds"
+    );
+}
+
+#[test]
+fn reaper_m10_concurrent_apply_lock_and_0555_parent_aborted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new().expect("create test env");
+    let workspace = env.root_dir().join("lock-work");
+    fs::create_dir_all(&workspace).unwrap();
+    let venv = workspace.join("app/.venv");
+    create_venv_layout(&venv, false, false);
+
+    // 1. Two concurrent `prune --apply --yes` invocations: second must exit 1!
+    let ready_file = env.root_dir().join("lock-ready");
+    let release_file = env.root_dir().join("lock-release");
+
+    let mut first = Command::new(env!("CARGO_BIN_EXE_runleash"));
+    env.apply_to_command(&mut first);
+    first
+        .env("RUNLEASH_TEST_PRUNE_LOCK_READY", &ready_file)
+        .env("RUNLEASH_TEST_PRUNE_LOCK_RELEASE", &release_file)
+        .args([
+            "prune",
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let first_child = first.spawn().expect("spawn first prune --apply");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for first prune --apply to acquire prune.lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Launch second concurrent apply while first holds `prune.lock`.
+    let second = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+        ],
+    );
+    assert_eq!(second.status.code(), Some(1));
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        second_stderr.contains("another `prune --apply` is currently active"),
+        "unexpected stderr from concurrent apply: {second_stderr}"
+    );
+
+    // Release first apply and confirm it succeeds cleanly.
+    fs::write(&release_file, b"go").unwrap();
+    let first_out = first_child.wait_with_output().unwrap();
+    assert_eq!(
+        first_out.status.code(),
+        Some(0),
+        "first apply stderr: {}",
+        String::from_utf8_lossy(&first_out.stderr)
+    );
+    let _ = parse_and_validate_report(&first_out.stdout);
+    assert!(!venv.exists());
+
+    // 2. Rename fails because parent has mode 0555 -> ABORTED, second apply has nothing to recover.
+    let ro_parent = workspace.join("ro-proj");
+    let ro_venv = ro_parent.join(".venv");
+    create_venv_layout(&ro_venv, false, false);
+    fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let ro_out = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    // Restore permissions right away so cleanup always succeeds even if assertions fail.
+    fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(ro_out.status.code(), Some(1));
+    let ro_report = parse_and_validate_report(&ro_out.stdout);
+    assert_eq!(
+        ro_report.items[0].result,
+        Some(runleash_core::reason::PruneApplyResult::Refused)
+    );
+    assert!(ro_venv.exists(), "0555 parent must prevent deletion");
+
+    // Dry run must show NO interrupted items (ABORTED closed the journal record!).
+    let dry_after = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(dry_after.status.code(), Some(0));
+    let dry_report = parse_and_validate_report(&dry_after.stdout);
+    assert!(
+        !dry_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("interrupted prune apply")),
+        "ABORTED item must not remain interrupted: {:?}",
+        dry_report.warnings
+    );
+
+    // Second apply now deletes `ro_venv` cleanly.
+    let second_ro = run_prune(
+        &env,
+        &[
+            workspace.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(second_ro.status.code(), Some(0));
+    assert!(!ro_venv.exists());
+}
+
+#[test]
+fn reaper_m10_crash_recovery_all_steps_and_dry_run_readonly() {
+    let run_crash = |env: &TestEnv, root: &Path, crash: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
+        env.apply_to_command(&mut cmd);
+        cmd.env("RUNLEASH_TEST_PRUNE_CRASH", crash)
+            .args([
+                "prune",
+                root.to_str().unwrap(),
+                "--apply",
+                "--yes",
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+            ])
+            .output()
+            .expect("run crashing prune --apply")
+    };
+
+    // 1. Crash after RENAMING (not moved) -> dry run only reports -> next apply recovers ABORTED & deletes.
+    {
+        let env = TestEnv::new().unwrap();
+        let root = env.root_dir().join("c1");
+        create_venv_layout(&root.join("p/.venv"), false, false);
+
+        let c = run_crash(&env, &root, "after_renaming");
+        assert_eq!(c.status.code(), Some(101));
+
+        let snap_before_dry = snapshot_tree(&root);
+        let dry = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(dry.status.code(), Some(0));
+        let dry_rep = parse_and_validate_report(&dry.stdout);
+        assert!(dry_rep.warnings.iter().any(|w| w.contains("interrupted")));
+        assert_eq!(
+            snap_before_dry,
+            snapshot_tree(&root),
+            "dry run must not modify disk during recovery"
+        );
+
+        let rec = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--apply",
+                "--yes",
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(rec.status.code(), Some(0));
+        assert!(!root.join("p/.venv").exists());
+    }
+
+    // 2. Crash after rename to trash -> dry run leaves trash -> next apply recovers RESTORED & deletes.
+    {
+        let env = TestEnv::new().unwrap();
+        let root = env.root_dir().join("c2");
+        create_venv_layout(&root.join("p/.venv"), false, false);
+
+        let c = run_crash(&env, &root, "after_rename_to_trash");
+        assert_eq!(c.status.code(), Some(101));
+        assert!(!root.join("p/.venv").exists());
+
+        let snap_before_dry = snapshot_tree(&root);
+        let dry = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(dry.status.code(), Some(0));
+        assert_eq!(snap_before_dry, snapshot_tree(&root));
+
+        let rec = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--apply",
+                "--yes",
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(rec.status.code(), Some(0));
+        assert!(!root.join("p/.venv").exists());
+    }
+
+    // 3. Crash after rename to trash + original recreated -> RESTORE_BLOCKED keeps BOTH & later scan warns with original path.
+    {
+        let env = TestEnv::new().unwrap();
+        let root = env.root_dir().join("c3");
+        create_venv_layout(&root.join("p/.venv"), false, false);
+
+        let c = run_crash(&env, &root, "recreate_orig_and_crash");
+        assert_eq!(c.status.code(), Some(101));
+        assert!(root.join("p/.venv").exists());
+
+        let rec = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--apply",
+                "--yes",
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(rec.status.code(), Some(1));
+        assert!(
+            root.join("p/.venv").exists(),
+            "recreated original must survive"
+        );
+        let trash_entries: Vec<PathBuf> = fs::read_dir(root.join("p"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".runleash-trash-"))
+            })
+            .collect();
+        assert_eq!(
+            trash_entries.len(),
+            1,
+            "trash dir must be kept on RESTORE_BLOCKED"
+        );
+
+        // Later scan must warn about remaining trash WITH its original path and NOT retry automatically.
+        let dry = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(dry.status.code(), Some(0));
+        let dry_rep = parse_and_validate_report(&dry.stdout);
+        assert!(
+            dry_rep
+                .warnings
+                .iter()
+                .any(|w| w.contains(".runleash-trash-") && w.contains(".venv")),
+            "expected remaining trash warning with original path, got: {:?}",
+            dry_rep.warnings
+        );
+        // Second `--apply` has nothing to recover and leaves both untouched.
+        let again = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--apply",
+                "--yes",
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(again.status.code(), Some(0));
+        assert!(trash_entries[0].exists());
+    }
+
+    // 4. Multi-dir workspace crash during DELETING (`before_remove_dir_1`) -> recovery finishes remaining dir!
+    {
+        let env = TestEnv::new().unwrap();
+        let root = env.root_dir().join("c4");
+        let mono = root.join("mono");
+        fs::create_dir_all(mono.join("node_modules/a")).unwrap();
+        fs::create_dir_all(mono.join("packages/pkg/node_modules/b")).unwrap();
+        fs::write(
+            mono.join("package.json"),
+            br#"{"name":"mono","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(mono.join("package-lock.json"), b"{}").unwrap();
+        fs::write(mono.join("packages/pkg/package.json"), br#"{"name":"pkg"}"#).unwrap();
+
+        let c = run_crash(&env, &root, "before_remove_dir_1");
+        assert_eq!(c.status.code(), Some(101));
+
+        let rec = run_prune(
+            &env,
+            &[
+                root.to_str().unwrap(),
+                "--apply",
+                "--yes",
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(rec.status.code(), Some(0));
+        assert!(!mono.join("node_modules").exists());
+        assert!(!mono.join("packages/pkg/node_modules").exists());
+        // No leftover `.runleash-trash-*` directories in either parent!
+        for dir in [&mono, &mono.join("packages/pkg")] {
+            let leftovers: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".runleash-trash-")
+                })
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "leftover trash in {}: {:?}",
+                dir.display(),
+                leftovers
+            );
+        }
+    }
+}
+
+#[test]
+fn reaper_m10_p5_saved_plan_narrowing_added_and_altered_items() {
+    use runleash_core::reason::PruneApplyResult;
+
+    let env = TestEnv::new().expect("create test env");
+    let root = env.root_dir().join("p5");
+    create_venv_layout(&root.join("ok/.venv"), false, false);
+    create_venv_layout(&root.join("altered/.venv"), false, false);
+    create_venv_layout(&root.join("kept-proj/.venv"), false, false);
+    fs::write(root.join("kept-proj/.venv/extra-file.txt"), b"unexpected").unwrap();
+
+    let plan_file = env.root_dir().join("p5-plan.json");
+    let save_out = run_prune(
+        &env,
+        &[
+            root.to_str().unwrap(),
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--save-plan",
+            plan_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(save_out.status.code(), Some(0));
+
+    // Tamper saved plan:
+    // 1. Alter `altered/.venv` mtime_ns.
+    // 2. Flip `kept-proj/.venv` from KEEP to REMOVE.
+    // 3. Add a fabricated REMOVE item pointing to a sentinel directory!
+    let sentinel = root.join("important-data");
+    fs::create_dir_all(&sentinel).unwrap();
+    fs::write(sentinel.join("secret.txt"), b"keep").unwrap();
+
+    let mut plan: PruneReport = serde_json::from_slice(&fs::read(&plan_file).unwrap()).unwrap();
+    for item in &mut plan.items {
+        if item.path.ends_with("altered/.venv") {
+            item.directories[0].mtime_ns = 12345;
+        }
+        if item.path.ends_with("kept-proj/.venv") {
+            item.decision = PruneDecision::Remove;
+            item.reasons.clear();
+        }
+    }
+    let sentinel_canon = fs::canonicalize(&sentinel).unwrap();
+    let sentinel_meta = fs::symlink_metadata(&sentinel_canon).unwrap();
+    plan.items.push(PruneItemDoc {
+        id: "fabricated-item".to_owned(),
+        path: sentinel_canon.to_string_lossy().into_owned(),
+        path_b64: None,
+        kind: ArtifactKind::Venv,
+        decision: PruneDecision::Remove,
+        reasons: Vec::new(),
+        allocated_bytes: 0,
+        last_activity: None,
+        directories: vec![runleash_core::schema::prune::PruneDirDoc {
+            path: sentinel_canon.to_string_lossy().into_owned(),
+            path_b64: None,
+            device: sentinel_meta.dev(),
+            inode: sentinel_meta.ino(),
+            mtime_ns: 0,
+        }],
+        repository: None,
+        rebuild: None,
+        result: None,
+    });
+    fs::write(&plan_file, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+
+    // Also add a brand-new eligible artifact on disk AFTER the plan was saved.
+    create_venv_layout(&root.join("brand-new/.venv"), false, false);
+
+    let apply_out = run_prune(
+        &env,
+        &[
+            root.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--plan",
+            plan_file.to_str().unwrap(),
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(apply_out.status.code(), Some(1));
+    let report = parse_and_validate_report(&apply_out.stdout);
+
+    // Only `ok/.venv` was deleted!
+    assert!(!root.join("ok/.venv").exists());
+    assert!(root.join("altered/.venv").exists());
+    assert!(root.join("kept-proj/.venv").exists());
+    assert!(root.join("brand-new/.venv").exists());
+    assert_eq!(fs::read(sentinel.join("secret.txt")).unwrap(), b"keep");
+
+    assert_eq!(
+        find_item(&report, &root.join("altered/.venv")).result,
+        Some(PruneApplyResult::Refused)
+    );
+    assert!(has_reason(
+        find_item(&report, &root.join("altered/.venv")),
+        PruneReason::ChangedSincePlan
+    ));
+    assert_eq!(
+        find_item(&report, &root.join("kept-proj/.venv")).result,
+        Some(PruneApplyResult::Refused)
+    );
+    assert_eq!(
+        find_item(&report, &sentinel_canon).result,
+        Some(PruneApplyResult::Refused)
+    );
+}
+
+#[test]
+fn reaper_m10_worktree_clean_pushed_rescue_refs_and_combined_target() {
+    use runleash_core::reason::PruneApplyResult;
+
+    let env = TestEnv::new().expect("create test env");
+    let root = env.root_dir().join("wt-apply");
+    fs::create_dir_all(&root).unwrap();
+
+    let (_origin, main_repo) = init_repo_with_origin(&root);
+
+    // 1. Clean pushed worktree on branch `feat-survive`: removed while branch survives!
+    let wt_clean = root.join("wt-clean");
+    add_pushed_worktree(&main_repo, &wt_clean, "feat-survive");
+
+    // 2. Worktree with commits ONLY in `HEAD` reflog (amended) AND `refs/worktree/saved`:
+    //    both commits must survive via `refs/runleash/rescue/...`!
+    let wt_rescue = root.join("wt-rescue");
+    add_pushed_worktree(&main_repo, &wt_rescue, "feat-rescue");
+    fs::write(wt_rescue.join("work.txt"), b"v1\n").unwrap();
+    git_cmd(&wt_rescue, &["add", "work.txt"]);
+    git_cmd(&wt_rescue, &["commit", "-m", "v1 before amend"]);
+    let reflog_only_oid = git_cmd(&wt_rescue, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    fs::write(wt_rescue.join("work.txt"), b"v2\n").unwrap();
+    git_cmd(&wt_rescue, &["add", "work.txt"]);
+    git_cmd(&wt_rescue, &["commit", "--amend", "-m", "v2 amended"]);
+    git_cmd(&wt_rescue, &["push", "-u", "origin", "feat-rescue"]);
+
+    // Also create a commit reachable only from `refs/worktree/ephemeral`!
+    let wt_ref_commit = git_cmd(
+        &wt_rescue,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "wt-ref-only",
+        ],
+    )
+    .trim()
+    .to_owned();
+    git_cmd(
+        &wt_rescue,
+        &["update-ref", "refs/worktree/ephemeral", &wt_ref_commit],
+    );
+
+    // 3. Worktree containing BOTH `target/` (`cargo-target`) AND a tiny `__pycache__` (ignored):
+    //    both target and worktree removed in one apply!
+    let wt_combo = root.join("wt-combo");
+    add_pushed_worktree(&main_repo, &wt_combo, "feat-combo");
+    fs::write(wt_combo.join(".gitignore"), b"target/\n__pycache__/\n").unwrap();
+    fs::write(wt_combo.join("Cargo.toml"), b"[package]\nname=\"demo\"\n").unwrap();
+    git_cmd(&wt_combo, &["add", ".gitignore", "Cargo.toml"]);
+    git_cmd(&wt_combo, &["commit", "-m", "add cargo and gitignore"]);
+    git_cmd(&wt_combo, &["push", "origin", "feat-combo"]);
+    create_cargo_target(&wt_combo.join("target"));
+    fs::create_dir_all(wt_combo.join("__pycache__")).unwrap();
+    fs::write(wt_combo.join("__pycache__/x.pyc"), b"\x00\x01").unwrap();
+
+    // 4. Worktree with `status.showUntrackedFiles=no` and an untracked file: must be REFUSED!
+    let wt_untracked = root.join("wt-untracked");
+    add_pushed_worktree(&main_repo, &wt_untracked, "feat-untracked");
+    git_cmd(&main_repo, &["config", "status.showUntrackedFiles", "no"]);
+    fs::write(wt_untracked.join("unsaved.txt"), b"important").unwrap();
+
+    let out = run_prune(
+        &env,
+        &[
+            root.to_str().unwrap(),
+            "--apply",
+            "--yes",
+            "--kind",
+            "cargo-target,worktree",
+            "--older-than",
+            "0",
+            "--min-size",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = parse_and_validate_report(&out.stdout);
+
+    assert!(!wt_clean.exists());
+    assert!(!wt_rescue.exists());
+    assert!(!wt_combo.exists());
+    assert!(
+        wt_untracked.exists(),
+        "untracked worktree must survive even with showUntrackedFiles=no"
+    );
+    assert_eq!(
+        fs::read(wt_untracked.join("unsaved.txt")).unwrap(),
+        b"important"
+    );
+
+    // Branches MUST still exist!
+    for branch in ["feat-survive", "feat-rescue", "feat-combo"] {
+        let ref_out = git_cmd(
+            &main_repo,
+            &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+        );
+        assert!(
+            !ref_out.trim().is_empty(),
+            "branch {branch} must survive worktree removal"
+        );
+    }
+
+    // Rescue refs MUST be listed in receipt and preserve BOTH reflog-only and refs/worktree commits!
+    let rescue_item = report
+        .items
+        .iter()
+        .find(|i| i.path.ends_with("wt-rescue"))
+        .expect("wt-rescue item in report");
+    assert_eq!(rescue_item.result, Some(PruneApplyResult::Removed));
+    let rescue_refs = &rescue_item.repository.as_ref().unwrap().rescue_refs;
+    assert!(
+        rescue_refs.len() >= 2,
+        "expected rescue refs for both reflog-only and refs/worktree commits, got: {rescue_refs:?}"
+    );
+    let mut rescued_oids = Vec::new();
+    for r in rescue_refs {
+        assert!(
+            r.starts_with("refs/runleash/rescue/"),
+            "unexpected rescue ref name: {r}"
+        );
+        let resolved = git_cmd(&main_repo, &["rev-parse", r]).trim().to_owned();
+        rescued_oids.push(resolved);
+    }
+    assert!(
+        rescued_oids.contains(&reflog_only_oid),
+        "reflog-only commit {reflog_only_oid} missing from rescue refs {rescued_oids:?}"
+    );
+    assert!(
+        rescued_oids.contains(&wt_ref_commit),
+        "refs/worktree commit {wt_ref_commit} missing from rescue refs {rescued_oids:?}"
+    );
+}
+
+#[test]
+fn reaper_m10_post_scan_open_handle_and_detached_head_commit_during_apply() {
+    use std::io::{BufRead, BufReader};
+
+    use runleash_core::reason::PruneApplyResult;
+    use runleash_core::traits::{Journal, JournalRecordKind, LiveRuns};
+    use runleash_prune::apply::{
+        ApplyFaultPoint, ApplyOptions, FaultAction, apply_plan_with_hooks,
+    };
+    use runleash_prune::git::CliGitInspector;
+    use runleash_prune::scan::{ScanOptions, scan_roots_with_options};
+    use runleash_sys::unix::flock::current_euid;
+    use runleash_sys::unix::safe_fs::UnixSafeFs;
+    use runleash_testkit::fs::FakeJournal;
+
+    #[derive(Default)]
+    struct NoLiveRuns;
+    impl LiveRuns for NoLiveRuns {
+        fn working_directories(&self) -> std::io::Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let handles = runleash_sys::linux::handles::LinuxHandleProbe;
+    #[cfg(target_os = "macos")]
+    let handles = runleash_sys::macos::handles::MacOsHandleProbe;
+
+    // 1. Real process opens a handle inside the renamed directory after the first scan ->
+    //    Step 6 detects IN_USE and restores contents intact!
+    {
+        let env = TestEnv::new().expect("create test env");
+        let root = fs::canonicalize(env.root_dir())
+            .unwrap()
+            .join("post-handle");
+        let venv = root.join("app/.venv");
+        create_venv_layout(&venv, false, false);
+        fs::write(venv.join("lib/sentinel.txt"), b"keep-intact").unwrap();
+
+        let safe_fs = UnixSafeFs;
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let live = NoLiveRuns;
+        let scan_opts = ScanOptions {
+            older_than: Duration::ZERO,
+            min_size_bytes: 0,
+            current_uid: current_euid(),
+            ..ScanOptions::default()
+        };
+        let plan = scan_roots_with_options(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&root),
+            &scan_opts,
+        )
+        .unwrap();
+        assert_eq!(plan.totals.remove_count, 1);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "e2e-handle".to_owned(),
+            roots: vec![root.clone()],
+            scan_options: scan_opts,
+        };
+
+        let mut spawned_holder: Option<std::process::Child> = None;
+        let mut hook = |pt: ApplyFaultPoint<'_>| {
+            if let ApplyFaultPoint::AfterRenameToTrash { trash_path, .. } = pt {
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", "echo ready; exec /bin/sleep 30"])
+                    .current_dir(trash_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn handle holder");
+                let mut line = String::new();
+                let stdout = child.stdout.take().unwrap();
+                let mut reader = BufReader::new(stdout);
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "ready");
+                spawned_holder = Some(child);
+            }
+            FaultAction::Continue
+        };
+
+        let out = apply_plan_with_hooks(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            &mut journal,
+            &plan,
+            &apply_opts,
+            &mut hook,
+        )
+        .unwrap();
+
+        if let Some(mut child) = spawned_holder {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        assert!(out.any_issue);
+        assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Restored));
+        assert_eq!(
+            fs::read(venv.join("lib/sentinel.txt")).unwrap(),
+            b"keep-intact"
+        );
+        assert!(journal.unfinished().unwrap().is_empty());
+        assert!(
+            journal
+                .records
+                .iter()
+                .any(|r| r.kind == JournalRecordKind::Restored)
+        );
+    }
+
+    // 2. Real commit on detached HEAD made during artifact removal refuses the worktree!
+    {
+        let env = TestEnv::new().expect("create test env");
+        let root = fs::canonicalize(env.root_dir())
+            .unwrap()
+            .join("detached-race");
+        fs::create_dir_all(&root).unwrap();
+        let (_origin, main_repo) = init_repo_with_origin(&root);
+
+        let wt = root.join("wt-detached");
+        git_cmd(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        fs::write(wt.join(".gitignore"), b".venv/\n").unwrap();
+        git_cmd(&wt, &["add", ".gitignore"]);
+        git_cmd(&wt, &["commit", "-m", "add gitignore"]);
+        git_cmd(&wt, &["push", "origin", "HEAD:refs/heads/detached-base"]);
+        create_venv_layout(&wt.join(".venv"), false, false);
+
+        let safe_fs = UnixSafeFs;
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let live = NoLiveRuns;
+        let scan_opts = ScanOptions {
+            kinds: vec![ArtifactKind::Worktree],
+            older_than: Duration::ZERO,
+            min_size_bytes: 0,
+            current_uid: current_euid(),
+            ..ScanOptions::default()
+        };
+        let plan = scan_roots_with_options(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&root),
+            &scan_opts,
+        )
+        .unwrap();
+        assert_eq!(find_item(&plan, &wt).decision, PruneDecision::Remove);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "e2e-detached".to_owned(),
+            roots: vec![root.clone()],
+            scan_options: scan_opts,
+        };
+
+        let mut hook = |pt: ApplyFaultPoint<'_>| {
+            if let ApplyFaultPoint::AfterWorktreeArtifactsRemoved { worktree_root, .. } = pt {
+                fs::write(
+                    worktree_root.join("new-work.txt"),
+                    b"commit on detached HEAD\n",
+                )
+                .unwrap();
+                git_cmd(worktree_root, &["add", "new-work.txt"]);
+                git_cmd(
+                    worktree_root,
+                    &["commit", "-m", "concurrent detached commit"],
+                );
+            }
+            FaultAction::Continue
+        };
+
+        let out = apply_plan_with_hooks(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            &mut journal,
+            &plan,
+            &apply_opts,
+            &mut hook,
+        )
+        .unwrap();
+
+        assert!(out.any_issue);
+        let wt_res = find_item(&out.report, &wt);
+        assert_eq!(wt_res.decision, PruneDecision::Keep);
+        assert_eq!(wt_res.result, Some(PruneApplyResult::Refused));
+        assert!(
+            wt.exists(),
+            "worktree with concurrent detached commit must survive!"
+        );
+        assert_eq!(
+            fs::read(wt.join("new-work.txt")).unwrap(),
+            b"commit on detached HEAD\n"
+        );
+    }
 }

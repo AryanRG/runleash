@@ -434,6 +434,15 @@ impl<F: SafeFs> CliGitInspector<F> {
 
 impl<F: SafeFs> GitInspector for CliGitInspector<F> {
     fn verify_identity(&self, worktree: &Path) -> Result<RepoIdentity, GitError> {
+        // Evict any previously cached verification for this path before re-verifying fresh.
+        if let Ok(resolved) = self.fs.resolve(worktree) {
+            let mut guard = self
+                .verified
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&resolved.path);
+        }
+
         // Step 0: Require Git >= 2.36.
         let version = self.git_version()?;
 
@@ -707,17 +716,30 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
     }
 
     fn remove_worktree(&self, worktree: &Path) -> Result<(), GitError> {
-        // Re-verify fresh before worktree removal, and run WITHOUT timeout and WITHOUT `--force`.
+        // Re-verify fresh before worktree removal, refuse main worktrees, and run
+        // from `common_dir` WITHOUT timeout and WITHOUT `--force` (section 3.5.8).
         let identity = self.verify_identity(worktree)?;
-        let _ = self.run_git_hardened(
-            &identity.worktree_root,
+        if !identity.is_linked_worktree {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove main worktree `{}`",
+                identity.worktree_root.to_string_lossy()
+            )));
+        }
+        let res = self.run_git_hardened(
+            &identity.common_dir,
             &[
                 OsStr::new("worktree"),
                 OsStr::new("remove"),
                 identity.worktree_root.as_os_str(),
             ],
             None,
-        )?;
+        );
+        let mut guard = self
+            .verified
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&identity.worktree_root);
+        let _ = res?;
         Ok(())
     }
 }
