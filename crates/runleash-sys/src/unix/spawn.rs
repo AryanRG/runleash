@@ -231,11 +231,18 @@ pub fn wait_child_nowait(pid: i32) -> io::Result<ChildWaitStatus> {
             WaitId::Pid(rpid),
             WaitidOptions::EXITED | WaitidOptions::NOWAIT,
         ) {
-            Ok(Some(status)) => return Ok(convert_waitid_status(status)),
+            Ok(Some(status)) => {
+                if let Some(converted) = convert_waitid_status(status) {
+                    return Ok(converted);
+                }
+                // On macOS, `waitid(P_PID, pid, WEXITED | WNOWAIT)` can wake up with a
+                // non-exit status (such as `CLD_STOPPED`) when the child receives `SIGSTOP`.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
             Ok(None) => {
-                // On macOS, `waitid(P_PID, pid, WEXITED | WNOWAIT)` can return `si_pid == 0`
-                // (`Ok(None)`) when the child receives `SIGSTOP`. Sleep briefly and keep
-                // waiting until the child actually exits.
+                // On macOS, `waitid(P_PID, pid, WEXITED | WNOWAIT)` can also return
+                // `si_pid == 0` (`Ok(None)`) when the child receives `SIGSTOP`.
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
@@ -259,7 +266,7 @@ pub fn try_wait_child_nowait(pid: i32) -> io::Result<Option<ChildWaitStatus>> {
             WaitId::Pid(rpid),
             WaitidOptions::EXITED | WaitidOptions::NOWAIT | WaitidOptions::NOHANG,
         ) {
-            Ok(Some(status)) => return Ok(Some(convert_waitid_status(status))),
+            Ok(Some(status)) => return Ok(convert_waitid_status(status)),
             Ok(None) => return Ok(None),
             Err(Errno::INTR) => continue,
             Err(err) => return Err(io::Error::from(err)),
@@ -319,13 +326,13 @@ pub fn sigkill_direct_child(pid: i32) -> io::Result<()> {
     rustix::process::kill_process(rpid, RustixSignal::Kill).map_err(io::Error::from)
 }
 
-fn convert_waitid_status(status: rustix::process::WaitidStatus) -> ChildWaitStatus {
+fn convert_waitid_status(status: rustix::process::WaitidStatus) -> Option<ChildWaitStatus> {
     if let Some(code) = status.exit_status() {
-        ChildWaitStatus::Exited(code as i32)
+        Some(ChildWaitStatus::Exited(code as i32))
     } else if let Some(sig) = status.terminating_signal() {
-        ChildWaitStatus::Signaled(sig as i32)
+        Some(ChildWaitStatus::Signaled(sig as i32))
     } else {
-        ChildWaitStatus::Exited(0)
+        None
     }
 }
 
