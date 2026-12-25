@@ -169,7 +169,7 @@ jobs:
                 printf "%s\n" "$check_out"
                 runleash --no-project-config run -- true >&2
               ')
-            jq -e '.schema == "runleash.check/v1" and ((.warnings // []) | index("home_from_env") != null)' <<<"$check_out" >/dev/null
+            jq -e '.schema == "runleash.check/v1" and ((.degraded // []) | index("home_from_env") != null)' <<<"$check_out" >/dev/null
             echo "unmapped_uid_smoke=pass" >> "dist/meta-${TARGET}.txt"
           fi
 

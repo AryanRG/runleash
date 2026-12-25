@@ -47,7 +47,7 @@ Note that a daemon **started by** the governed run itself is tracked and stopped
 - **`git worktree remove` window**: see [docs/prune-safety.md](prune-safety.md#documented-edge-cases) for the step 3 artifact-removal ordering and the short window between step 5 verification and step 7 `git worktree remove`.
 - **Consumer graph scope**: external dependencies are only detected within the requested roots, worktrees of repositories found there, and `[prune] consumer_roots`. Consumers elsewhere on disk are invisible.
 - **Config and state paths**: `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are intentionally not honored so agent wrappers that override XDG or `HOME` variables cannot split one user's machine into separate slot queues.
-- **macOS notarization**: v0.1 release binaries are not Apple-notarized; Homebrew and `cargo install` are the recommended installation methods on macOS.
+- **macOS notarization**: v0.1 release binaries are not Apple-notarized; `cargo install` is the recommended installation method on macOS (a Homebrew tap is planned).
 
 ## Section 2.4 measured performance and binary size
 

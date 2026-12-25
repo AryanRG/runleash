@@ -1926,6 +1926,7 @@ fn run_supervisor_with_probes(
     });
 
     let has_survivors = !survivor_entries.is_empty();
+    let reap_incomplete = has_survivors || warnings.contains(&RunWarning::ReapIncomplete);
     let (outcome, reason, final_exit) = if let Some(limit) = limit_hit {
         if has_survivors {
             push_warning_unique(&mut warnings, RunWarning::ReapIncomplete);
@@ -1967,7 +1968,7 @@ fn run_supervisor_with_probes(
             Some(RunReason::Cancelled),
             exit_code::from_signal(sig),
         )
-    } else if has_survivors {
+    } else if reap_incomplete {
         (
             RunOutcome::InternalError,
             Some(RunReason::ReapIncomplete),
