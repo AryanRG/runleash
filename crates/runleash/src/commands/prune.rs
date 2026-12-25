@@ -34,7 +34,8 @@ use runleash_prune::journal::{
 };
 use runleash_prune::plan::{deserialize_plan, intersect_with_plan_for_apply, serialize_plan};
 use runleash_prune::scan::{
-    DEFAULT_ARTIFACT_KINDS, ScanOptions, scan_roots_with_options, validate_scan_root,
+    DEFAULT_ARTIFACT_KINDS, ScanOptions, scan_roots_for_apply, scan_roots_with_options,
+    validate_scan_root,
 };
 use runleash_sys::unix::flock::{
     FileLock, current_euid, detect_network_fs, ensure_private_file, format_flock_unsupported,
@@ -349,6 +350,8 @@ pub fn execute(cli: &Cli, args: &PruneArgs) -> i32 {
             older_than,
             min_size_bytes,
             keep: keep_paths,
+            recovery_keep: Vec::new(),
+            approved_activity: None,
             consumer_roots,
             agent_names: loaded.resolved.config.check.agent_names.clone(),
             current_uid: euid,
@@ -431,6 +434,7 @@ pub fn execute(cli: &Cli, args: &PruneArgs) -> i32 {
 
     let recovery = match recover_unfinished(
         &fs,
+        &git,
         &mut journal,
         &raw_roots,
         loaded.home_dir.as_deref(),
@@ -459,11 +463,13 @@ pub fn execute(cli: &Cli, args: &PruneArgs) -> i32 {
 
     // 3. Always scan fresh after recovery.
     let has_worktrees_kind = kinds.contains(&ArtifactKind::Worktree);
-    let scan_options = ScanOptions {
+    let mut scan_options = ScanOptions {
         kinds,
         older_than,
         min_size_bytes,
         keep: keep_paths,
+        recovery_keep: recovery.protected_paths,
+        approved_activity: None,
         consumer_roots,
         agent_names: loaded.resolved.config.check.agent_names.clone(),
         current_uid: euid,
@@ -475,7 +481,7 @@ pub fn execute(cli: &Cli, args: &PruneArgs) -> i32 {
     };
 
     let fresh_report =
-        match scan_roots_with_options(&fs, &handles, &git, &live_runs, &raw_roots, &scan_options) {
+        match scan_roots_for_apply(&fs, &handles, &git, &live_runs, &raw_roots, &mut scan_options) {
             Ok(report) => report,
             Err(err) => {
                 emit_error(&format!("prune scan failed: {err}"));

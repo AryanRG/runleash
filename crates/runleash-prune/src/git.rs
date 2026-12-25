@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 
 use runleash_core::paths::{PathMatchOptions, relative_components};
 use runleash_core::traits::{
-    FileKind, GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport, WorktreeInfo,
+    FileId, FileKind, GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport,
+    WorktreeInfo,
 };
 
 use crate::read_dir_sorted;
-use crate::repo::{find_and_verify_fs_identity, resolved_paths_equal};
+use crate::repo::{find_and_verify_fs_identity, resolved_paths_equal, stat_path_entry};
 
 /// Minimum Git version required for `git worktree list --porcelain -z` (section 3.5.6).
 pub const MIN_GIT_VERSION: (u32, u32) = (2, 36);
@@ -618,8 +619,13 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
             })?
         };
 
-        let mut args: Vec<&OsStr> =
-            vec![OsStr::new("ls-files"), OsStr::new("-z"), OsStr::new("--")];
+        // A directory name may itself contain Git pathspec magic or glob characters.
+        let mut args: Vec<&OsStr> = vec![
+            OsStr::new("--literal-pathspecs"),
+            OsStr::new("ls-files"),
+            OsStr::new("-z"),
+            OsStr::new("--"),
+        ];
         if !rel_dir.as_os_str().is_empty() {
             args.push(rel_dir.as_os_str());
         }
@@ -828,6 +834,73 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
         guard.remove(&identity.worktree_root);
         let _ = res?;
         Ok(())
+    }
+}
+
+/// The worktree may already be gone. Query the common repository directly,
+/// including when its refs are stored in reftable.
+pub trait BranchInspector {
+    fn branch_exists(
+        &self,
+        common: &Path,
+        expected_id: Option<FileId>,
+        branch: &str,
+    ) -> Result<bool, GitError>;
+}
+
+impl<F: SafeFs> BranchInspector for CliGitInspector<F> {
+    fn branch_exists(
+        &self,
+        common: &Path,
+        expected_id: Option<FileId>,
+        branch: &str,
+    ) -> Result<bool, GitError> {
+        let st = stat_path_entry(&self.fs, common).map_err(GitError::Io)?;
+        let resolved = self.fs.resolve(common).map_err(GitError::Io)?;
+        if st.kind != FileKind::Directory
+            || st.uid != self.expected_uid
+            || expected_id.is_some_and(|id| id != st.id)
+            || resolved.path != common
+        {
+            return Err(GitError::IdentityCheckFailed(
+                "cannot verify common Git directory".to_owned(),
+            ));
+        }
+        let version = self.git_version()?;
+        self.inspect_repo_config(common, version)?;
+        let git_dir = self.run_git_hardened(
+            common,
+            &[OsStr::new("rev-parse"), OsStr::new("--absolute-git-dir")],
+            Some(self.timeout),
+        )?;
+        let actual = self
+            .fs
+            .resolve(&trim_trailing_newline_path(&git_dir))
+            .map_err(GitError::Io)?;
+        if !resolved_paths_equal(&resolved, &actual, st.id) {
+            return Err(GitError::IdentityCheckFailed(
+                "Git did not open the expected common directory".to_owned(),
+            ));
+        }
+
+        // Worktree porcelain and status both supply short branch names.
+        let full_ref = format!("refs/heads/{branch}");
+        match self.run_git_hardened(
+            common,
+            &[
+                OsStr::new("show-ref"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new(&full_ref),
+            ],
+            Some(self.timeout),
+        ) {
+            Ok(_) => Ok(true),
+            Err(GitError::CommandFailed {
+                status: Some(1), ..
+            }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 
