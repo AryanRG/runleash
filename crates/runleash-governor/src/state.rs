@@ -1,16 +1,34 @@
 //! State directory layout, phase transitions, run records, and retention (sections 3.3.3, 3.7.3).
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use runleash_core::config::ReceiptsConfig;
+use runleash_core::reason::{RunOutcome, RunReason, RunWarning};
+use runleash_core::schema::RUN_SCHEMA_V1;
+use runleash_core::schema::run::{
+    DiskReceipt, LogReceipt, ReapProcessEntry, ReapReceipt, RunLimitsDoc, RunReceipt,
+};
+use runleash_core::traits::{FileKind, ProcId, ProcessControl, ProcessTable, SafeFs, Signal};
+use runleash_core::tree::boot_id_matches;
 use runleash_sys::unix::flock::{
-    current_euid, ensure_private_file, open_regular_readonly, verify_and_chmod_private_dir,
+    FileLock, current_euid, ensure_private_file, is_locked_by_other, open_regular_readonly,
+    verify_and_chmod_private_dir,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::guardian::{PersistedRunRecord, reap_for_recovery};
+use crate::receipt::{
+    encode_json_path, format_utc_rfc3339, normalize_memory_receipt, push_warning_unique,
+    remove_reserve, write_receipt_no_replace,
+};
+use crate::tmpdir::remove_run_tmp_dir;
 
 /// Exact number of zero-padded decimal digits in a ticket filename (`u64` max is 20 digits).
 pub const TICKET_FILENAME_DIGITS: usize = 20;
@@ -166,6 +184,10 @@ pub struct RunRecord {
     pub memory_cap_bytes: Option<u64>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_now_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 impl RunRecord {
@@ -188,6 +210,8 @@ impl RunRecord {
             tmp_dir_bytes: None,
             memory_cap_bytes: None,
             timeout_ms: None,
+            memory_now_bytes: None,
+            elapsed_ms: None,
         }
     }
 
@@ -515,6 +539,11 @@ impl StateLayout {
     }
 
     #[must_use]
+    pub fn retention_stamp_path(&self) -> PathBuf {
+        self.root.join("retention.last")
+    }
+
+    #[must_use]
     pub fn queue_dir(&self) -> PathBuf {
         self.root.join("queue")
     }
@@ -631,6 +660,637 @@ impl StateLayout {
     pub fn read_phase(&self, run_dir: &Path) -> io::Result<Option<RunPhase>> {
         read_phase_in_dir(run_dir)
     }
+}
+
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, with optional fractional
+/// seconds) into a [`SystemTime`].
+#[must_use]
+pub fn parse_utc_rfc3339(text: &str) -> Option<SystemTime> {
+    let trimmed = text.trim();
+    let without_z = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))?;
+    let (date_part, time_part) = without_z
+        .split_once('T')
+        .or_else(|| without_z.split_once('t'))?;
+    let mut date_iter = date_part.split('-');
+    let year: i64 = date_iter.next()?.parse().ok()?;
+    let month: u32 = date_iter.next()?.parse().ok()?;
+    let day: u32 = date_iter.next()?.parse().ok()?;
+    if date_iter.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (hms, frac_nanos) = match time_part.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut nanos: u32 = 0;
+            let mut scale: u32 = 100_000_000;
+            for b in frac.bytes().take(9) {
+                nanos = nanos.saturating_add(u32::from(b - b'0').saturating_mul(scale));
+                scale /= 10;
+            }
+            (hms, nanos)
+        }
+        None => (time_part, 0),
+    };
+
+    let mut time_iter = hms.split(':');
+    let hour: u64 = time_iter.next()?.parse().ok()?;
+    let minute: u64 = time_iter.next()?.parse().ok()?;
+    let second: u64 = time_iter.next()?.parse().ok()?;
+    if time_iter.next().is_some() || hour >= 24 || minute >= 60 || second > 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    let total_secs = u64::try_from(days)
+        .ok()?
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second.min(59))?;
+    UNIX_EPOCH.checked_add(Duration::new(total_secs, frac_nanos))
+}
+
+/// Inverse of Howard Hinnant's civil-from-days algorithm (Y/M/D -> days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = u64::try_from(y - era * 400).ok()?;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let doe_i64 = i64::try_from(doe).ok()?;
+    Some(era * 146_097 + doe_i64 - 719_468)
+}
+
+/// A stale run record claimed under `admission.lock` by locking its `run.lock` and
+/// advancing its phase to `reaping` (section 5.3).
+///
+/// The caller releases `admission.lock` BEFORE performing slow reaping and cleanup on
+/// this record.
+#[derive(Debug)]
+pub struct ClaimedStaleRun {
+    pub run_id: String,
+    pub run_dir: PathBuf,
+    pub run_lock: FileLock,
+}
+
+/// Result of cleaning up one claimed stale run record (section 5.3).
+#[derive(Clone, Debug, Default)]
+pub struct StaleCleanupReport {
+    pub signals_sent: Vec<Signal>,
+    pub survivors: Vec<ReapProcessEntry>,
+    pub skipped_signalling_earlier_boot: bool,
+    pub tmp_removed: bool,
+    pub receipt_written: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Cleans up a stale run record claimed under `admission.lock` (section 5.3).
+///
+/// Must be called AFTER `admission.lock` has been released. Runs:
+/// 1. Reads `run.json` (quarantining corrupt `run.json` to `run.json.corrupt`).
+/// 2. Checks `boot_id`: records from an earlier boot skip signalling and only clean files.
+/// 3. For same-boot records, runs the section 4.5 recovery tracker and full reap sequence
+///    until a fresh scan finds nothing (never signalling unverified session members, R3).
+/// 4. Removes the temp directory via `SafeFs` after verifying `(dev, ino)` unless `keep_tmp`.
+/// 5. Publishes a `supervisor_lost` receipt with no-replace rename if none exists.
+/// 6. Sets phase to `finished` (even if survivors remain so the queue never stalls) and
+///    releases `claimed.run_lock`.
+pub fn cleanup_claimed_stale_run<F: SafeFs>(
+    claimed: ClaimedStaleRun,
+    table: &dyn ProcessTable,
+    control: &dyn ProcessControl,
+    safe_fs: &F,
+    current_boot: Option<&str>,
+) -> StaleCleanupReport {
+    let ClaimedStaleRun {
+        run_id,
+        run_dir,
+        run_lock,
+    } = claimed;
+    let mut report = StaleCleanupReport::default();
+
+    let record = match PersistedRunRecord::read_from_dir(&run_dir) {
+        Ok(rec) => rec,
+        Err(err) => {
+            let run_json_path = run_dir.join("run.json");
+            if err.kind() == io::ErrorKind::InvalidData {
+                match quarantine_corrupt(&run_json_path) {
+                    Ok(Some(dest)) => report.warnings.push(format!(
+                        "corrupt run record `{}` quarantined to `{}`",
+                        run_json_path.display(),
+                        dest.display()
+                    )),
+                    Ok(None) => {}
+                    Err(qerr) => report.warnings.push(format!(
+                        "corrupt run record `{}` could not be quarantined: {qerr}",
+                        run_json_path.display()
+                    )),
+                }
+            } else {
+                report.warnings.push(format!(
+                    "stale run `{run_id}` has unreadable run.json: {err}"
+                ));
+            }
+            remove_reserve(&run_dir);
+            finalize_phase_finished(&run_dir);
+            drop(run_lock);
+            return report;
+        }
+    };
+
+    let mut receipt_warnings = record.warnings.clone();
+    let same_boot = boot_id_matches(record.base.boot_id.as_deref(), current_boot);
+
+    let (signals_sent, survivors) = if !same_boot {
+        report.skipped_signalling_earlier_boot = true;
+        (Vec::new(), Vec::new())
+    } else {
+        let leader = record.leader.filter(|l| l.pid > 1);
+        let mut stored_identities: HashSet<ProcId> = HashSet::new();
+        for &id in &record.tracked {
+            if id.pid > 1 && id.start.is_some() {
+                stored_identities.insert(id);
+            }
+        }
+        if let Some(l) = leader {
+            if l.start.is_some() {
+                stored_identities.insert(l);
+            }
+        }
+
+        let my_pid = i32::try_from(std::process::id()).unwrap_or(0);
+        let mut excluded_pids = HashSet::new();
+        if my_pid > 1 {
+            excluded_pids.insert(my_pid);
+        }
+        if record.supervisor_pid > 1 {
+            excluded_pids.insert(record.supervisor_pid);
+        }
+        if let Some(gpid) = record.guardian_pid {
+            if gpid > 1 {
+                excluded_pids.insert(gpid);
+            }
+        }
+
+        reap_for_recovery(
+            table,
+            control,
+            leader,
+            &stored_identities,
+            &record.output_pipes,
+            Some(OsStr::new(&record.base.run_id)),
+            &excluded_pids,
+            true,
+            Duration::from_millis(record.grace_interrupt_ms),
+            Duration::from_millis(record.grace_terminate_ms),
+            Duration::from_millis(record.grace_kill_ms),
+            &mut receipt_warnings,
+        )
+    };
+
+    // Remove temp directory via SafeFs after verifying stored (dev, ino), unless keep_tmp.
+    let tmp_path_opt = record.tmp_dir_path();
+    let (tmp_removed, kept_tmp_path, kept_tmp_path_b64) = if record.base.keep_tmp {
+        let (p, b64) = tmp_path_opt
+            .as_deref()
+            .map(encode_json_path)
+            .map_or((None, None), |(s, b)| (Some(s), b));
+        (false, p, b64)
+    } else if let (Some(tmp_path), Some(expected_id)) = (&tmp_path_opt, record.tmp_file_id) {
+        match remove_run_tmp_dir(safe_fs, tmp_path, expected_id) {
+            Ok(()) => (true, None, None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (true, None, None),
+            Err(_) => {
+                push_warning_unique(&mut receipt_warnings, RunWarning::CleanupFailed);
+                (false, None, None)
+            }
+        }
+    } else {
+        (true, None, None)
+    };
+
+    remove_reserve(&run_dir);
+
+    let receipt = build_cleaner_supervisor_lost_receipt(
+        &record,
+        signals_sent.clone(),
+        survivors.clone(),
+        tmp_removed,
+        kept_tmp_path,
+        kept_tmp_path_b64,
+        receipt_warnings,
+    );
+    let receipt_path = run_dir.join("receipt.json");
+    match write_receipt_no_replace(safe_fs, &receipt_path, &receipt) {
+        Ok(outcome) => {
+            report.receipt_written = outcome == crate::receipt::ReceiptWriteOutcome::Written;
+        }
+        Err(err) => {
+            report.warnings.push(format!(
+                "failed to write supervisor_lost receipt for stale run `{run_id}`: {err}"
+            ));
+        }
+    }
+
+    finalize_phase_finished(&run_dir);
+
+    report.signals_sent = signals_sent;
+    report.survivors = survivors;
+    report.tmp_removed = tmp_removed;
+
+    drop(run_lock);
+    report
+}
+
+fn finalize_phase_finished(run_dir: &Path) {
+    if transition_phase(run_dir, RunPhase::Reaping, RunPhase::Finished).is_ok() {
+        return;
+    }
+    if transition_phase(run_dir, RunPhase::Running, RunPhase::Finished).is_ok() {
+        return;
+    }
+    if matches!(read_phase_in_dir(run_dir), Ok(Some(RunPhase::Finished))) {
+        return;
+    }
+    let path = run_dir.join(RunPhase::Finished.file_name());
+    if let Ok(file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(&path)
+    {
+        let _ = file.sync_all();
+    }
+}
+
+fn build_cleaner_supervisor_lost_receipt(
+    record: &PersistedRunRecord,
+    signals: Vec<Signal>,
+    survivors: Vec<ReapProcessEntry>,
+    tmp_removed: bool,
+    tmp_path: Option<String>,
+    tmp_path_b64: Option<String>,
+    warnings: Vec<RunWarning>,
+) -> RunReceipt {
+    let now = SystemTime::now();
+    let now_rfc3339 = format_utc_rfc3339(now);
+    let cwd_path = record.base.cwd_path();
+    let (cwd, cwd_b64) = encode_json_path(&cwd_path);
+
+    let limits = record.limits.clone().unwrap_or(RunLimitsDoc {
+        memory_bytes: record.base.memory_cap_bytes.unwrap_or(0),
+        timeout_ms: record.base.timeout_ms,
+        disk_floor_bytes: 0,
+        log_cap_bytes: 0,
+    });
+
+    let elapsed_ms = record
+        .base
+        .started_at
+        .as_deref()
+        .and_then(parse_utc_rfc3339)
+        .and_then(|start| now.duration_since(start).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .or(record.base.elapsed_ms)
+        .unwrap_or(0);
+
+    let memory = record.memory.clone().map(normalize_memory_receipt);
+    let disk = record
+        .disk_min_free_bytes
+        .map(|min_free_bytes| DiskReceipt { min_free_bytes });
+    let log = record.log_path.as_ref().map(|path| LogReceipt {
+        path: path.clone(),
+        path_b64: record.log_path_b64.clone(),
+        bytes: record.log_bytes,
+        truncated: record.log_truncated,
+    });
+
+    RunReceipt {
+        schema: RUN_SCHEMA_V1.to_owned(),
+        run_id: record.base.run_id.clone(),
+        runleash_version: if record.runleash_version.is_empty() {
+            env!("CARGO_PKG_VERSION").to_owned()
+        } else {
+            record.runleash_version.clone()
+        },
+        label: record.base.label.clone(),
+        command: record.command.clone(),
+        cwd,
+        cwd_b64,
+        outcome: RunOutcome::SupervisorLost,
+        reason: Some(RunReason::SupervisorLost),
+        exit_code: None,
+        workload: None,
+        queued_at: record
+            .base
+            .queued_at
+            .clone()
+            .unwrap_or_else(|| now_rfc3339.clone()),
+        started_at: record.base.started_at.clone(),
+        finished_at: now_rfc3339,
+        queue_ms: record.queue_ms,
+        elapsed_ms,
+        slot: record.base.slot,
+        limits,
+        memory,
+        disk,
+        log,
+        reap: Some(ReapReceipt {
+            signals,
+            lingering: Vec::new(),
+            survivors,
+            tmp_removed,
+            tmp_path,
+            tmp_path_b64,
+        }),
+        warnings,
+    }
+}
+
+/// Minimum interval between automatic receipt/log retention passes (section 5.3: 1 hour).
+pub const RETENTION_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// Maximum byte size accepted when reading `retention.last`.
+const MAX_RETENTION_STAMP_BYTES: usize = 64;
+
+/// Summary of one receipt and log retention pass (section 5.3).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct RetentionSummary {
+    pub skipped_throttled: bool,
+    pub runs_removed: usize,
+    pub logs_removed: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Runs receipt and log retention at most once per hour, tracked via `<state>/retention.last`
+/// (section 5.3).
+///
+/// Active and non-finished runs are never deleted. Expired run directories are deleted
+/// oldest-first via [`SafeFs::remove_tree`].
+pub fn run_retention_if_due<F: SafeFs>(
+    layout: &StateLayout,
+    policy: &ReceiptsConfig,
+    safe_fs: &F,
+    now: SystemTime,
+) -> io::Result<RetentionSummary> {
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp_path = layout.retention_stamp_path();
+    let mut warnings = Vec::new();
+
+    match read_regular_capped(&stamp_path, MAX_RETENTION_STAMP_BYTES) {
+        Ok(bytes) => {
+            let parsed = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            match parsed {
+                Some(last_secs) => {
+                    if now_secs >= last_secs
+                        && now_secs.saturating_sub(last_secs) < RETENTION_INTERVAL.as_secs()
+                    {
+                        return Ok(RetentionSummary {
+                            skipped_throttled: true,
+                            ..RetentionSummary::default()
+                        });
+                    }
+                }
+                None => {
+                    if let Ok(Some(dest)) = quarantine_corrupt(&stamp_path) {
+                        warnings.push(format!(
+                            "corrupt retention stamp `{}` quarantined to `{}`",
+                            stamp_path.display(),
+                            dest.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            if let Ok(Some(dest)) = quarantine_corrupt(&stamp_path) {
+                warnings.push(format!(
+                    "corrupt retention stamp `{}` quarantined to `{}`",
+                    stamp_path.display(),
+                    dest.display()
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+
+    let mut summary = run_retention_now(layout, policy, safe_fs, now)?;
+    summary.warnings.extend(warnings);
+    let _ = atomic_write_file(&stamp_path, format!("{now_secs}\n").as_bytes());
+    Ok(summary)
+}
+
+/// Immediately enforces `[receipts]` retention (`keep_days`, `keep_runs`, `max_total_logs`)
+/// oldest-first on finished, unlocked runs (section 5.3).
+pub fn run_retention_now<F: SafeFs>(
+    layout: &StateLayout,
+    policy: &ReceiptsConfig,
+    safe_fs: &F,
+    now: SystemTime,
+) -> io::Result<RetentionSummary> {
+    let runs_dir = layout.runs_dir();
+    let runs_fd = match safe_fs.open_root(&runs_dir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(RetentionSummary::default());
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut entry_names: Vec<OsString> = Vec::new();
+    safe_fs.read_dir(&runs_fd, &mut |name| {
+        entry_names.push(name.to_os_string());
+        std::ops::ControlFlow::Continue(())
+    })?;
+
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    struct RetentionCandidate {
+        run_id: String,
+        name: OsString,
+        file_id: runleash_core::traits::FileId,
+        finished_secs: u64,
+        log_bytes: u64,
+    }
+
+    let mut candidates: Vec<RetentionCandidate> = Vec::new();
+    let mut active_log_bytes: u64 = 0;
+
+    for name in entry_names {
+        let lossy = name.to_string_lossy();
+        if lossy.starts_with(".tmp.") || lossy.ends_with(".corrupt") {
+            continue;
+        }
+        let Ok(st) = safe_fs.lstat_at(&runs_fd, &name) else {
+            continue;
+        };
+        if st.kind != FileKind::Directory {
+            continue;
+        }
+        let run_dir = runs_dir.join(&name);
+
+        let log_bytes = safe_fs
+            .open_dir_beneath(&runs_fd, Path::new(&name))
+            .ok()
+            .and_then(|dir_fd| safe_fs.lstat_at(&dir_fd, OsStr::new("output.log")).ok())
+            .filter(|log_st| log_st.kind == FileKind::Regular)
+            .map_or(0, |log_st| log_st.size);
+
+        // Active, reaping, or still-locked runs are NEVER deleted (section 5.3).
+        let is_finished = matches!(read_phase_in_dir(&run_dir), Ok(Some(RunPhase::Finished)));
+        let lock_held = is_locked_by_other(&run_dir.join("run.lock")).unwrap_or(true);
+        if !is_finished || lock_held {
+            active_log_bytes = active_log_bytes.saturating_add(log_bytes);
+            continue;
+        }
+
+        let finished_secs = finished_timestamp_secs(&run_dir).unwrap_or(0);
+        candidates.push(RetentionCandidate {
+            run_id: lossy.into_owned(),
+            name,
+            file_id: st.id,
+            finished_secs,
+            log_bytes,
+        });
+    }
+
+    // Oldest first; tie-break by lexicographical ULID run_id.
+    candidates.sort_by(|a, b| {
+        a.finished_secs
+            .cmp(&b.finished_secs)
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+
+    let mut summary = RetentionSummary::default();
+    let cutoff_secs = now_secs.saturating_sub(u64::from(policy.keep_days).saturating_mul(86_400));
+
+    let mut kept: Vec<RetentionCandidate> = Vec::with_capacity(candidates.len());
+
+    // Pass 1: Delete finished runs older than `keep_days`.
+    for cand in candidates {
+        if cand.finished_secs < cutoff_secs {
+            if safe_fs
+                .remove_tree(&runs_fd, &cand.name, cand.file_id)
+                .is_ok()
+            {
+                summary.runs_removed += 1;
+            }
+        } else {
+            kept.push(cand);
+        }
+    }
+
+    // Pass 2: Enforce `keep_runs` (oldest first).
+    let mut excess = kept.len().saturating_sub(policy.keep_runs);
+    let mut remaining: Vec<RetentionCandidate> = Vec::with_capacity(kept.len() - excess);
+    for cand in kept {
+        if excess > 0
+            && safe_fs
+                .remove_tree(&runs_fd, &cand.name, cand.file_id)
+                .is_ok()
+        {
+            summary.runs_removed += 1;
+            excess -= 1;
+            continue;
+        }
+        remaining.push(cand);
+    }
+
+    // Pass 3: Enforce `max_total_logs_bytes` by removing oldest finished `output.log` files
+    // (preserving their small `receipt.json` files for `status --recent`).
+    let mut total_log_bytes: u64 = active_log_bytes;
+    for cand in &remaining {
+        total_log_bytes = total_log_bytes.saturating_add(cand.log_bytes);
+    }
+
+    for cand in &mut remaining {
+        if total_log_bytes <= policy.max_total_logs_bytes {
+            break;
+        }
+        if cand.log_bytes == 0 {
+            continue;
+        }
+        // Verify via SafeFs that the run directory and `output.log` are real regular objects
+        // (never following symlinks) before removing `output.log`.
+        let verified_regular = safe_fs
+            .open_dir_beneath(&runs_fd, Path::new(&cand.name))
+            .ok()
+            .and_then(|dir_fd| {
+                let dir_id = safe_fs.identity(&dir_fd).ok()?;
+                if dir_id != cand.file_id {
+                    return None;
+                }
+                safe_fs.lstat_at(&dir_fd, OsStr::new("output.log")).ok()
+            })
+            .is_some_and(|st| st.kind == FileKind::Regular);
+        if verified_regular {
+            let log_path = runs_dir.join(&cand.name).join("output.log");
+            if fs::remove_file(&log_path).is_ok() {
+                total_log_bytes = total_log_bytes.saturating_sub(cand.log_bytes);
+                cand.log_bytes = 0;
+                summary.logs_removed += 1;
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+fn finished_timestamp_secs(run_dir: &Path) -> Option<u64> {
+    if let Ok(bytes) = read_regular_capped(&run_dir.join("receipt.json"), MAX_STATE_JSON_BYTES) {
+        if let Ok(receipt) = serde_json::from_slice::<RunReceipt>(&bytes) {
+            if let Some(t) = parse_utc_rfc3339(&receipt.finished_at) {
+                if let Ok(d) = t.duration_since(UNIX_EPOCH) {
+                    return Some(d.as_secs());
+                }
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(run_dir.join(RunPhase::Finished.file_name())) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(d) = modified.duration_since(UNIX_EPOCH) {
+                return Some(d.as_secs());
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(run_dir) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(d) = modified.duration_since(UNIX_EPOCH) {
+                return Some(d.as_secs());
+            }
+        }
+    }
+    None
 }
 
 fn quarantine_counter_with_warning(path: &Path) -> Vec<String> {
@@ -1031,5 +1691,458 @@ mod tests {
                 prop_assert!(next > t);
             }
         }
+    }
+
+    type RecordedSignal = (Option<i32>, Option<ProcId>, Signal);
+
+    #[derive(Default)]
+    struct FakeCleanupOs {
+        procs: std::sync::Mutex<Vec<runleash_core::traits::ProcInfo>>,
+        signals: std::sync::Mutex<Vec<RecordedSignal>>,
+        kill_on_signal: bool,
+    }
+
+    impl ProcessTable for FakeCleanupOs {
+        fn snapshot(&self) -> io::Result<Vec<runleash_core::traits::ProcInfo>> {
+            Ok(self.procs.lock().unwrap().clone())
+        }
+
+        fn lookup(
+            &self,
+            pid: i32,
+        ) -> Result<runleash_core::traits::ProcInfo, runleash_core::traits::ProbeError> {
+            self.procs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.id.pid == pid)
+                .cloned()
+                .ok_or(runleash_core::traits::ProbeError::Gone)
+        }
+
+        fn run_marker(&self, _id: ProcId) -> runleash_core::traits::RunMarker {
+            runleash_core::traits::RunMarker::Unreadable
+        }
+
+        fn holds_pipe(
+            &self,
+            _id: ProcId,
+            _pipes: &[runleash_core::traits::PipeId],
+        ) -> Result<bool, runleash_core::traits::ProbeError> {
+            Ok(false)
+        }
+
+        fn command(&self, _id: ProcId) -> Option<runleash_core::traits::CommandLine> {
+            None
+        }
+    }
+
+    impl ProcessControl for FakeCleanupOs {
+        fn signal_group(&self, pgid: i32, signal: Signal) -> io::Result<()> {
+            self.signals
+                .lock()
+                .unwrap()
+                .push((Some(pgid), None, signal));
+            if self.kill_on_signal {
+                self.procs.lock().unwrap().retain(|p| p.pgid != pgid);
+            }
+            Ok(())
+        }
+
+        fn signal_process(
+            &self,
+            id: ProcId,
+            signal: Signal,
+        ) -> Result<(), runleash_core::traits::ProbeError> {
+            self.signals.lock().unwrap().push((None, Some(id), signal));
+            if self.kill_on_signal {
+                self.procs.lock().unwrap().retain(|p| p.id != id);
+            }
+            Ok(())
+        }
+    }
+
+    fn make_test_persisted(
+        run_id: &str,
+        boot: Option<&str>,
+        leader: Option<ProcId>,
+        tmp_dir: Option<(&Path, runleash_core::traits::FileId)>,
+        keep_tmp: bool,
+    ) -> PersistedRunRecord {
+        let mut base = RunRecord::new(
+            run_id.to_owned(),
+            "job".to_owned(),
+            Path::new("/tmp"),
+            Some(0),
+        );
+        base.boot_id = boot.map(str::to_owned);
+        base.keep_tmp = keep_tmp;
+        if let Some((p, _)) = tmp_dir {
+            let (lossy, raw) = encode_path(p);
+            base.tmp_dir = Some(lossy);
+            base.tmp_dir_bytes = raw;
+        }
+        PersistedRunRecord {
+            base,
+            runleash_version: "0.1.0".to_owned(),
+            command: vec!["sleep".to_owned(), "60".to_owned()],
+            supervisor_pid: 100,
+            guardian_pid: Some(101),
+            tmp_file_id: tmp_dir.map(|(_, id)| id),
+            tmp_in_memory: false,
+            output_pipes: Vec::new(),
+            grace_interrupt_ms: 10,
+            grace_terminate_ms: 10,
+            grace_kill_ms: 20,
+            limits: None,
+            queue_ms: 0,
+            leader,
+            tracked: leader.into_iter().collect(),
+            memory: None,
+            disk_min_free_bytes: None,
+            log_path: None,
+            log_path_b64: None,
+            log_bytes: 0,
+            log_truncated: false,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parse_utc_rfc3339_round_trips_and_rejects_invalid_strings() {
+        for secs in [
+            0u64,
+            1_768_471_200,
+            1_709_251_199,
+            1_709_251_200,
+            1_893_456_000,
+        ] {
+            let t = UNIX_EPOCH + Duration::from_secs(secs);
+            let s = format_utc_rfc3339(t);
+            assert_eq!(parse_utc_rfc3339(&s), Some(t), "failed for {s}");
+        }
+        // Fractional seconds accepted.
+        assert!(parse_utc_rfc3339("2026-01-15T10:00:00.123Z").is_some());
+        // Invalid dates rejected.
+        assert!(parse_utc_rfc3339("2025-02-29T00:00:00Z").is_none());
+        assert!(parse_utc_rfc3339("not-a-timestamp").is_none());
+        assert!(parse_utc_rfc3339("2026-13-01T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn earlier_boot_stale_record_skips_signalling_and_cleans_files() {
+        let tmp = TempDir::new().unwrap();
+        let layout = StateLayout::new(tmp.path().join("state"));
+        layout.ensure_private_dirs().unwrap();
+
+        let run_tmp = tmp.path().join("rl-oldboot1");
+        fs::create_dir(&run_tmp).unwrap();
+        let run_tmp_meta = fs::symlink_metadata(&run_tmp).unwrap();
+        let run_tmp_id = runleash_core::traits::FileId {
+            device: run_tmp_meta.dev(),
+            inode: run_tmp_meta.ino(),
+        };
+
+        let run_dir = layout.try_run_dir("01OLDBOOT").unwrap();
+        fs::create_dir(&run_dir).unwrap();
+        fs::write(run_dir.join(RunPhase::Reaping.file_name()), b"").unwrap();
+        let leader = ProcId {
+            pid: 5555,
+            start: Some(12345),
+        };
+        let persisted = make_test_persisted(
+            "01OLDBOOT",
+            Some("boot-previous"),
+            Some(leader),
+            Some((&run_tmp, run_tmp_id)),
+            false,
+        );
+        persisted.write_to_dir(&run_dir).unwrap();
+
+        let run_lock = FileLock::try_lock_exclusive(&run_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+        let fake_os = FakeCleanupOs {
+            procs: std::sync::Mutex::new(vec![runleash_core::traits::ProcInfo {
+                id: leader,
+                ppid: 1,
+                pgid: 5555,
+                sid: 5555,
+                uid: 1000,
+                name: OsString::from("unrelated"),
+                zombie: false,
+            }]),
+            signals: std::sync::Mutex::new(Vec::new()),
+            kill_on_signal: true,
+        };
+
+        let report = cleanup_claimed_stale_run(
+            ClaimedStaleRun {
+                run_id: "01OLDBOOT".to_owned(),
+                run_dir: run_dir.clone(),
+                run_lock,
+            },
+            &fake_os,
+            &fake_os,
+            &runleash_sys::unix::safe_fs::UnixSafeFs,
+            Some("boot-current"),
+        );
+
+        assert!(report.skipped_signalling_earlier_boot);
+        assert!(
+            fake_os.signals.lock().unwrap().is_empty(),
+            "earlier-boot record must NEVER send any signal"
+        );
+        assert!(report.tmp_removed);
+        assert!(!run_tmp.exists());
+        assert!(report.receipt_written);
+        assert_eq!(
+            read_phase_in_dir(&run_dir).unwrap(),
+            Some(RunPhase::Finished)
+        );
+
+        let receipt: RunReceipt =
+            serde_json::from_slice(&fs::read(run_dir.join("receipt.json")).unwrap()).unwrap();
+        assert_eq!(receipt.outcome, RunOutcome::SupervisorLost);
+        assert_eq!(receipt.reason, Some(RunReason::SupervisorLost));
+    }
+
+    #[test]
+    fn unverified_session_survivors_are_never_signalled_and_phase_still_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let layout = StateLayout::new(tmp.path().join("state"));
+        layout.ensure_private_dirs().unwrap();
+
+        let run_dir = layout.try_run_dir("01UNVERIFIED").unwrap();
+        fs::create_dir(&run_dir).unwrap();
+        fs::write(run_dir.join(RunPhase::Reaping.file_name()), b"").unwrap();
+        let dead_leader = ProcId {
+            pid: 6000,
+            start: Some(100),
+        };
+        let persisted = make_test_persisted(
+            "01UNVERIFIED",
+            Some("boot-1"),
+            Some(dead_leader),
+            None,
+            false,
+        );
+        persisted.write_to_dir(&run_dir).unwrap();
+
+        let run_lock = FileLock::try_lock_exclusive(&run_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+        // Leader exited; another unknown process sits in session 6000 with unreadable env and
+        // no open output pipe -> session is Unconfirmed, must NOT be signalled (R3)!
+        let fake_os = FakeCleanupOs {
+            procs: std::sync::Mutex::new(vec![runleash_core::traits::ProcInfo {
+                id: ProcId {
+                    pid: 6005,
+                    start: Some(999),
+                },
+                ppid: 1,
+                pgid: 6000,
+                sid: 6000,
+                uid: 1000,
+                name: OsString::from("sleep"),
+                zombie: false,
+            }]),
+            signals: std::sync::Mutex::new(Vec::new()),
+            kill_on_signal: true,
+        };
+
+        let report = cleanup_claimed_stale_run(
+            ClaimedStaleRun {
+                run_id: "01UNVERIFIED".to_owned(),
+                run_dir: run_dir.clone(),
+                run_lock,
+            },
+            &fake_os,
+            &fake_os,
+            &runleash_sys::unix::safe_fs::UnixSafeFs,
+            Some("boot-1"),
+        );
+
+        assert!(
+            fake_os.signals.lock().unwrap().is_empty(),
+            "R3 violated: unverified session member was signalled"
+        );
+        assert_eq!(report.survivors.len(), 1);
+        assert_eq!(report.survivors[0].pid, 6005);
+        assert_eq!(report.survivors[0].status.as_deref(), Some("unverified"));
+        assert_eq!(
+            read_phase_in_dir(&run_dir).unwrap(),
+            Some(RunPhase::Finished)
+        );
+
+        let receipt: RunReceipt =
+            serde_json::from_slice(&fs::read(run_dir.join("receipt.json")).unwrap()).unwrap();
+        assert!(receipt.warnings.contains(&RunWarning::SessionUnconfirmed));
+    }
+
+    #[test]
+    fn corrupt_run_json_during_stale_cleanup_is_quarantined_and_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let layout = StateLayout::new(tmp.path().join("state"));
+        layout.ensure_private_dirs().unwrap();
+
+        let run_dir = layout.try_run_dir("01CORRUPT").unwrap();
+        fs::create_dir(&run_dir).unwrap();
+        fs::write(run_dir.join(RunPhase::Reaping.file_name()), b"").unwrap();
+        fs::write(run_dir.join("run.json"), b"{not valid json").unwrap();
+        let run_lock = FileLock::try_lock_exclusive(&run_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+        let fake_os = FakeCleanupOs::default();
+
+        let report = cleanup_claimed_stale_run(
+            ClaimedStaleRun {
+                run_id: "01CORRUPT".to_owned(),
+                run_dir: run_dir.clone(),
+                run_lock,
+            },
+            &fake_os,
+            &fake_os,
+            &runleash_sys::unix::safe_fs::UnixSafeFs,
+            Some("boot-1"),
+        );
+
+        assert!(run_dir.join("run.json.corrupt").exists());
+        assert!(!run_dir.join("run.json").exists());
+        assert!(!report.warnings.is_empty());
+        assert_eq!(
+            read_phase_in_dir(&run_dir).unwrap(),
+            Some(RunPhase::Finished)
+        );
+    }
+
+    fn write_finished_run_fixture(
+        layout: &StateLayout,
+        run_id: &str,
+        finished_secs: u64,
+        log_size: usize,
+    ) {
+        let dir = layout.try_run_dir(run_id).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(RunPhase::Finished.file_name()), b"").unwrap();
+        fs::write(dir.join("run.lock"), b"").unwrap();
+        if log_size > 0 {
+            fs::write(dir.join("output.log"), vec![b'x'; log_size]).unwrap();
+        }
+        let ts = format_utc_rfc3339(UNIX_EPOCH + Duration::from_secs(finished_secs));
+        let receipt = crate::receipt::build_not_started_receipt(
+            run_id.to_owned(),
+            "0.1.0".to_owned(),
+            run_id.to_owned(),
+            vec!["true".to_owned()],
+            Path::new("/tmp"),
+            RunReason::QueueTimeout,
+            75,
+            ts.clone(),
+            ts,
+            0,
+            RunLimitsDoc {
+                memory_bytes: 1024,
+                timeout_ms: None,
+                disk_floor_bytes: 0,
+                log_cap_bytes: 0,
+            },
+            Vec::new(),
+        );
+        fs::write(
+            dir.join("receipt.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn retention_enforces_keep_days_keep_runs_max_logs_hourly_throttle_and_preserves_active() {
+        let tmp = TempDir::new().unwrap();
+        let layout = StateLayout::new(tmp.path().join("state"));
+        layout.ensure_private_dirs().unwrap();
+
+        let now_secs = 1_768_471_200u64; // 2026-01-15T10:00:00Z
+        let now = UNIX_EPOCH + Duration::from_secs(now_secs);
+
+        // 1. Old finished run (20 days old -> removed by keep_days = 14).
+        write_finished_run_fixture(&layout, "01OLD20D", now_secs - 20 * 86_400, 100);
+        // 2. Three recent finished runs (within 14d), oldest first, 500 bytes log each.
+        write_finished_run_fixture(&layout, "02REC01", now_secs - 3 * 86_400, 500);
+        write_finished_run_fixture(&layout, "03REC02", now_secs - 2 * 86_400, 500);
+        write_finished_run_fixture(&layout, "04REC03", now_secs - 86_400, 500);
+
+        // 3. Active run (phase.running + locked run.lock + huge log) -> MUST NEVER BE TOUCHED!
+        let active_dir = layout.try_run_dir("00ACTIVE").unwrap();
+        fs::create_dir(&active_dir).unwrap();
+        write_initial_phase(&active_dir).unwrap();
+        fs::write(active_dir.join("output.log"), vec![b'a'; 2000]).unwrap();
+        let _active_lock = FileLock::try_lock_exclusive(&active_dir.join("run.lock"))
+            .unwrap()
+            .unwrap();
+
+        let policy = ReceiptsConfig {
+            keep_runs: 2,
+            keep_days: 14,
+            max_total_logs_bytes: 2_600, // active (2000) + 1 recent (500) <= 2600; 2 recent (3000) > 2600
+            record_args: true,
+        };
+
+        let safe_fs = runleash_sys::unix::safe_fs::UnixSafeFs;
+        let summary = run_retention_if_due(&layout, &policy, &safe_fs, now).unwrap();
+        assert!(!summary.skipped_throttled);
+        // 01OLD20D removed by keep_days, 02REC01 removed by keep_runs=2 -> 2 runs removed.
+        assert_eq!(summary.runs_removed, 2);
+        // Remaining finished runs: 03REC02 (500B) and 04REC03 (500B). Total logs with active = 3000B > 2600B.
+        // Oldest remaining finished log (03REC02/output.log) deleted -> total 2500B <= 2600B!
+        assert_eq!(summary.logs_removed, 1);
+
+        assert!(!layout.try_run_dir("01OLD20D").unwrap().exists());
+        assert!(!layout.try_run_dir("02REC01").unwrap().exists());
+        assert!(
+            layout
+                .try_run_dir("03REC02")
+                .unwrap()
+                .join("receipt.json")
+                .exists()
+        );
+        assert!(
+            !layout
+                .try_run_dir("03REC02")
+                .unwrap()
+                .join("output.log")
+                .exists()
+        );
+        assert!(
+            layout
+                .try_run_dir("04REC03")
+                .unwrap()
+                .join("output.log")
+                .exists()
+        );
+        // Active run untouched!
+        assert!(active_dir.exists());
+        assert!(active_dir.join("output.log").exists());
+
+        // Second call within 1 hour is throttled!
+        let throttled =
+            run_retention_if_due(&layout, &policy, &safe_fs, now + Duration::from_secs(1_800))
+                .unwrap();
+        assert!(throttled.skipped_throttled);
+        assert_eq!(throttled.runs_removed, 0);
+
+        // Call after 1 hour runs again!
+        let later =
+            run_retention_if_due(&layout, &policy, &safe_fs, now + Duration::from_secs(3_600))
+                .unwrap();
+        assert!(!later.skipped_throttled);
+
+        // Corrupt retention.last is quarantined to .corrupt and retention still runs.
+        fs::write(layout.retention_stamp_path(), b"corrupt-stamp\n").unwrap();
+        let after_corrupt =
+            run_retention_if_due(&layout, &policy, &safe_fs, now + Duration::from_secs(3_610))
+                .unwrap();
+        assert!(!after_corrupt.skipped_throttled);
+        assert!(layout.root.join("retention.last.corrupt").exists());
     }
 }

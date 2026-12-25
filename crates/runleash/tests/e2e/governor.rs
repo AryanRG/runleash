@@ -11,7 +11,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 #[test]
-fn run_succeeds_and_stub_status_exits_125_with_isolated_env() {
+fn run_and_status_succeed_with_isolated_env() {
     let env = TestEnv::new().expect("create isolated test env");
     // Write an invalid config into fake home to confirm TestEnv keeps it isolated.
     env.write_fake_home_config("invalid = [toml")
@@ -33,8 +33,19 @@ fn run_succeeds_and_stub_status_exits_125_with_isolated_env() {
 
     let mut status_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
     env.apply_to_command(&mut status_cmd);
-    let status_out = status_cmd.arg("status").output().expect("run status");
-    assert_eq!(status_out.status.code(), Some(125));
+    let status_out = status_cmd
+        .args(["status", "--json"])
+        .output()
+        .expect("run status");
+    assert_eq!(
+        status_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&status_out.stdout).expect("parse status json");
+    validate_status_schema(&doc);
+    assert_eq!(doc["recent"].as_array().map(Vec::len), Some(1));
 }
 
 #[test]
@@ -3093,4 +3104,642 @@ fn m7_review_regressions_stream_log_null_guardian_ready_cancel_and_supervisor_lo
             > 0,
         "supervisor_lost receipt must include positive peak_enforced_bytes: {rec_mem}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 8: Nested mode, leftover cleanup by head waiter, retention, status
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::expect_used)]
+fn validate_status_schema(doc: &Value) {
+    let schema_json: Value =
+        serde_json::from_str(include_str!("../../../../schemas/status.v1.json"))
+            .expect("parse status.v1.json");
+    let validator = jsonschema::validator_for(&schema_json).expect("compile status.v1.json");
+    let errors: Vec<String> = validator.iter_errors(doc).map(|e| e.to_string()).collect();
+    assert!(
+        errors.is_empty(),
+        "status document failed schema validation:\n{errors:#?}\ndoc={doc}"
+    );
+}
+
+#[test]
+fn m8_both_supervisor_and_guardian_sigkilled_status_orphaned_then_head_waiter_cleans_up() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let ready_file = workdir.path().join("ready");
+    let guard_pid_file = workdir.path().join("guard.pid");
+
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let mut child1 = c1
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_file)
+        .env("RUNLEASH_TEST_GUARDIAN_PID_FILE", &guard_pid_file)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args([
+            "run",
+            "--label",
+            "orphan-victim",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "1",
+        ])
+        .spawn()
+        .expect("spawn first run");
+
+    let (sup_pid, leader_pid, run_id, tmp_dir) =
+        wait_for_ready_file(&ready_file, Duration::from_secs(5));
+    let guard_pid = wait_for_pid_file(&guard_pid_file, Duration::from_secs(5));
+
+    // Kill GUARDIAN first so it does not reap when supervisor dies, wait until guardian is gone,
+    // then SIGKILL the supervisor too, leaving the workload alive and run.lock free!
+    send_signal_to_pid("KILL", guard_pid);
+    assert!(
+        wait_until(Duration::from_secs(5), || !pid_is_live_non_zombie(
+            guard_pid
+        )),
+        "guardian did not exit after SIGKILL"
+    );
+    send_signal_to_pid("KILL", sup_pid);
+    let _ = child1.wait();
+
+    assert!(
+        pid_is_live_non_zombie(leader_pid),
+        "workload leader {leader_pid} should still be alive after supervisor+guardian SIGKILL"
+    );
+    assert!(
+        tmp_dir.exists(),
+        "tmp dir should still exist before cleanup"
+    );
+
+    // 1. `runleash status --json` and human `runleash status` must report ORPHANED with survivor!
+    let mut st_json = Command::new(runleash_bin());
+    env.apply_to_command(&mut st_json);
+    let st_json_out = st_json
+        .current_dir(workdir.path())
+        .args(["status", "--json"])
+        .output()
+        .expect("status --json");
+    assert_eq!(
+        st_json_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&st_json_out.stderr)
+    );
+    let st_doc: Value = serde_json::from_slice(&st_json_out.stdout).expect("parse status json");
+    validate_status_schema(&st_doc);
+    let orphaned = st_doc["orphaned"].as_array().expect("orphaned array");
+    assert_eq!(orphaned.len(), 1, "expected 1 orphaned run: {st_doc}");
+    assert_eq!(orphaned[0]["run_id"], run_id);
+    assert_eq!(orphaned[0]["label"], "orphan-victim");
+    let survivors = orphaned[0]["survivors"]
+        .as_array()
+        .expect("survivors array");
+    assert!(
+        survivors
+            .iter()
+            .any(|s| s["pid"].as_i64() == Some(i64::from(leader_pid))),
+        "expected leader pid {leader_pid} in orphaned survivors: {st_doc}"
+    );
+
+    let mut st_human = Command::new(runleash_bin());
+    env.apply_to_command(&mut st_human);
+    let st_human_out = st_human
+        .current_dir(workdir.path())
+        .arg("status")
+        .output()
+        .expect("status human");
+    assert_eq!(st_human_out.status.code(), Some(0));
+    let st_human_str = String::from_utf8_lossy(&st_human_out.stdout);
+    assert!(
+        st_human_str.contains("ORPHANED") && st_human_str.contains(&leader_pid.to_string()),
+        "human status must report ORPHANED with surviving pid:\n{st_human_str}"
+    );
+
+    // 2. A second `runleash run` cleans up the leftover at the head of the queue BEFORE starting,
+    //    reaps the orphaned workload, removes its tmpdir, writes `supervisor_lost`, and succeeds!
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let out2 = c2
+        .current_dir(workdir.path())
+        .args(["run", "--", "true"])
+        .output()
+        .expect("run second command");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "second run must succeed after cleaning leftover, stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    assert!(
+        !pid_is_live_non_zombie(leader_pid),
+        "orphaned workload {leader_pid} must be reaped before second run completes"
+    );
+    assert!(
+        !tmp_dir.exists(),
+        "orphaned tmpdir `{}` must be removed by head waiter",
+        tmp_dir.display()
+    );
+
+    let run_dir = env.state_dir().join("runs").join(&run_id);
+    assert!(
+        run_dir.join("phase.finished").exists(),
+        "stale run must transition to phase.finished"
+    );
+    let rec_path = run_dir.join("receipt.json");
+    assert!(
+        rec_path.exists(),
+        "cleaner must write supervisor_lost receipt"
+    );
+    let rec: Value =
+        serde_json::from_slice(&fs::read(&rec_path).expect("read receipt")).expect("parse receipt");
+    validate_run_receipt_schema(&rec);
+    assert_eq!(rec["outcome"], "supervisor_lost");
+    assert_eq!(rec["reason"], "SUPERVISOR_LOST");
+    assert_eq!(rec["reap"]["tmp_removed"], true);
+
+    // 3. `status --json` now shows no orphaned runs.
+    let mut st_after = Command::new(runleash_bin());
+    env.apply_to_command(&mut st_after);
+    let st_after_out = st_after
+        .current_dir(workdir.path())
+        .args(["status", "--json"])
+        .output()
+        .expect("status after cleanup");
+    assert_eq!(st_after_out.status.code(), Some(0));
+    let st_after_doc: Value =
+        serde_json::from_slice(&st_after_out.stdout).expect("parse after status json");
+    validate_status_schema(&st_after_doc);
+    assert_eq!(st_after_doc["orphaned"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn m8_both_killed_shell_starts_sleep_and_exits_cleaner_confirms_session_via_pipe() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let ready_file = workdir.path().join("ready");
+    let guard_pid_file = workdir.path().join("guard.pid");
+    let sleep_pid_file = workdir.path().join("sleep.pid");
+
+    // `/bin/sh` starts `/bin/sleep 60` in the background (inheriting stdout/stderr output pipes!),
+    // writes sleep's PID, then waits until killed (after which the supervisor & guardian are killed
+    // and only `/bin/sleep` remains in session P holding the run's output pipes).
+    let script = format!(
+        "/bin/sleep 60 & sp=$!; echo $sp > '{}'; /bin/sleep 60",
+        sleep_pid_file.display()
+    );
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let mut child1 = c1
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_file)
+        .env("RUNLEASH_TEST_GUARDIAN_PID_FILE", &guard_pid_file)
+        .args(["run", "--shell=/bin/sh", "--", &script])
+        .spawn()
+        .expect("spawn shell+sleep run");
+
+    let (sup_pid, leader_pid, _run_id, _tmp_dir) =
+        wait_for_ready_file(&ready_file, Duration::from_secs(5));
+    let guard_pid = wait_for_pid_file(&guard_pid_file, Duration::from_secs(5));
+    let sleep_pid = wait_for_pid_file(&sleep_pid_file, Duration::from_secs(5));
+
+    // Kill guardian, then supervisor, then the `/bin/sh` leader itself so ONLY the background
+    // `/bin/sleep` (whose environment is unreadable on macOS!) remains in session `leader_pid`,
+    // holding the output pipe!
+    send_signal_to_pid("KILL", guard_pid);
+    assert!(wait_until(Duration::from_secs(5), || {
+        !pid_is_live_non_zombie(guard_pid)
+    }));
+    send_signal_to_pid("KILL", sup_pid);
+    let _ = child1.wait();
+    send_signal_to_pid("KILL", leader_pid);
+    assert!(wait_until(Duration::from_secs(5), || {
+        !pid_is_live_non_zombie(leader_pid)
+    }));
+    assert!(
+        pid_is_live_non_zombie(sleep_pid),
+        "background /bin/sleep should still be alive before cleaner runs"
+    );
+
+    // Head waiter confirms session via output pipe and reaps `/bin/sleep` on both Linux & macOS!
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let out2 = c2
+        .current_dir(workdir.path())
+        .args(["run", "--", "true"])
+        .output()
+        .expect("run cleaner");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        !pid_is_live_non_zombie(sleep_pid),
+        "cleaner must confirm session via output pipe and reap /bin/sleep ({sleep_pid})"
+    );
+}
+
+fn m8_single_slot_config() -> &'static str {
+    r#"
+[slots]
+count = 1
+
+[run]
+disk_floor = "0"
+[run.grace]
+interrupt = "300ms"
+terminate = "300ms"
+kill = "2s"
+
+[policy]
+min_disk_floor = "0"
+"#
+}
+
+#[test]
+fn m8_nested_mode_live_json_exit_2_leftover_exit_125_and_copied_marker_reexec() {
+    // Use `slots.count = 1` so any failure to enter nested mode would deadlock!
+    let env = TestEnv::with_config(m8_single_slot_config()).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let inner_dir = workdir.path().join("inner_cwd");
+    fs::create_dir(&inner_dir).expect("create inner_cwd");
+    let inner_dir_canon = fs::canonicalize(&inner_dir).expect("canonicalize inner_cwd");
+    let runleash = runleash_bin();
+
+    // 1. Live nested run with slots=1 honors --cwd, --env, --shell and prints ignored-flag notice.
+    let outer_script = format!(
+        "'{runleash}' run --cwd '{}' --env INNER_MAGIC=yes42 --memory 128MiB --timeout 10s --label ignored-lbl --keep-tmp --shell -- 'pwd && echo INNER_MAGIC=$INNER_MAGIC && echo INNER_RUN_ID=$RUNLEASH_RUN_ID'",
+        inner_dir.display()
+    );
+    let mut c_nested = Command::new(runleash);
+    env.apply_to_command(&mut c_nested);
+    let out_nested = c_nested
+        .current_dir(workdir.path())
+        .args([
+            "run",
+            "--queue-timeout",
+            "5s",
+            "--shell",
+            "--",
+            &outer_script,
+        ])
+        .output()
+        .expect("run outer+inner nested");
+    assert_eq!(
+        out_nested.status.code(),
+        Some(0),
+        "nested run with 1 slot must not deadlock; stderr={}",
+        String::from_utf8_lossy(&out_nested.stderr)
+    );
+    let nested_stdout = String::from_utf8_lossy(&out_nested.stdout);
+    let nested_stderr = String::from_utf8_lossy(&out_nested.stderr);
+    assert!(
+        nested_stdout.contains(&inner_dir_canon.display().to_string()),
+        "nested run must honor --cwd, stdout:\n{nested_stdout}"
+    );
+    assert!(
+        nested_stdout.contains("INNER_MAGIC=yes42"),
+        "nested run must honor --env, stdout:\n{nested_stdout}"
+    );
+    assert!(
+        nested_stderr.contains("nested inside live run")
+            && nested_stderr.contains("--memory")
+            && nested_stderr.contains("--timeout")
+            && nested_stderr.contains("--label")
+            && nested_stderr.contains("--keep-tmp"),
+        "nested notice must name ignored flags, stderr:\n{nested_stderr}"
+    );
+
+    // 2. Nested live run with `--json` exits 2 without starting anything.
+    let json_sentinel = workdir.path().join("nested-json-must-not-exist");
+    let json_script = format!(
+        "'{runleash}' run --json --shell -- \"touch '{}'\"",
+        json_sentinel.display()
+    );
+    let mut c_json = Command::new(runleash);
+    env.apply_to_command(&mut c_json);
+    let out_json = c_json
+        .current_dir(workdir.path())
+        .args(["run", "--shell", "--", &json_script])
+        .output()
+        .expect("run nested --json");
+    assert_eq!(
+        out_json.status.code(),
+        Some(2),
+        "nested --json must exit 2; stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    assert!(
+        !json_sentinel.exists(),
+        "nested --json must not start the inner command"
+    );
+
+    // 3. Leftover of a dead run calling `runleash run` exits 125 and starts nothing.
+    let ready_dead = workdir.path().join("dead.ready");
+    let guard_dead = workdir.path().join("dead.guard");
+    let trigger_file = workdir.path().join("dead.trigger");
+    let rc_file = workdir.path().join("dead.rc");
+    let leftover_sentinel = workdir.path().join("leftover-must-not-exist");
+    let leftover_script = format!(
+        "while [ ! -f '{}' ]; do /bin/sleep 0.05; done; '{runleash}' run --shell -- \"touch '{}'\"; echo $? > '{}'; /bin/sleep 30",
+        trigger_file.display(),
+        leftover_sentinel.display(),
+        rc_file.display(),
+    );
+    let mut c_dead = Command::new(runleash);
+    env.apply_to_command(&mut c_dead);
+    let mut child_dead = c_dead
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_dead)
+        .env("RUNLEASH_TEST_GUARDIAN_PID_FILE", &guard_dead)
+        .args(["run", "--shell=/bin/sh", "--", &leftover_script])
+        .spawn()
+        .expect("spawn dead-run test");
+    let (sup_dead, _leader_dead, _dead_run_id, _dead_tmp) =
+        wait_for_ready_file(&ready_dead, Duration::from_secs(5));
+    let guard_dead_pid = wait_for_pid_file(&guard_dead, Duration::from_secs(5));
+
+    send_signal_to_pid("KILL", guard_dead_pid);
+    assert!(wait_until(Duration::from_secs(5), || {
+        !pid_is_live_non_zombie(guard_dead_pid)
+    }));
+    send_signal_to_pid("KILL", sup_dead);
+    let _ = child_dead.wait();
+
+    // Trigger the surviving leftover process to invoke `runleash run`!
+    fs::write(&trigger_file, b"go\n").expect("write trigger");
+    assert!(
+        wait_until(Duration::from_secs(5), || rc_file.exists()),
+        "leftover process did not write inner exit code"
+    );
+    let leftover_rc = fs::read_to_string(&rc_file)
+        .expect("read rc")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        leftover_rc, "125",
+        "leftover of dead run calling runleash run must exit 125"
+    );
+    assert!(
+        !leftover_sentinel.exists(),
+        "leftover must not start inner command"
+    );
+
+    // Clean up the dead run with a normal runleash run.
+    let mut c_clean = Command::new(runleash);
+    env.apply_to_command(&mut c_clean);
+    let clean_out = c_clean
+        .current_dir(workdir.path())
+        .args(["run", "--", "true"])
+        .output()
+        .expect("clean dead run");
+    assert_eq!(clean_out.status.code(), Some(0));
+
+    // 4. Copied stale RUNLEASH_RUN_ID in an unrelated process re-execs cleanly with fresh RUN_ID
+    //    and strips RUNLEASH_REEXEC from the workload!
+    let fake_stale_id = "01COPIEDSTALE00000000000000";
+    let mut c_copied = Command::new(runleash);
+    env.apply_to_command(&mut c_copied);
+    let out_copied = c_copied
+        .current_dir(workdir.path())
+        .env("RUNLEASH_RUN_ID", fake_stale_id)
+        .args([
+            "run",
+            "--shell",
+            "--",
+            "echo RUN_ID=$RUNLEASH_RUN_ID REEXEC=[$RUNLEASH_REEXEC]",
+        ])
+        .output()
+        .expect("run with copied stale marker");
+    assert_eq!(
+        out_copied.status.code(),
+        Some(0),
+        "copied stale marker must re-exec cleanly; stderr={}",
+        String::from_utf8_lossy(&out_copied.stderr)
+    );
+    let copied_stdout = String::from_utf8_lossy(&out_copied.stdout);
+    assert!(
+        !copied_stdout.contains(fake_stale_id),
+        "copied stale marker must be replaced with a fresh run ID, stdout={copied_stdout}"
+    );
+    assert!(
+        copied_stdout.contains("REEXEC=[]"),
+        "RUNLEASH_REEXEC must be stripped after re-exec arrival, stdout={copied_stdout}"
+    );
+
+    // 5. RUNLEASH_REEXEC=1 + stale RUNLEASH_RUN_ID exits 125 (re-exec loop guard).
+    let loop_sentinel = workdir.path().join("reexec-loop-must-not-exist");
+    let mut c_loop = Command::new(runleash);
+    env.apply_to_command(&mut c_loop);
+    let out_loop = c_loop
+        .current_dir(workdir.path())
+        .env("RUNLEASH_RUN_ID", fake_stale_id)
+        .env("RUNLEASH_REEXEC", "1")
+        .args([
+            "run",
+            "--shell",
+            "--",
+            &format!("touch '{}'", loop_sentinel.display()),
+        ])
+        .output()
+        .expect("run with RUNLEASH_REEXEC=1");
+    assert_eq!(
+        out_loop.status.code(),
+        Some(125),
+        "stale marker with RUNLEASH_REEXEC=1 must exit 125; stderr={}",
+        String::from_utf8_lossy(&out_loop.stderr)
+    );
+    assert!(
+        !loop_sentinel.exists(),
+        "re-exec loop guard must not start command"
+    );
+}
+
+#[test]
+fn m8_status_read_only_missing_dir_live_active_waiting_recent_receipt_missing_and_schema() {
+    let workdir = TempDir::new().expect("workdir");
+    let runleash = runleash_bin();
+
+    // 1. Missing RUNLEASH_STATE_DIR: `status --json` succeeds, validates against schema,
+    //    and MUST NOT create the missing state directory!
+    let missing_state_root = TempDir::new().expect("missing parent");
+    let missing_state = missing_state_root.path().join("does-not-exist-yet");
+    let mut c_missing = Command::new(runleash);
+    c_missing
+        .current_dir(workdir.path())
+        .env_remove("RUNLEASH_RUN_ID")
+        .env_remove("RUNLEASH_REEXEC")
+        .env("RUNLEASH_STATE_DIR", &missing_state)
+        .env("RUNLEASH_CONFIG", "")
+        .args(["status", "--json"]);
+    let out_missing = c_missing.output().expect("status on missing dir");
+    assert_eq!(
+        out_missing.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    assert!(
+        !missing_state.exists(),
+        "runleash status must be strictly read-only and never create missing state dir"
+    );
+    let doc_missing: Value =
+        serde_json::from_slice(&out_missing.stdout).expect("parse missing status json");
+    validate_status_schema(&doc_missing);
+    assert_eq!(doc_missing["active"].as_array().map(Vec::len), Some(0));
+    assert_eq!(doc_missing["waiting"].as_array().map(Vec::len), Some(0));
+    assert_eq!(doc_missing["recent"].as_array().map(Vec::len), Some(0));
+    assert_eq!(doc_missing["orphaned"].as_array().map(Vec::len), Some(0));
+
+    // 2. Live active + waiting + recent + RECEIPT_MISSING + terminal control escaping.
+    let env = TestEnv::with_config(m8_single_slot_config()).expect("env");
+
+    // 2a. Normal finished run.
+    let mut c_ok = Command::new(runleash);
+    env.apply_to_command(&mut c_ok);
+    let out_ok = c_ok
+        .current_dir(workdir.path())
+        .args(["run", "--label", "good-job", "--", "true"])
+        .output()
+        .expect("run good-job");
+    assert_eq!(out_ok.status.code(), Some(0));
+
+    // 2b. Finished run whose receipt could not be stored (RECEIPT_MISSING) + ESC in label.
+    let mut c_miss = Command::new(runleash);
+    env.apply_to_command(&mut c_miss);
+    let out_miss = c_miss
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_FAULT", "fail_receipt_write")
+        .args(["run", "--label", "esc\x1b[31mjob", "--", "true"])
+        .output()
+        .expect("run fail_receipt_write");
+    assert_eq!(out_miss.status.code(), Some(0));
+
+    // 2c. A subsequent run must NOT turn the finished RECEIPT_MISSING run into supervisor_lost!
+    let mut c_follow = Command::new(runleash);
+    env.apply_to_command(&mut c_follow);
+    let out_follow = c_follow
+        .current_dir(workdir.path())
+        .args(["run", "--label", "after-missing", "--", "true"])
+        .output()
+        .expect("run follow-up");
+    assert_eq!(out_follow.status.code(), Some(0));
+
+    // 2d. Start 1 active run holding the only slot + 1 waiter queued behind it.
+    let ready_active = workdir.path().join("active.ready");
+    let mut c_act = Command::new(runleash);
+    env.apply_to_command(&mut c_act);
+    let mut child_act = c_act
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_active)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args([
+            "run",
+            "--label",
+            "live-active",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "1",
+        ])
+        .spawn()
+        .expect("spawn active run");
+    let (sup_act_pid, _leader_act_pid, active_run_id, _tmp_act) =
+        wait_for_ready_file(&ready_active, Duration::from_secs(5));
+
+    let mut c_wait = Command::new(runleash);
+    env.apply_to_command(&mut c_wait);
+    let mut child_wait = c_wait
+        .current_dir(workdir.path())
+        .args(["run", "--label", "queued-waiter", "--", "true"])
+        .spawn()
+        .expect("spawn waiter");
+
+    // Wait until the waiter's ticket appears in `queue/`.
+    let queue_dir = env.state_dir().join("queue");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fs::read_dir(&queue_dir)
+                .map(|it| it.count() > 0)
+                .unwrap_or(false)
+        }),
+        "waiter ticket did not appear in queue/"
+    );
+
+    // Inspect `status --json` and `status` while active + waiting are live!
+    let mut c_st_json = Command::new(runleash);
+    env.apply_to_command(&mut c_st_json);
+    let st_json_out = c_st_json
+        .current_dir(workdir.path())
+        .args(["status", "--json", "--recent", "10"])
+        .output()
+        .expect("status --json live");
+    assert_eq!(
+        st_json_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&st_json_out.stderr)
+    );
+    let st_doc: Value =
+        serde_json::from_slice(&st_json_out.stdout).expect("parse live status json");
+    validate_status_schema(&st_doc);
+
+    assert_eq!(st_doc["system"]["slots"]["active"], 1);
+    assert_eq!(st_doc["system"]["slots"]["total"], 1);
+    assert_eq!(st_doc["system"]["slots"]["waiting"], 1);
+    let active_arr = st_doc["active"].as_array().expect("active array");
+    assert_eq!(active_arr.len(), 1);
+    assert_eq!(active_arr[0]["run_id"], active_run_id);
+    assert_eq!(active_arr[0]["label"], "live-active");
+
+    let waiting_arr = st_doc["waiting"].as_array().expect("waiting array");
+    assert_eq!(waiting_arr.len(), 1);
+    assert_eq!(waiting_arr[0]["position"], 1);
+    assert_eq!(waiting_arr[0]["label"], "queued-waiter");
+
+    let recent_arr = st_doc["recent"].as_array().expect("recent array");
+    assert_eq!(recent_arr.len(), 3, "expected 3 recent runs: {st_doc}");
+    assert!(
+        recent_arr
+            .iter()
+            .any(|r| r["receipt_missing"] == true && r["outcome"].is_null()),
+        "finished run without receipt must appear in recent as receipt_missing=true: {st_doc}"
+    );
+    assert_eq!(st_doc["orphaned"].as_array().map(Vec::len), Some(0));
+
+    // Check human status rendering + section 5.9 terminal control escaping!
+    let mut c_st_human = Command::new(runleash);
+    env.apply_to_command(&mut c_st_human);
+    let st_human_out = c_st_human
+        .current_dir(workdir.path())
+        .args(["status", "--recent", "10"])
+        .output()
+        .expect("status human live");
+    assert_eq!(st_human_out.status.code(), Some(0));
+    let human = String::from_utf8_lossy(&st_human_out.stdout);
+    assert!(human.contains("ACTIVE (1 of 1 slots)"), "human:\n{human}");
+    assert!(human.contains("WAITING (1)"), "human:\n{human}");
+    assert!(human.contains("RECENT"), "human:\n{human}");
+    assert!(human.contains("RECEIPT_MISSING"), "human:\n{human}");
+    assert!(
+        !human.contains('\x1b'),
+        "raw terminal escape byte leaked into status output:\n{human}"
+    );
+    assert!(
+        human.contains("esc\\x1b[31mjob"),
+        "expected escaped label in status output:\n{human}"
+    );
+
+    // Cleanly stop active run with SIGTERM and let waiter complete.
+    send_signal_to_pid("TERM", sup_act_pid);
+    let _ = child_act.wait();
+    let wait_status = child_wait.wait().expect("waiter exit");
+    assert_eq!(wait_status.code(), Some(0));
 }

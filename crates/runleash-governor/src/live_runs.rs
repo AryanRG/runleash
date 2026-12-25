@@ -222,7 +222,7 @@ impl SlotProbe for StateLiveRuns {
 /// Acquires `LOCK_SH` on `admission.lock`, retrying once if `admission.lock` was
 /// initially absent while `ensure_private_dirs` concurrently initialized `slots/`,
 /// `queue/`, or `runs/` after creating `admission.lock`.
-fn acquire_shared_admission_lock_if_initialized(
+pub(crate) fn acquire_shared_admission_lock_if_initialized(
     layout: &StateLayout,
 ) -> io::Result<Option<FileLock>> {
     let shared = acquire_shared_admission_lock(layout)?;
@@ -266,7 +266,7 @@ fn acquire_shared_admission_lock(layout: &StateLayout) -> io::Result<Option<File
     }
 }
 
-fn dir_exists(path: &Path) -> io::Result<bool> {
+pub(crate) fn dir_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.file_type().is_dir()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -293,7 +293,7 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn count_locked_slots(layout: &StateLayout) -> io::Result<usize> {
+pub(crate) fn count_locked_slots(layout: &StateLayout) -> io::Result<usize> {
     let slots_dir = layout.slots_dir();
     let entries = match fs::read_dir(&slots_dir) {
         Ok(entries) => entries,
@@ -338,7 +338,7 @@ fn count_locked_waiters(layout: &StateLayout) -> io::Result<usize> {
     Ok(waiting)
 }
 
-fn scan_live_waiters(
+pub(crate) fn scan_live_waiters(
     layout: &StateLayout,
     warnings: &mut Vec<String>,
 ) -> io::Result<(usize, Vec<WaitingTicketInfo>)> {

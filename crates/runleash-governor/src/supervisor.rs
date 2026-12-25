@@ -55,7 +55,10 @@ use runleash_sys::unix::spawn::{
 
 use crate::environment::{WorkloadEnvInput, available_cpus, build_workload_env};
 use crate::guardian::{ControlFrame, PersistedRunRecord, dispatch_signal_targets};
-use crate::queue::{CapacityDecision, QueueError, QueueRequest, QueueWaitReason, acquire_slot};
+use crate::nested::REEXEC_ENV_VAR;
+use crate::queue::{
+    CapacityDecision, QueueError, QueueRequest, QueueWaitReason, acquire_slot_with_cleanup,
+};
 use crate::receipt::{
     ReceiptWriteOutcome, build_not_started_receipt, create_reserve, encode_json_path,
     format_stderr_fallback_receipt, format_utc_rfc3339, generate_run_id, normalize_memory_receipt,
@@ -63,7 +66,8 @@ use crate::receipt::{
 };
 use crate::relay::{POST_REAP_DRAIN_LIMIT, RelayConfig, start_relays};
 use crate::state::{
-    RunPhase, RunRecord, StateLayout, encode_path, transition_phase, write_initial_phase,
+    RunPhase, RunRecord, StateLayout, cleanup_claimed_stale_run, encode_path, run_retention_if_due,
+    transition_phase, write_initial_phase,
 };
 use crate::tmpdir::{
     TmpDirError, create_run_tmp_dir, probe_tmp_root_for_disk, remove_run_tmp_dir,
@@ -491,8 +495,9 @@ fn run_supervisor_with_probes(
     let mut queued_cancel_sig: Option<i32> = None;
     let mut printed_wait_notice = false;
     let mut last_wait_notice: Option<Instant> = None;
+    let current_boot = boot_id().ok();
 
-    let slot_lease = match acquire_slot(
+    let slot_lease = match acquire_slot_with_cleanup(
         &queue_req,
         || {
             if let Some(sig) = signal_pipe.try_recv() {
@@ -503,6 +508,16 @@ fn run_supervisor_with_probes(
             }
         },
         || evaluate_admission_capacity(system, &pre_watch_paths, &req.config),
+        |claimed| {
+            let report = cleanup_claimed_stale_run(
+                claimed,
+                table,
+                control,
+                &UnixSafeFs,
+                current_boot.as_deref(),
+            );
+            report.warnings
+        },
         |update| {
             if req.quiet || req.json_output {
                 return;
@@ -898,7 +913,9 @@ fn run_supervisor_with_probes(
         }
     };
 
-    let guardian_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let guardian_env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != OsStr::new(REEXEC_ENV_VAR))
+        .collect();
     let guardian_pid = match spawn_guardian_process(
         &current_exe,
         &run_dir,
@@ -1034,7 +1051,9 @@ fn run_supervisor_with_probes(
     }
 
     // Step 6: Spawn workload in a new session (single-threaded across fork!).
-    let base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let base_env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != OsStr::new(REEXEC_ENV_VAR))
+        .collect();
     let workload_env = build_workload_env(&WorkloadEnvInput {
         base_env: &base_env,
         threads: req.config.run.threads,
@@ -1601,15 +1620,18 @@ fn run_supervisor_with_probes(
                     sum_now_bytes: sum_now,
                 });
 
-                // Section 3.3.9: Periodically persist observed memory stats into `run.json`
-                // (on peak updates or every 1 s) so a mid-run supervisor SIGKILL still
-                // records real memory stats in the guardian's `supervisor_lost` receipt.
+                // Section 3.3.9 & 3.6: Periodically persist observed memory stats into `run.json`
+                // (on peak updates or every 1 s) so `status` shows live usage and a mid-run
+                // supervisor SIGKILL records real memory stats in `supervisor_lost` receipt.
                 let should_persist = is_new_enforced_peak
                     || is_new_sum_peak
                     || is_new_proc_peak
                     || last_memory_persist
                         .is_none_or(|t| t.elapsed() >= RUN_JSON_MEMORY_PERSIST_INTERVAL);
                 if should_persist {
+                    persisted.base.memory_now_bytes = Some(sum_now);
+                    persisted.base.elapsed_ms =
+                        Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
                     persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
                         peak_enforced_bytes,
                         peak_sum_bytes,
@@ -1656,6 +1678,11 @@ fn run_supervisor_with_probes(
             run_state.advance_probe(tree_sample.probe_failed);
             limit_hit = Some(reason);
             // Persist latest memory snapshot to run.json before entering reap.
+            if took_full_reading {
+                persisted.base.memory_now_bytes = Some(sum_now);
+            }
+            persisted.base.elapsed_ms =
+                Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
             persisted.memory = Some(normalize_memory_receipt(MemoryReceipt {
                 peak_enforced_bytes,
                 peak_sum_bytes,
@@ -2067,6 +2094,15 @@ fn run_supervisor_with_probes(
     // Step 16: Release locks LAST so the next waiter starts on a clean machine (R2).
     drop(run_lock);
     drop(slot_lease);
+
+    // Best-effort receipt and log retention (section 5.3: at most once per hour,
+    // never touching active runs, outside admission.lock and slot locks).
+    let _ = run_retention_if_due(
+        &layout,
+        &req.config.receipts,
+        &UnixSafeFs,
+        SystemTime::now(),
+    );
 
     Ok(SupervisorResult {
         receipt,
