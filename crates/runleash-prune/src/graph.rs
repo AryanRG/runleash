@@ -106,7 +106,8 @@ impl WorktreeConsumers {
                 return Err(io::Error::other("dependency root changed since scan"));
             }
             walk_for_dependencies(fs, &root.path, dir, id, &mut walk, &mut graph)?;
-            let enclosing = enclosing_repositories(fs, &root.path, uid).map_err(io::Error::other)?;
+            let enclosing =
+                enclosing_repositories(fs, &root.path, uid).map_err(io::Error::other)?;
             walk.repositories
                 .extend(enclosing.into_iter().map(|repo| repo.worktree_root));
         }

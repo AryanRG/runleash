@@ -648,26 +648,42 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
 
         // Git's global literal and icase switches conflict. Per-path magic keeps
         // the entire repository-relative name literal, including its first byte.
-        let (magic, literal) = if PathMatchOptions::platform_default().case_insensitive {
-            // Narrow the listing as far as Git can fold case reliably.
-            let ascii = rel_dir
-                .ancestors()
-                .find(|path| path.as_os_str().as_bytes().is_ascii())
-                .unwrap_or(Path::new(""));
-            (":(literal,icase)", ascii)
-        } else {
-            (":(literal)", rel_dir.as_path())
-        };
-        let mut pathspec = OsString::from(magic);
-        let mut args = vec![OsStr::new("ls-files"), OsStr::new("-z"), OsStr::new("--")];
-        if !literal.as_os_str().is_empty() {
-            pathspec.push(literal.as_os_str());
-            args.push(pathspec.as_os_str());
-        }
-        let out = self.run_git_hardened(wt_root, &args, Some(self.timeout))?;
-        if literal == rel_dir.as_path() {
+        if !PathMatchOptions::platform_default().case_insensitive {
+            let mut pathspec = OsString::from(":(literal)");
+            pathspec.push(rel_dir.as_os_str());
+            let args = [
+                OsStr::new("ls-files"),
+                OsStr::new("-z"),
+                OsStr::new("--"),
+                pathspec.as_os_str(),
+            ];
+            let out = self.run_git_hardened(wt_root, &args, Some(self.timeout))?;
             return Ok(!out.is_empty());
         }
+
+        // On case-insensitive filesystems (macOS APFS/HFS+), Unicode folding and
+        // normalization mean an ASCII directory can alias a non-ASCII index path.
+        // Fast-path a positive ASCII icase match, then verify negative results
+        // against the unfiltered index by FileId.
+        if rel_dir.as_os_str().as_bytes().is_ascii() {
+            let mut pathspec = OsString::from(":(literal,icase)");
+            pathspec.push(rel_dir.as_os_str());
+            let args = [
+                OsStr::new("ls-files"),
+                OsStr::new("-z"),
+                OsStr::new("--"),
+                pathspec.as_os_str(),
+            ];
+            let out = self.run_git_hardened(wt_root, &args, Some(self.timeout))?;
+            if !out.is_empty() {
+                return Ok(true);
+            }
+        }
+        let out = self.run_git_hardened(
+            wt_root,
+            &[OsStr::new("ls-files"), OsStr::new("-z")],
+            Some(self.timeout),
+        )?;
         self.index_has_directory_alias(wt_root, &rel_dir, &out)
     }
 
