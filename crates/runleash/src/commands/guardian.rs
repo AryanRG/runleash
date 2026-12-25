@@ -1,15 +1,14 @@
-//! Hidden `runleash guardian` subprocess command stub (implemented in Milestone 7).
-
-use std::io::Write;
+//! Hidden `runleash guardian` subprocess command (section 4.6).
 
 use runleash_core::reason::exit_code;
+use runleash_governor::run_guardian;
 
 use crate::cli::{Cli, GuardianArgs};
 
-pub fn execute(_cli: &Cli, _args: &GuardianArgs) -> i32 {
-    let _ = writeln!(
-        std::io::stderr(),
-        "runleash: `guardian` is not yet implemented"
-    );
-    exit_code::INTERNAL
+/// Executes the hidden `runleash guardian --run-dir <PATH>` subprocess.
+pub fn execute(_cli: &Cli, args: &GuardianArgs) -> i32 {
+    match run_guardian(&args.run_dir) {
+        Ok(()) => exit_code::OK,
+        Err(_) => exit_code::INTERNAL,
+    }
 }

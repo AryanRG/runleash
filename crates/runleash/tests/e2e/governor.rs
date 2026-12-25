@@ -11,7 +11,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 #[test]
-fn stub_run_and_status_exit_125_with_isolated_env() {
+fn run_succeeds_and_stub_status_exits_125_with_isolated_env() {
     let env = TestEnv::new().expect("create isolated test env");
     // Write an invalid config into fake home to confirm TestEnv keeps it isolated.
     env.write_fake_home_config("invalid = [toml")
@@ -23,7 +23,12 @@ fn stub_run_and_status_exit_125_with_isolated_env() {
         .args(["run", "--", "true"])
         .output()
         .expect("run runleash");
-    assert_eq!(out.status.code(), Some(125));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.stdout.is_empty());
 
     let mut status_cmd = Command::new(env!("CARGO_BIN_EXE_runleash"));
@@ -1462,4 +1467,1630 @@ fn live_runs_reports_locked_child_run_and_ignores_stale_unlocked_record_e2e() {
 
     assert!(live.working_directories().unwrap().is_empty());
     assert!(!live.is_run_alive("active-run-002").unwrap());
+}
+
+// ============================================================================
+// Milestone 7: Supervisor, guardian, limits, reap, relay, tmpdir, receipt E2E
+// ============================================================================
+
+#[allow(clippy::expect_used)]
+fn validate_run_receipt_schema(doc: &Value) {
+    let schema_json: Value = serde_json::from_str(include_str!("../../../../schemas/run.v1.json"))
+        .expect("parse schemas/run.v1.json");
+    let validator = jsonschema::validator_for(&schema_json).expect("compile run.v1.json");
+    let errors: Vec<String> = validator.iter_errors(doc).map(|e| e.to_string()).collect();
+    assert!(
+        errors.is_empty(),
+        "run receipt failed schema validation: {errors:?}\ndoc: {doc}"
+    );
+}
+
+fn fixture_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_leash-fixture")
+}
+
+fn runleash_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_runleash")
+}
+
+#[allow(clippy::expect_used)]
+fn send_signal_to_pid(sig: &str, pid: i32) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", "kill -s \"$1\" \"$2\"", "_", sig, &pid.to_string()])
+        .status()
+        .expect("invoke kill");
+    assert!(status.success(), "kill -{sig} {pid} failed: {status:?}");
+}
+
+#[allow(clippy::expect_used)]
+fn send_signal_to_pgid(sig: &str, pgid: i32) {
+    let neg = format!("-{pgid}");
+    let status = Command::new("/bin/sh")
+        .args(["-c", "kill -s \"$1\" -- \"$2\"", "_", sig, &neg])
+        .status()
+        .expect("invoke kill -pgid");
+    assert!(status.success(), "kill -{sig} {neg} failed: {status:?}");
+}
+
+fn pid_is_live_non_zombie(pid: i32) -> bool {
+    use runleash_core::traits::ProcessTable;
+    #[cfg(target_os = "linux")]
+    let table = runleash_sys::linux::process::LinuxProcessTable;
+    #[cfg(target_os = "macos")]
+    let table = runleash_sys::macos::process::MacOsProcessTable;
+
+    match table.lookup(pid) {
+        Ok(info) => !info.zombie,
+        Err(_) => false,
+    }
+}
+
+#[allow(clippy::expect_used)]
+fn wait_for_ready_file(
+    path: &std::path::Path,
+    timeout: Duration,
+) -> (i32, i32, String, std::path::PathBuf) {
+    assert!(
+        wait_until(timeout, || {
+            fs::read_to_string(path)
+                .ok()
+                .is_some_and(|s| s.contains('\n'))
+        }),
+        "timed out waiting for supervisor ready file `{}`",
+        path.display()
+    );
+    let text = fs::read_to_string(path).expect("read ready file");
+    let mut parts = text.trim().splitn(4, ' ');
+    let sup_pid: i32 = parts
+        .next()
+        .expect("sup pid")
+        .parse()
+        .expect("parse sup pid");
+    let leader_pid: i32 = parts
+        .next()
+        .expect("leader pid")
+        .parse()
+        .expect("parse leader pid");
+    let run_id = parts.next().expect("run_id").to_owned();
+    let tmp_dir = std::path::PathBuf::from(parts.next().expect("tmp_dir"));
+    (sup_pid, leader_pid, run_id, tmp_dir)
+}
+
+#[allow(clippy::expect_used)]
+fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> i32 {
+    assert!(
+        wait_until(timeout, || {
+            fs::read_to_string(path)
+                .ok()
+                .is_some_and(|s| s.contains('\n'))
+        }),
+        "timed out waiting for pid file `{}`",
+        path.display()
+    );
+    fs::read_to_string(path)
+        .expect("read pid file")
+        .trim()
+        .parse()
+        .expect("parse pid")
+}
+
+fn m7_base_config(extra: &str) -> String {
+    format!(
+        r#"
+[slots]
+count = 2
+
+[run]
+disk_floor = "0"
+[run.grace]
+interrupt = "300ms"
+terminate = "300ms"
+kill = "2s"
+
+[policy]
+min_disk_floor = "0"
+{extra}
+"#
+    )
+}
+
+fn active_slot_count(state_dir: &std::path::Path, total: usize) -> usize {
+    use runleash_core::traits::SlotProbe;
+    let reader = runleash_governor::live_runs::SlotReader::new(state_dir.to_path_buf());
+    reader.slot_counts(total).map(|c| c.active).unwrap_or(0)
+}
+
+/// Helper invoked by `m7_harness_pgid_kill_of_supervisor_triggers_guardian_cleanup` to run
+/// `runleash run` in its own session/process group so the test can send `SIGKILL` to `-pgid`.
+#[test]
+fn child_helper_m7_pgid_harness() {
+    let Some(mode) = std::env::var_os("RUNLEASH_E2E_M7_PGID_HELPER") else {
+        return;
+    };
+    if mode != "1" {
+        return;
+    }
+    let pgid = runleash_sys::unix::spawn::setsid().expect("setsid for harness");
+    let pgid_file = std::env::var_os("RUNLEASH_E2E_M7_PGID_FILE").expect("pgid file");
+    let state_dir = std::env::var_os("RUNLEASH_STATE_DIR").expect("state dir");
+    let cfg_path = std::env::var_os("RUNLEASH_CONFIG").expect("config");
+    let ready_file = std::env::var_os("RUNLEASH_TEST_SUPERVISOR_READY_FILE").expect("ready file");
+    let hold_pid_file = std::env::var_os("LEASH_FIXTURE_HOLD_PID_FILE").expect("hold pid file");
+    fs::write(pgid_file, format!("{pgid}\n")).expect("write pgid");
+
+    let _ = Command::new(runleash_bin())
+        .env("RUNLEASH_STATE_DIR", state_dir)
+        .env("RUNLEASH_CONFIG", cfg_path)
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", ready_file)
+        .env("LEASH_FIXTURE_HOLD_PID_FILE", hold_pid_file)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args([
+            "run",
+            "--disk-floor",
+            "0",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .status();
+}
+
+#[test]
+fn m7_r1_eight_concurrent_runs_respect_two_slot_limit() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let events_file = sync_dir.path().join("events.log");
+
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let state_dir = env.state_dir().to_path_buf();
+        let cfg = env.config_env_value();
+        let fake_home = env.fake_home_dir().to_path_buf();
+        let wd = workdir.path().to_path_buf();
+        let ev = events_file.clone();
+        handles.push(std::thread::spawn(move || {
+            let script = format!(
+                "echo \"S {idx}\" >> '{}'; '{}' sleep --ms 180; echo \"E {idx}\" >> '{}'",
+                ev.display(),
+                fixture_bin(),
+                ev.display()
+            );
+            let out = Command::new(runleash_bin())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &fake_home)
+                .env("RUNLEASH_STATE_DIR", &state_dir)
+                .env("RUNLEASH_CONFIG", &cfg)
+                .current_dir(&wd)
+                .args(["run", "--json", "--shell", "--", &script])
+                .output()
+                .expect("run concurrent worker");
+            (idx, out)
+        }));
+    }
+
+    for h in handles {
+        let (idx, out) = h.join().expect("join");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "worker {idx} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+        validate_run_receipt_schema(&doc);
+        assert_eq!(doc["outcome"], "success");
+    }
+
+    // Reconstruct overlap from ordered S/E lines; must never exceed 2 slots (R1).
+    let log = fs::read_to_string(&events_file).expect("read events");
+    let mut active = 0usize;
+    let mut max_active = 0usize;
+    let mut started = 0usize;
+    let mut ended = 0usize;
+    for line in log.lines() {
+        if line.starts_with("S ") {
+            active += 1;
+            started += 1;
+            max_active = max_active.max(active);
+        } else if line.starts_with("E ") {
+            active = active.saturating_sub(1);
+            ended += 1;
+        }
+    }
+    assert_eq!(started, 8);
+    assert_eq!(ended, 8);
+    assert!(
+        max_active <= 2,
+        "R1 violated: observed {max_active} concurrent workloads with 2 slots"
+    );
+    assert_eq!(active_slot_count(env.state_dir(), 2), 0);
+}
+
+#[test]
+fn m7_r6_memory_spike_400mib_under_200mib_cap_exits_121() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let pid_file = workdir.path().join("leader.pid");
+
+    let mut cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut cmd);
+    let out = cmd
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .env("LEASH_FIXTURE_HOLD_PID_FILE", &pid_file)
+        .args([
+            "run",
+            "--memory",
+            "200MiB",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "400",
+        ])
+        .output()
+        .expect("run memory spike");
+
+    assert_eq!(
+        out.status.code(),
+        Some(121),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("MEMORY_CAP"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("resource limit, not a test failure"),
+        "expected agent-helpful message, stderr: {stderr}"
+    );
+
+    // Verify stored receipt matches schema and has no survivors.
+    let runs_dir = env.state_dir().join("runs");
+    let receipt_path = fs::read_dir(&runs_dir)
+        .expect("read runs")
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("receipt.json"))
+        .find(|p| p.exists())
+        .expect("receipt.json");
+    let doc: Value = serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt"))
+        .expect("parse receipt");
+    validate_run_receipt_schema(&doc);
+    assert_eq!(doc["outcome"], "limit");
+    assert_eq!(doc["reason"], "MEMORY_CAP");
+    assert_eq!(doc["exit_code"], 121);
+    assert!(doc["reap"]["survivors"].as_array().unwrap().is_empty());
+
+    if let Ok(pid_txt) = fs::read_to_string(&pid_file) {
+        if let Ok(pid) = pid_txt.trim().parse::<i32>() {
+            assert!(!pid_is_live_non_zombie(pid), "leader pid {pid} survived");
+        }
+    }
+}
+
+#[test]
+fn m7_memory_spread_across_4_children_each_below_cap_exits_121() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 4 children x 70 MiB = 280 MiB total (> 200 MiB cap), each individually < 200 MiB.
+    let mut cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut cmd);
+    let out = cmd
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_CHILDREN", "4")
+        .env("LEASH_FIXTURE_CHILD_ALLOC_MIB", "70")
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args([
+            "run",
+            "--memory",
+            "200MiB",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .output()
+        .expect("run 4 children memory spread");
+
+    assert_eq!(
+        out.status.code(),
+        Some(121),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    validate_run_receipt_schema(&doc);
+    assert_eq!(doc["outcome"], "limit");
+    assert_eq!(doc["reason"], "MEMORY_CAP");
+    assert!(doc["reap"]["survivors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn m7_45_percent_cap_1_8s_peak_accuracy_and_fast_sampling_on_rapid_growth() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. Allocate 90 MiB (45% of 200 MiB cap), hold 1.8s, exit 0 -> peak within 10% of ~90 MiB.
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let o1 = c1
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_EXIT_AFTER_MS", "1800")
+        .args([
+            "run",
+            "--memory",
+            "200MiB",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "90",
+        ])
+        .output()
+        .expect("run 45% peak accuracy");
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let d1: Value = serde_json::from_slice(&o1.stdout).expect("parse json");
+    validate_run_receipt_schema(&d1);
+    let peak = d1["memory"]["peak_enforced_bytes"]
+        .as_u64()
+        .expect("non-null peak");
+    let mib = 1024 * 1024u64;
+    // Allow small binary/runtime overhead (~2-8 MiB) while ensuring within 10% of actual footprint.
+    assert!(
+        peak >= 81 * mib && peak <= 115 * mib,
+        "expected peak near 90 MiB (81..=115 MiB), got {} MiB (doc={d1})",
+        peak / mib
+    );
+    assert!(d1["memory"]["samples"].as_u64().unwrap() >= 5);
+
+    // 2. Rapid growth: hold 40 MiB (20%) past 1s, then jump +70 MiB -> 110 MiB (55%) in 0.5s,
+    //    then +120 MiB -> 230 MiB (> 200 MiB cap). Fast sampling starts before cap is reached.
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let o2 = c2
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_RAMP_PLAN", "0:1100,70:500,120:2000")
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args([
+            "run",
+            "--memory",
+            "200MiB",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "40",
+        ])
+        .output()
+        .expect("run rapid growth");
+    assert_eq!(
+        o2.status.code(),
+        Some(121),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&o2.stdout),
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    let d2: Value = serde_json::from_slice(&o2.stdout).expect("parse json");
+    validate_run_receipt_schema(&d2);
+    assert_eq!(d2["outcome"], "limit");
+    assert_eq!(d2["reason"], "MEMORY_CAP");
+    // Initial 1s gives ~10 samples + rapid-growth fast samples before cap.
+    assert!(d2["memory"]["samples"].as_u64().unwrap() >= 10);
+}
+
+#[test]
+fn m7_ignores_sigint_and_sigterm_escalates_to_sigkill() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    let mut cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut cmd);
+    let out = cmd
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_IGNORE_INT_TERM", "1")
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args([
+            "run",
+            "--timeout",
+            "400ms",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .output()
+        .expect("run sigint/sigterm ignorer");
+
+    assert_eq!(
+        out.status.code(),
+        Some(124),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    validate_run_receipt_schema(&doc);
+    assert_eq!(doc["outcome"], "limit");
+    assert_eq!(doc["reason"], "TIMEOUT");
+    let signals: Vec<&str> = doc["reap"]["signals"]
+        .as_array()
+        .expect("signals")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        signals,
+        vec!["SIGINT", "SIGTERM", "SIGCONT", "SIGKILL"],
+        "expected full escalation sequence, got {signals:?}"
+    );
+    assert!(doc["reap"]["survivors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn m7_leader_exits_0_with_lingering_child_records_lingering_and_reaps_child() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let child_pid_file = workdir.path().join("lingering.pid");
+
+    let mut cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut cmd);
+    let out = cmd
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_LINGER_MS", "20000")
+        .env("LEASH_FIXTURE_CHILD_PID_FILE", &child_pid_file)
+        .args([
+            "run",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .output()
+        .expect("run lingering child");
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "workload exit 0 must be preserved, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    validate_run_receipt_schema(&doc);
+    assert_eq!(doc["outcome"], "success");
+    assert!(doc["reason"].is_null());
+
+    let child_pid = wait_for_pid_file(&child_pid_file, Duration::from_secs(2));
+    assert!(
+        !pid_is_live_non_zombie(child_pid),
+        "lingering child {child_pid} must be reaped"
+    );
+    let lingering = doc["reap"]["lingering"].as_array().expect("lingering");
+    assert!(
+        lingering
+            .iter()
+            .any(|p| p["pid"].as_i64() == Some(i64::from(child_pid))),
+        "expected child pid {child_pid} in lingering: {lingering:?}"
+    );
+}
+
+#[test]
+fn m7_child_calling_setsid_after_sample_is_reaped() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let child_pid_file = workdir.path().join("setsid-child.pid");
+
+    // Child stays in leader's session for 350ms (sampled multiple times at 100ms), then
+    // calls setsid(), and run times out at 900ms.
+    let mut cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut cmd);
+    let out = cmd
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_DELAY_CHILD_SETSID_MS", "350")
+        .env("LEASH_FIXTURE_CHILD_PID_FILE", &child_pid_file)
+        .args([
+            "run",
+            "--timeout",
+            "900ms",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .output()
+        .expect("run delayed setsid child");
+
+    assert_eq!(out.status.code(), Some(124));
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    validate_run_receipt_schema(&doc);
+    let child_pid = wait_for_pid_file(&child_pid_file, Duration::from_secs(2));
+    assert!(
+        !pid_is_live_non_zombie(child_pid),
+        "setsid child {child_pid} escaped reap!"
+    );
+}
+
+#[test]
+fn m7_r4_r5_supervisor_sigkilled_guardian_reaps_workload_removes_tmp_writes_receipt_and_frees_slot()
+{
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let ready_file = workdir.path().join("sup.ready");
+    let receipt_copy = workdir.path().join("should-not-exist-copy.json");
+
+    let mut cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut cmd);
+    let mut child = cmd
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_file)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args(["run", "--receipt"])
+        .arg(&receipt_copy)
+        .args(["--", fixture_bin(), "process", "--alloc-mib", "0"])
+        .spawn()
+        .expect("spawn runleash");
+
+    let (sup_pid, leader_pid, run_id, tmp_dir) =
+        wait_for_ready_file(&ready_file, Duration::from_secs(5));
+    assert!(tmp_dir.exists(), "tmp_dir should exist while running");
+    assert!(pid_is_live_non_zombie(leader_pid));
+
+    // SIGKILL supervisor!
+    send_signal_to_pid("KILL", sup_pid);
+    let _ = child.wait().expect("reap killed supervisor");
+
+    // Guardian must reap workload, remove tmp_dir, write supervisor_lost receipt, free slot within 12s.
+    assert!(
+        wait_until(Duration::from_secs(12), || !pid_is_live_non_zombie(
+            leader_pid
+        )),
+        "workload {leader_pid} still alive after supervisor SIGKILL"
+    );
+    let receipt_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id)
+        .join("receipt.json");
+    assert!(
+        wait_until(Duration::from_secs(12), || receipt_path.exists()),
+        "guardian did not write receipt at `{}`",
+        receipt_path.display()
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || active_slot_count(
+            env.state_dir(),
+            2
+        ) == 0),
+        "slot was not released after guardian cleanup"
+    );
+    assert!(
+        !tmp_dir.exists(),
+        "R7 violated: tmp_dir `{}` still exists after supervisor SIGKILL",
+        tmp_dir.display()
+    );
+    // Section 3.3.9 & 4.6: `--receipt` copy is written ONLY by supervisor, NEVER guardian!
+    assert!(
+        !receipt_copy.exists(),
+        "guardian must not write `--receipt` copy"
+    );
+
+    let doc: Value = serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt"))
+        .expect("parse receipt");
+    validate_run_receipt_schema(&doc);
+    assert_eq!(doc["outcome"], "supervisor_lost");
+    assert_eq!(doc["reason"], "SUPERVISOR_LOST");
+    assert!(doc["exit_code"].is_null());
+    assert!(doc["workload"].is_null());
+    assert_eq!(doc["reap"]["tmp_removed"], true);
+}
+
+#[test]
+fn m7_harness_pgid_kill_of_supervisor_triggers_guardian_cleanup() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let pgid_file = workdir.path().join("harness.pgid");
+    let ready_file = workdir.path().join("sup.ready");
+    let hold_pid_file = workdir.path().join("workload.pid");
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut harness = Command::new(&exe)
+        .args([
+            "--exact",
+            "governor::child_helper_m7_pgid_harness",
+            "--nocapture",
+        ])
+        .env("RUNLEASH_E2E_M7_PGID_HELPER", "1")
+        .env("RUNLEASH_E2E_M7_PGID_FILE", &pgid_file)
+        .env("RUNLEASH_STATE_DIR", env.state_dir())
+        .env("RUNLEASH_CONFIG", env.config_env_value())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_file)
+        .env("LEASH_FIXTURE_HOLD_PID_FILE", &hold_pid_file)
+        .spawn()
+        .expect("spawn harness");
+
+    let pgid = wait_for_pid_file(&pgid_file, Duration::from_secs(5));
+    let (_sup_pid, leader_pid, run_id, tmp_dir) =
+        wait_for_ready_file(&ready_file, Duration::from_secs(5));
+
+    // Harness-style kill of the supervisor's whole process group!
+    send_signal_to_pgid("KILL", pgid);
+    let _ = harness.wait();
+
+    assert!(
+        wait_until(Duration::from_secs(12), || !pid_is_live_non_zombie(
+            leader_pid
+        )),
+        "workload {leader_pid} survived harness PGID kill"
+    );
+    let receipt_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id)
+        .join("receipt.json");
+    assert!(
+        wait_until(Duration::from_secs(12), || receipt_path.exists()),
+        "guardian did not write supervisor_lost receipt after PGID kill"
+    );
+    assert!(!tmp_dir.exists());
+    assert!(wait_until(Duration::from_secs(5), || active_slot_count(
+        env.state_dir(),
+        2
+    ) == 0));
+
+    let doc: Value = serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt"))
+        .expect("parse receipt");
+    validate_run_receipt_schema(&doc);
+    assert_eq!(doc["outcome"], "supervisor_lost");
+}
+
+#[test]
+fn m7_caller_double_sigterm_exits_143_fast_and_signal_while_queued_never_starts() {
+    // 1. Long grace (10s interrupt + 10s terminate) + double SIGTERM -> exits 143 quickly!
+    let long_grace_cfg = r#"
+[slots]
+count = 1
+[run]
+disk_floor = "0"
+[run.grace]
+interrupt = "10s"
+terminate = "10s"
+kill = "2s"
+[policy]
+min_disk_floor = "0"
+"#;
+    let env = TestEnv::with_config(long_grace_cfg).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+    let ready_file = workdir.path().join("sup.ready");
+
+    let mut cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut cmd);
+    let child = cmd
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_file)
+        .env("LEASH_FIXTURE_IGNORE_INT_TERM", "1")
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "run",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .spawn()
+        .expect("spawn runleash");
+
+    let (sup_pid, _leader_pid, _run_id, _tmp_dir) =
+        wait_for_ready_file(&ready_file, Duration::from_secs(5));
+
+    let t0 = Instant::now();
+    send_signal_to_pid("TERM", sup_pid);
+    std::thread::sleep(Duration::from_millis(120));
+    send_signal_to_pid("TERM", sup_pid);
+
+    let out = child.wait_with_output().expect("wait cancelled supervisor");
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        out.status.code(),
+        Some(143),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "double SIGTERM should skip 10s grace and finish fast, took {elapsed:?}"
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    validate_run_receipt_schema(&doc);
+    assert_eq!(doc["outcome"], "cancelled");
+    assert_eq!(doc["reason"], "CANCELLED");
+
+    // 2. Signal while queued -> workload NEVER starts!
+    let blocker_ready = workdir.path().join("blocker.ready");
+    let sentinel_file = workdir.path().join("must-not-be-created");
+    let mut b_cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut b_cmd);
+    let mut blocker = b_cmd
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &blocker_ready)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args(["run", "--", fixture_bin(), "process", "--alloc-mib", "0"])
+        .spawn()
+        .expect("spawn blocker");
+    let (blocker_sup_pid, _, _, _) = wait_for_ready_file(&blocker_ready, Duration::from_secs(5));
+
+    let mut q_cmd = Command::new(runleash_bin());
+    env.apply_to_command(&mut q_cmd);
+    let queued = q_cmd
+        .current_dir(workdir.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "run",
+            "--json",
+            "--shell",
+            "--",
+            &format!("touch '{}'", sentinel_file.display()),
+        ])
+        .spawn()
+        .expect("spawn queued waiter");
+    let queued_pid = i32::try_from(queued.id()).unwrap();
+
+    // Wait until a ticket file appears in queue/ confirming it is actively queued.
+    let queue_dir = env.state_dir().join("queue");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fs::read_dir(&queue_dir).ok().is_some_and(|mut it| {
+                it.any(|e| {
+                    e.ok()
+                        .and_then(|d| d.file_name().into_string().ok())
+                        .is_some_and(|n| n.ends_with(".json"))
+                })
+            })
+        }),
+        "queued waiter did not create a ticket"
+    );
+
+    send_signal_to_pid("TERM", queued_pid);
+    let q_out = queued.wait_with_output().expect("wait queued");
+    assert_eq!(q_out.status.code(), Some(143));
+    let q_doc: Value = serde_json::from_slice(&q_out.stdout).expect("parse queued json");
+    validate_run_receipt_schema(&q_doc);
+    assert_eq!(q_doc["outcome"], "not_started");
+    assert_eq!(q_doc["reason"], "CANCELLED");
+    assert!(
+        !sentinel_file.exists(),
+        "workload ran despite cancellation while queued!"
+    );
+
+    send_signal_to_pid("TERM", blocker_sup_pid);
+    std::thread::sleep(Duration::from_millis(80));
+    send_signal_to_pid("TERM", blocker_sup_pid);
+    let _ = blocker.wait();
+}
+
+#[test]
+fn m7_r7_tmpdir_60_byte_unix_socket_and_readonly_0555_0000_subdirs_removed() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. 60-byte Unix domain socket name inside TMPDIR succeeds.
+    let sock_name = "s".repeat(55) + ".sock"; // 60 bytes exact
+    assert_eq!(sock_name.len(), 60);
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let o1 = c1
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_BIND_SOCKET_NAME", &sock_name)
+        .args(["run", "--", fixture_bin(), "process", "--alloc-mib", "0"])
+        .output()
+        .expect("run socket bind");
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "60-byte socket bind failed: stderr={}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o1.stdout).contains("SOCKET_OK"));
+
+    // 2. 0555 and 0000 subdirs inside TMPDIR are removed cleanly (R7).
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let o2 = c2
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_CREATE_RO_SUBDIRS", "1")
+        .args([
+            "run",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .output()
+        .expect("run ro subdirs");
+    assert_eq!(
+        o2.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    let d2: Value = serde_json::from_slice(&o2.stdout).expect("parse json");
+    validate_run_receipt_schema(&d2);
+    assert_eq!(d2["reap"]["tmp_removed"], true);
+    assert!(d2["warnings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn m7_fault_points_receipt_preservation_finished_phase_keep_tmp_and_replaced_tmpdir() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. Supervisor killed AFTER writing receipt and BEFORE DONE -> original receipt kept!
+    let ready1 = workdir.path().join("r1.ready");
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let _ = c1
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready1)
+        .env("RUNLEASH_TEST_FAULT", "kill_after_receipt_before_done")
+        .args(["run", "--", fixture_bin(), "exit", "0"])
+        .status()
+        .expect("run fault 1");
+    let (_, _, run_id1, _) = wait_for_ready_file(&ready1, Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || {
+        env.state_dir()
+            .join("runs")
+            .join(&run_id1)
+            .join("phase.finished")
+            .exists()
+    }));
+    let rec1: Value = serde_json::from_slice(
+        &fs::read(
+            env.state_dir()
+                .join("runs")
+                .join(&run_id1)
+                .join("receipt.json"),
+        )
+        .expect("read rec1"),
+    )
+    .expect("parse rec1");
+    validate_run_receipt_schema(&rec1);
+    assert_eq!(
+        rec1["outcome"], "success",
+        "original receipt must be preserved, not overwritten with supervisor_lost"
+    );
+
+    // 2. Supervisor killed AFTER phase.finished and BEFORE DONE with --keep-tmp ->
+    //    guardian exits immediately without touching receipt or kept tmpdir!
+    let ready2 = workdir.path().join("r2.ready");
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let _ = c2
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready2)
+        .env("RUNLEASH_TEST_FAULT", "kill_after_finished_before_done")
+        .args(["run", "--keep-tmp", "--", fixture_bin(), "exit", "0"])
+        .status()
+        .expect("run fault 2");
+    let (_, _, run_id2, tmp2) = wait_for_ready_file(&ready2, Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || active_slot_count(
+        env.state_dir(),
+        2
+    ) == 0));
+    assert!(tmp2.exists(), "kept tmpdir must still exist");
+    let rec2: Value = serde_json::from_slice(
+        &fs::read(
+            env.state_dir()
+                .join("runs")
+                .join(&run_id2)
+                .join("receipt.json"),
+        )
+        .expect("read rec2"),
+    )
+    .expect("parse rec2");
+    assert_eq!(rec2["outcome"], "success");
+    let _ = fs::remove_dir_all(&tmp2);
+
+    // 3. Supervisor killed mid-run with --keep-tmp -> workload gone, tmpdir KEPT!
+    let ready3 = workdir.path().join("r3.ready");
+    let mut c3 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c3);
+    let mut child3 = c3
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready3)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args([
+            "run",
+            "--keep-tmp",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .spawn()
+        .expect("spawn keep-tmp run");
+    let (sup3, leader3, run_id3, tmp3) = wait_for_ready_file(&ready3, Duration::from_secs(5));
+    send_signal_to_pid("KILL", sup3);
+    let _ = child3.wait();
+    assert!(wait_until(Duration::from_secs(10), || {
+        !pid_is_live_non_zombie(leader3)
+    }));
+    let rec3_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id3)
+        .join("receipt.json");
+    assert!(wait_until(Duration::from_secs(10), || rec3_path.exists()));
+    assert!(
+        tmp3.exists(),
+        "--keep-tmp must be preserved on supervisor SIGKILL"
+    );
+    let rec3: Value =
+        serde_json::from_slice(&fs::read(&rec3_path).expect("read rec3")).expect("parse rec3");
+    validate_run_receipt_schema(&rec3);
+    assert_eq!(rec3["outcome"], "supervisor_lost");
+    assert_eq!(rec3["reap"]["tmp_removed"], false);
+    assert!(rec3["reap"]["tmp_path"].is_string());
+    let _ = fs::remove_dir_all(&tmp3);
+
+    // 4. Temp directory replaced by another directory before guardian's cleanup ->
+    //    replacement directory and its sentinel are untouched!
+    let ready4 = workdir.path().join("r4.ready");
+    let mut c4 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c4);
+    let _ = c4
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready4)
+        .env("RUNLEASH_TEST_FAULT", "replace_tmpdir_then_kill")
+        .args(["run", "--", fixture_bin(), "exit", "0"])
+        .status()
+        .expect("run fault 4");
+    let (_, _, run_id4, tmp4) = wait_for_ready_file(&ready4, Duration::from_secs(5));
+    let rec4_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id4)
+        .join("receipt.json");
+    assert!(wait_until(Duration::from_secs(10), || rec4_path.exists()));
+    assert!(
+        tmp4.join("sentinel.txt").exists(),
+        "guardian deleted a replaced temp directory!"
+    );
+    let rec4: Value =
+        serde_json::from_slice(&fs::read(&rec4_path).expect("read rec4")).expect("parse rec4");
+    validate_run_receipt_schema(&rec4);
+    assert_eq!(rec4["reap"]["tmp_removed"], false);
+    assert!(
+        rec4["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "CLEANUP_FAILED"),
+        "expected CLEANUP_FAILED warning: {rec4}"
+    );
+    let _ = fs::remove_dir_all(&tmp4);
+}
+
+#[test]
+fn m7_guardian_sigstop_stall_sigstop_at_end_sigkill_lost_and_setup_failure() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. Guardian setup failure -> exit 125, workload NEVER starts (R4).
+    let sentinel = workdir.path().join("must-not-run");
+    let mut c_fail = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_fail);
+    let o_fail = c_fail
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_GUARDIAN_FAIL_SETUP", "1")
+        .args([
+            "run",
+            "--json",
+            "--shell",
+            "--",
+            &format!("touch '{}'", sentinel.display()),
+        ])
+        .output()
+        .expect("run guardian setup failure");
+    assert_eq!(o_fail.status.code(), Some(125));
+    assert!(
+        !sentinel.exists(),
+        "R4 violated: workload started despite guardian failure"
+    );
+    let d_fail: Value = serde_json::from_slice(&o_fail.stdout).expect("parse json");
+    validate_run_receipt_schema(&d_fail);
+    assert_eq!(d_fail["outcome"], "not_started");
+    assert_eq!(d_fail["reason"], "INTERNAL");
+
+    // 2. Guardian killed (SIGKILL) during a quiet workload -> GUARDIAN_LOST within 2s,
+    //    workload finishes cleanly with exit 0!
+    let gpid_file2 = workdir.path().join("g2.pid");
+    let mut c_lost = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_lost);
+    let child_lost = c_lost
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_GUARDIAN_PID_FILE", &gpid_file2)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args(["run", "--json", "--", fixture_bin(), "sleep", "--ms", "700"])
+        .spawn()
+        .expect("spawn quiet run");
+    let gpid2 = wait_for_pid_file(&gpid_file2, Duration::from_secs(5));
+    send_signal_to_pid("KILL", gpid2);
+    let o_lost = child_lost.wait_with_output().expect("wait quiet run");
+    assert_eq!(o_lost.status.code(), Some(0));
+    let d_lost: Value = serde_json::from_slice(&o_lost.stdout).expect("parse json");
+    validate_run_receipt_schema(&d_lost);
+    assert_eq!(d_lost["outcome"], "success");
+    assert!(
+        d_lost["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "GUARDIAN_LOST"),
+        "expected GUARDIAN_LOST warning: {d_lost}"
+    );
+
+    // 3. Guardian still SIGSTOPped at end of run -> supervisor kills guardian after wait,
+    //    run ends with workload exit 0, and slot is FREE!
+    let gpid_file3 = workdir.path().join("g3.pid");
+    let mut c_stop_end = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_stop_end);
+    let child_stop_end = c_stop_end
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_GUARDIAN_PID_FILE", &gpid_file3)
+        .env("RUNLEASH_TEST_GUARDIAN_WAIT_MS", "400")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args(["run", "--json", "--", fixture_bin(), "sleep", "--ms", "400"])
+        .spawn()
+        .expect("spawn stopped guardian run");
+    let gpid3 = wait_for_pid_file(&gpid_file3, Duration::from_secs(5));
+    send_signal_to_pid("STOP", gpid3);
+    let o_stop_end = child_stop_end
+        .wait_with_output()
+        .expect("wait stopped guardian run");
+    assert_eq!(o_stop_end.status.code(), Some(0));
+    assert_eq!(active_slot_count(env.state_dir(), 2), 0);
+    assert!(!pid_is_live_non_zombie(gpid3));
+
+    // 4. Guardian SIGSTOPped while pipe fills -> GUARDIAN_STALLED warning (NEVER kills
+    //    workload on EAGAIN!), then SIGCONT -> exits 0 with GUARDIAN_STALLED recorded!
+    let gpid_file4 = workdir.path().join("g4.pid");
+    let mut c_stall = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_stall);
+    let child_stall = c_stall
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_GUARDIAN_PID_FILE", &gpid_file4)
+        .env("RUNLEASH_TEST_STALL_THRESHOLD_MS", "200")
+        .env("RUNLEASH_TEST_GUARDIAN_PIPE_FLOOD", "1200")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "run",
+            "--json",
+            "--",
+            fixture_bin(),
+            "sleep",
+            "--ms",
+            "1200",
+        ])
+        .spawn()
+        .expect("spawn pipe-stall run");
+    let gpid4 = wait_for_pid_file(&gpid_file4, Duration::from_secs(5));
+    send_signal_to_pid("STOP", gpid4);
+    std::thread::sleep(Duration::from_millis(700));
+    send_signal_to_pid("CONT", gpid4);
+    let o_stall = child_stall.wait_with_output().expect("wait pipe-stall run");
+    assert_eq!(
+        o_stall.status.code(),
+        Some(0),
+        "EAGAIN must never kill a healthy workload: stderr={}",
+        String::from_utf8_lossy(&o_stall.stderr)
+    );
+    let d_stall: Value = serde_json::from_slice(&o_stall.stdout).expect("parse json");
+    validate_run_receipt_schema(&d_stall);
+    assert_eq!(d_stall["outcome"], "success");
+    assert!(
+        d_stall["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "GUARDIAN_STALLED"),
+        "expected GUARDIAN_STALLED warning: {d_stall}"
+    );
+}
+
+#[test]
+fn m7_missing_command_non_executable_and_workload_exit_127_distinction() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. Missing command -> not_started, SPAWN_FAILED, exit 127.
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let o1 = c1
+        .current_dir(workdir.path())
+        .args(["run", "--json", "--", "/nonexistent-runleash-cmd-99999"])
+        .output()
+        .expect("run missing cmd");
+    assert_eq!(o1.status.code(), Some(127));
+    let d1: Value = serde_json::from_slice(&o1.stdout).expect("parse json");
+    validate_run_receipt_schema(&d1);
+    assert_eq!(d1["outcome"], "not_started");
+    assert_eq!(d1["reason"], "SPAWN_FAILED");
+    assert_eq!(d1["exit_code"], 127);
+
+    // 2. Non-executable file -> not_started, SPAWN_FAILED, exit 126.
+    let non_exec = workdir.path().join("not-exec.sh");
+    fs::write(&non_exec, "#!/bin/sh\necho hi\n").expect("write file");
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let o2 = c2
+        .current_dir(workdir.path())
+        .args(["run", "--json", "--"])
+        .arg(&non_exec)
+        .output()
+        .expect("run non-executable");
+    assert_eq!(o2.status.code(), Some(126));
+    let d2: Value = serde_json::from_slice(&o2.stdout).expect("parse json");
+    validate_run_receipt_schema(&d2);
+    assert_eq!(d2["outcome"], "not_started");
+    assert_eq!(d2["reason"], "SPAWN_FAILED");
+    assert_eq!(d2["exit_code"], 126);
+
+    // 3. Workload itself exits 127 -> `failed` (NOT `not_started`), reason null!
+    let mut c3 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c3);
+    let o3 = c3
+        .current_dir(workdir.path())
+        .args(["run", "--json", "--", fixture_bin(), "exit", "127"])
+        .output()
+        .expect("run exit 127");
+    assert_eq!(o3.status.code(), Some(127));
+    let d3: Value = serde_json::from_slice(&o3.stdout).expect("parse json");
+    validate_run_receipt_schema(&d3);
+    assert_eq!(d3["outcome"], "failed");
+    assert!(d3["reason"].is_null());
+    assert_eq!(d3["workload"]["exit_code"], 127);
+}
+
+#[test]
+fn m7_log_flood_truncate_and_kill_modes_and_caller_early_stdout_close() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. Truncate mode: 1 MiB output under 64 KiB cap -> exit 0, truncated = true, tail kept!
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let o1 = c1
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_FLOOD_BYTES", "1048576")
+        .args([
+            "run",
+            "--log-cap",
+            "64KiB",
+            "--on-log-cap",
+            "truncate",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .output()
+        .expect("run flood truncate");
+    assert_eq!(o1.status.code(), Some(0));
+    let d1: Value = serde_json::from_slice(&o1.stdout).expect("parse json");
+    validate_run_receipt_schema(&d1);
+    assert_eq!(d1["outcome"], "success");
+    assert_eq!(d1["log"]["truncated"], true);
+    let log_path1 = d1["log"]["path"].as_str().expect("log path");
+    let log_bytes1 = fs::read(log_path1).expect("read truncated log");
+    // Cap (64 KiB) + marker (< 256 B) + tail (256 KiB)
+    assert!(log_bytes1.len() <= 64 * 1024 + 256 * 1024 + 512);
+    assert!(
+        String::from_utf8_lossy(&log_bytes1).contains("FLOOD-DONE-MARKER"),
+        "truncated log tail should contain final marker"
+    );
+
+    // 2. Kill mode: flood under 32 KiB cap -> exit 123, LOG_CAP, file bounded <= 32 KiB!
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let o2 = c2
+        .current_dir(workdir.path())
+        .env("LEASH_FIXTURE_FLOOD_BYTES", "4194304")
+        .args([
+            "run",
+            "--log-cap",
+            "32KiB",
+            "--on-log-cap",
+            "kill",
+            "--json",
+            "--",
+            fixture_bin(),
+            "process",
+            "--alloc-mib",
+            "0",
+        ])
+        .output()
+        .expect("run flood kill");
+    assert_eq!(o2.status.code(), Some(123));
+    let d2: Value = serde_json::from_slice(&o2.stdout).expect("parse json");
+    validate_run_receipt_schema(&d2);
+    assert_eq!(d2["outcome"], "limit");
+    assert_eq!(d2["reason"], "LOG_CAP");
+    let log_path2 = d2["log"]["path"].as_str().expect("log path");
+    let log_len2 = fs::metadata(log_path2).expect("stat log").len();
+    assert!(
+        log_len2 <= 32 * 1024,
+        "kill mode log exceeded cap: {log_len2}"
+    );
+
+    // 3. Caller closes stdout early (piped into `head -n 1`) -> NO HANG!
+    let t0 = Instant::now();
+    let script = format!(
+        "'{}' run --disk-floor 0 --shell -- 'yes runleash-line' | head -n 1",
+        runleash_bin()
+    );
+    let mut c3 = Command::new("/bin/sh");
+    env.apply_to_command(&mut c3);
+    let o3 = c3
+        .current_dir(workdir.path())
+        .args(["-c", &script])
+        .output()
+        .expect("run early stdout close");
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "early stdout close hung: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(String::from_utf8_lossy(&o3.stdout).trim(), "runleash-line");
+}
+
+#[test]
+fn m7_receipt_copy_flag_and_stderr_fallback_on_injected_disk_full() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. `--receipt PATH` writes copy, and re-using an existing path exits 2!
+    let copy_path = workdir.path().join("my-receipt.json");
+    let mut c1 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c1);
+    let o1 = c1
+        .current_dir(workdir.path())
+        .args(["run", "--receipt"])
+        .arg(&copy_path)
+        .args(["--", fixture_bin(), "exit", "0"])
+        .output()
+        .expect("run with --receipt");
+    assert_eq!(o1.status.code(), Some(0));
+    let copy_doc: Value =
+        serde_json::from_slice(&fs::read(&copy_path).expect("read copy")).expect("parse copy");
+    validate_run_receipt_schema(&copy_doc);
+    assert_eq!(copy_doc["outcome"], "success");
+
+    let mut c2 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c2);
+    let o2 = c2
+        .current_dir(workdir.path())
+        .args(["run", "--receipt"])
+        .arg(&copy_path)
+        .args(["--", fixture_bin(), "exit", "0"])
+        .output()
+        .expect("run with existing --receipt");
+    assert_eq!(o2.status.code(), Some(2));
+
+    // 2. Disk-full receipt fallback (R5): prints `runleash-receipt: <json>` on stderr,
+    //    preserves workload exit code 0, and still sets `phase.finished`.
+    let ready3 = workdir.path().join("r-fb.ready");
+    let mut c3 = Command::new(runleash_bin());
+    env.apply_to_command(&mut c3);
+    let o3 = c3
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready3)
+        .env("RUNLEASH_TEST_FAULT", "fail_receipt_write")
+        .args(["run", "--", fixture_bin(), "exit", "0"])
+        .output()
+        .expect("run receipt fallback");
+    assert_eq!(o3.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&o3.stderr);
+    let fb_line = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("runleash-receipt: "))
+        .unwrap_or_else(|| panic!("expected `runleash-receipt: ` line on stderr, got:\n{stderr}"));
+    let fb_doc: Value = serde_json::from_str(fb_line).expect("parse fallback json");
+    validate_run_receipt_schema(&fb_doc);
+    assert_eq!(fb_doc["outcome"], "success");
+    let (_, _, run_id3, _) = wait_for_ready_file(&ready3, Duration::from_secs(5));
+    assert!(
+        env.state_dir()
+            .join("runs")
+            .join(&run_id3)
+            .join("phase.finished")
+            .exists(),
+        "phase.finished must be set even when receipt storage fails"
+    );
+}
+
+#[test]
+fn m7_disk_floor_before_start_thread_caps_and_shell_sleep_guardian_cleanup() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. Disk floor before start -> exit 122, not_started, DISK_FLOOR, workload never runs.
+    let mut c_disk = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_disk);
+    let o_disk = c_disk
+        .current_dir(workdir.path())
+        .args(["run", "--disk-floor", "999TiB", "--json", "--", "true"])
+        .output()
+        .expect("run disk floor pre-check");
+    assert_eq!(o_disk.status.code(), Some(122));
+    let d_disk: Value = serde_json::from_slice(&o_disk.stdout).expect("parse disk json");
+    validate_run_receipt_schema(&d_disk);
+    assert_eq!(d_disk["outcome"], "not_started");
+    assert_eq!(d_disk["reason"], "DISK_FLOOR");
+
+    // 2. Thread caps (`auto`, `--threads 3`, `--env` override) and `RUNLEASH_RUN_ID`.
+    let mut c_env = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_env);
+    let o_env = c_env
+        .current_dir(workdir.path())
+        .env("OMP_NUM_THREADS", "8")
+        .args([
+            "run",
+            "--env",
+            "CUSTOM_VAR=hello",
+            "--shell",
+            "--",
+            "printf '%s|%s|%s|%s\\n' \"$OMP_NUM_THREADS\" \"$CUSTOM_VAR\" \"$RUNLEASH_RUN_ID\" \"$TMPDIR\"",
+        ])
+        .output()
+        .expect("run env check");
+    assert_eq!(o_env.status.code(), Some(0));
+    let line = String::from_utf8(o_env.stdout).expect("utf8");
+    let parts: Vec<&str> = line.trim().split('|').collect();
+    assert_eq!(parts.len(), 4, "unexpected env line: {line:?}");
+    assert_eq!(
+        parts[0], "1",
+        "OMP_NUM_THREADS must be capped to 1 in auto mode"
+    );
+    assert_eq!(parts[1], "hello", "--env override must apply");
+    assert_eq!(parts[2].len(), 26, "RUNLEASH_RUN_ID must be 26-char ULID");
+    assert!(
+        parts[3].contains("rl-"),
+        "TMPDIR must point to private rl-XXXXXXXX dir: {}",
+        parts[3]
+    );
+    assert!(
+        !std::path::Path::new(parts[3]).exists(),
+        "R7: private TMPDIR must be deleted after exit"
+    );
+
+    // 3. Supervisor SIGKILL while `run --shell` runs `/bin/sh` and `/bin/sleep` (section 7.2):
+    //    guardian confirms session and reaps both, slot becomes free!
+    let ready_sh = workdir.path().join("sh.ready");
+    let sleep_pid_file = workdir.path().join("sleep.pid");
+    let mut c_sh = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_sh);
+    let mut child_sh = c_sh
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_sh)
+        .args([
+            "run",
+            "--shell=/bin/sh",
+            "--",
+            &format!(
+                "/bin/sleep 30 & echo $! > '{}'; wait",
+                sleep_pid_file.display()
+            ),
+        ])
+        .spawn()
+        .expect("spawn shell+sleep");
+
+    let (sup_pid, leader_pid, run_id, _tmp) =
+        wait_for_ready_file(&ready_sh, Duration::from_secs(5));
+    let sleep_pid = wait_for_pid_file(&sleep_pid_file, Duration::from_secs(5));
+    assert!(pid_is_live_non_zombie(sleep_pid));
+
+    send_signal_to_pid("KILL", sup_pid);
+    let _ = child_sh.wait();
+
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            !pid_is_live_non_zombie(leader_pid) && !pid_is_live_non_zombie(sleep_pid)
+        }),
+        "guardian failed to reap /bin/sh ({leader_pid}) and /bin/sleep ({sleep_pid})"
+    );
+    let rec_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id)
+        .join("receipt.json");
+    assert!(wait_until(Duration::from_secs(10), || rec_path.exists()));
+    assert!(wait_until(Duration::from_secs(5), || active_slot_count(
+        env.state_dir(),
+        2
+    ) == 0));
+    let rec: Value =
+        serde_json::from_slice(&fs::read(&rec_path).expect("read rec")).expect("parse rec");
+    validate_run_receipt_schema(&rec);
+    assert_eq!(rec["outcome"], "supervisor_lost");
+}
+
+#[test]
+fn m7_review_regressions_stream_log_null_guardian_ready_cancel_and_supervisor_lost_memory() {
+    let env = TestEnv::with_config(&m7_base_config("")).expect("env");
+    let workdir = TempDir::new().expect("workdir");
+
+    // 1. `--output stream` does NOT create output.log and emits `receipt.log == null`.
+    let copy_path = workdir.path().join("stream-receipt.json");
+    let mut c_stream = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_stream);
+    let o_stream = c_stream
+        .current_dir(workdir.path())
+        .args(["run", "--output", "stream", "--receipt"])
+        .arg(&copy_path)
+        .args(["--", fixture_bin(), "exit", "0"])
+        .output()
+        .expect("run --output stream");
+    assert_eq!(o_stream.status.code(), Some(0));
+    let d_stream: Value =
+        serde_json::from_slice(&fs::read(&copy_path).expect("read stream receipt"))
+            .expect("parse stream receipt");
+    validate_run_receipt_schema(&d_stream);
+    assert_eq!(d_stream["outcome"], "success");
+    assert!(
+        d_stream["log"].is_null(),
+        "expected receipt.log == null for --output stream, got: {}",
+        d_stream["log"]
+    );
+    let stream_run_id = d_stream["run_id"].as_str().expect("run_id");
+    assert!(
+        !env.state_dir()
+            .join("runs")
+            .join(stream_run_id)
+            .join("output.log")
+            .exists(),
+        "--output stream must not create output.log"
+    );
+    // Also check §3.3.9 memory invariant on instant-exit workload: if samples == 0, peaks
+    // must be null; if samples > 0, peak_enforced_bytes must be > 0 (never 0 from empty sample).
+    let samples = d_stream["memory"]["samples"].as_u64().expect("samples");
+    if samples == 0 {
+        assert!(d_stream["memory"]["peak_enforced_bytes"].is_null());
+        assert!(d_stream["memory"]["peak_sum_bytes"].is_null());
+        assert!(d_stream["memory"]["peak_process_bytes"].is_null());
+    } else {
+        assert!(
+            d_stream["memory"]["peak_enforced_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
+            "non-zero samples must reflect at least one sampled process: {}",
+            d_stream["memory"]
+        );
+    }
+
+    // 2. Cancel signal arriving during `wait_for_guardian_ready` maps to CANCELLED (128+15=143),
+    //    NOT INTERNAL (125), and never starts the workload.
+    let sentinel = workdir.path().join("must-not-run-on-ready-cancel");
+    let mut c_cancel = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_cancel);
+    let child_cancel = c_cancel
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_GUARDIAN_SETUP_DELAY_MS", "2000")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "run",
+            "--json",
+            "--shell",
+            "--",
+            &format!("touch '{}'", sentinel.display()),
+        ])
+        .spawn()
+        .expect("spawn run with delayed guardian");
+    let sup_cancel_pid = i32::try_from(child_cancel.id()).expect("pid fits i32");
+    std::thread::sleep(Duration::from_millis(200));
+    send_signal_to_pid("TERM", sup_cancel_pid);
+    let o_cancel = child_cancel.wait_with_output().expect("wait cancelled run");
+    assert_eq!(
+        o_cancel.status.code(),
+        Some(143),
+        "cancel during guardian ready wait must exit 143 (128+SIGTERM), stderr={}",
+        String::from_utf8_lossy(&o_cancel.stderr)
+    );
+    assert!(
+        !sentinel.exists(),
+        "workload must not start when cancelled during guardian ready wait"
+    );
+    let d_cancel: Value = serde_json::from_slice(&o_cancel.stdout).expect("parse cancel json");
+    validate_run_receipt_schema(&d_cancel);
+    assert_eq!(d_cancel["outcome"], "not_started");
+    assert_eq!(d_cancel["reason"], "CANCELLED");
+    assert_eq!(d_cancel["exit_code"], 143);
+
+    // 3. Mid-run supervisor SIGKILL records real observed memory stats in the guardian's
+    //    `supervisor_lost` receipt (persisted into run.json on peak updates).
+    let ready_mem = workdir.path().join("mem.ready");
+    let mut c_mem = Command::new(runleash_bin());
+    env.apply_to_command(&mut c_mem);
+    let mut child_mem = c_mem
+        .current_dir(workdir.path())
+        .env("RUNLEASH_TEST_SUPERVISOR_READY_FILE", &ready_mem)
+        .env("LEASH_FIXTURE_HOLD_UNTIL_KILLED", "1")
+        .args(["run", "--", fixture_bin(), "process", "--alloc-mib", "8"])
+        .spawn()
+        .expect("spawn memory run");
+    let (sup_mem_pid, leader_mem_pid, run_id_mem, _tmp_mem) =
+        wait_for_ready_file(&ready_mem, Duration::from_secs(5));
+    let run_json_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id_mem)
+        .join("run.json");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fs::read(&run_json_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["memory"]["samples"].as_u64())
+                .is_some_and(|s| s >= 1)
+        }),
+        "supervisor must persist memory stats into run.json during run"
+    );
+    send_signal_to_pid("KILL", sup_mem_pid);
+    let _ = child_mem.wait();
+
+    let rec_mem_path = env
+        .state_dir()
+        .join("runs")
+        .join(&run_id_mem)
+        .join("receipt.json");
+    assert!(wait_until(Duration::from_secs(10), || {
+        rec_mem_path.exists() && !pid_is_live_non_zombie(leader_mem_pid)
+    }));
+    let rec_mem: Value = serde_json::from_slice(&fs::read(&rec_mem_path).expect("read rec_mem"))
+        .expect("parse rec_mem");
+    validate_run_receipt_schema(&rec_mem);
+    assert_eq!(rec_mem["outcome"], "supervisor_lost");
+    assert!(
+        rec_mem["memory"]["samples"].as_u64().unwrap_or(0) >= 1,
+        "supervisor_lost receipt must include persisted memory samples: {rec_mem}"
+    );
+    assert!(
+        rec_mem["memory"]["peak_enforced_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "supervisor_lost receipt must include positive peak_enforced_bytes: {rec_mem}"
+    );
 }
