@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use runleash_core::paths::{PathMatchOptions, relative_components};
 use runleash_core::traits::{
-    GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport, WorktreeInfo,
+    FileKind, GitError, GitInspector, ObjectId, RepoIdentity, SafeFs, StatusReport, WorktreeInfo,
 };
 
 use crate::read_dir_sorted;
@@ -716,8 +716,24 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
     }
 
     fn remove_worktree(&self, worktree: &Path) -> Result<(), GitError> {
-        // Re-verify fresh before worktree removal, refuse main worktrees, and run
-        // from `common_dir` WITHOUT timeout and WITHOUT `--force` (section 3.5.8).
+        // Never follow a symlink at `worktree` or switch repositories (invariant P2 / section 3.5.8).
+        let (Some(parent), Some(name)) = (worktree.parent(), worktree.file_name()) else {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "worktree path `{}` has no parent or file name",
+                worktree.to_string_lossy()
+            )));
+        };
+        let parent_dir = self.fs.open_root(parent).map_err(GitError::Io)?;
+        let before_stat = self.fs.lstat_at(&parent_dir, name).map_err(GitError::Io)?;
+        if before_stat.kind != FileKind::Directory {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove non-directory or symlink worktree `{}`",
+                worktree.to_string_lossy()
+            )));
+        }
+
+        // Re-verify fresh before worktree removal, refuse main worktrees, and ensure
+        // no symlink redirection changed the path or identity.
         let identity = self.verify_identity(worktree)?;
         if !identity.is_linked_worktree {
             return Err(GitError::IdentityCheckFailed(format!(
@@ -725,12 +741,36 @@ impl<F: SafeFs> GitInspector for CliGitInspector<F> {
                 identity.worktree_root.to_string_lossy()
             )));
         }
+        if identity.worktree_root != worktree {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove worktree `{}`: resolved root `{}` differs (possible symlink redirection)",
+                worktree.to_string_lossy(),
+                identity.worktree_root.to_string_lossy()
+            )));
+        }
+        if identity.worktree_id != before_stat.id {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove worktree `{}`: directory identity changed during verification",
+                worktree.to_string_lossy()
+            )));
+        }
+
+        // Re-check via parent descriptor immediately before invoking `git worktree remove`
+        // without `--force` and without timeout (section 3.5.8).
+        let recheck_stat = self.fs.lstat_at(&parent_dir, name).map_err(GitError::Io)?;
+        if recheck_stat.kind != FileKind::Directory || recheck_stat.id != identity.worktree_id {
+            return Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove worktree `{}`: entry changed before git worktree remove",
+                worktree.to_string_lossy()
+            )));
+        }
+
         let res = self.run_git_hardened(
             &identity.common_dir,
             &[
                 OsStr::new("worktree"),
                 OsStr::new("remove"),
-                identity.worktree_root.as_os_str(),
+                worktree.as_os_str(),
             ],
             None,
         );

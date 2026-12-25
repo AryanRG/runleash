@@ -2538,3 +2538,508 @@ fn reaper_m10_post_scan_open_handle_and_detached_head_commit_during_apply() {
         );
     }
 }
+
+#[test]
+fn reaper_m10_worktree_symlink_swap_sentinel_refused_in_git_and_apply() {
+    use runleash_core::reason::PruneApplyResult;
+    use runleash_core::traits::{GitError, GitInspector, JournalRecordKind, LiveRuns};
+    use runleash_prune::apply::{
+        ApplyFaultPoint, ApplyOptions, FaultAction, apply_plan_with_hooks,
+    };
+    use runleash_prune::git::CliGitInspector;
+    use runleash_prune::scan::{ScanOptions, scan_roots_with_options};
+    use runleash_sys::unix::flock::current_euid;
+    use runleash_sys::unix::safe_fs::UnixSafeFs;
+    use runleash_testkit::fs::FakeJournal;
+
+    #[derive(Default)]
+    struct NoLiveRuns;
+    impl LiveRuns for NoLiveRuns {
+        fn working_directories(&self) -> std::io::Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let handles = runleash_sys::linux::handles::LinuxHandleProbe;
+    #[cfg(target_os = "macos")]
+    let handles = runleash_sys::macos::handles::MacOsHandleProbe;
+
+    // 1. Direct `CliGitInspector::remove_worktree` refuses symlinked worktree and
+    //    parent-symlinked worktree pointing to an outside clean linked sentinel worktree.
+    {
+        let env = TestEnv::new().expect("create test env");
+        let base = fs::canonicalize(env.root_dir()).unwrap();
+        let outside = base.join("outside-repo");
+        fs::create_dir_all(&outside).unwrap();
+        let (_origin_b, main_b) = init_repo_with_origin(&outside);
+        let sentinel_wt = outside.join("sentinel-wt");
+        git_cmd(
+            &main_b,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sentinel-branch",
+                sentinel_wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        fs::write(sentinel_wt.join("sentinel.txt"), b"outside-sentinel").unwrap();
+        git_cmd(&sentinel_wt, &["add", "sentinel.txt"]);
+        git_cmd(&sentinel_wt, &["commit", "-m", "add sentinel"]);
+        git_cmd(&sentinel_wt, &["push", "origin", "sentinel-branch"]);
+
+        let roots = base.join("roots");
+        fs::create_dir_all(&roots).unwrap();
+        let swapped_wt = roots.join("wt1");
+        symlink(&sentinel_wt, &swapped_wt).unwrap();
+
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let err = git.remove_worktree(&swapped_wt).unwrap_err();
+        assert!(
+            matches!(err, GitError::IdentityCheckFailed(_)),
+            "expected IdentityCheckFailed for symlink worktree, got: {err:?}"
+        );
+        assert!(sentinel_wt.exists());
+        assert_eq!(
+            fs::read(sentinel_wt.join("sentinel.txt")).unwrap(),
+            b"outside-sentinel"
+        );
+
+        // Also swap the parent directory with a symlink to `outside` so `roots-link/sentinel-wt`
+        // resolves to a different canonical path than passed.
+        let parent_link = base.join("roots-link");
+        symlink(&outside, &parent_link).unwrap();
+        let err2 = git
+            .remove_worktree(&parent_link.join("sentinel-wt"))
+            .unwrap_err();
+        assert!(
+            matches!(err2, GitError::IdentityCheckFailed(_)),
+            "expected IdentityCheckFailed for symlinked parent, got: {err2:?}"
+        );
+        assert!(sentinel_wt.exists());
+        assert_eq!(
+            fs::read(sentinel_wt.join("sentinel.txt")).unwrap(),
+            b"outside-sentinel"
+        );
+    }
+
+    // 2. Full `apply_plan_with_hooks`: swap `roots/wt1` with a symlink to an outside clean
+    //    linked sentinel worktree of another repo right after step 6 (`AfterWorktreeRecord`),
+    //    immediately before step 7 (`git.remove_worktree`). Must refuse and leave sentinel untouched.
+    {
+        let env = TestEnv::new().expect("create test env");
+        let base = fs::canonicalize(env.root_dir()).unwrap();
+        let roots = base.join("roots");
+        let outside = base.join("outside");
+        let moved_aside = base.join("moved-aside");
+        fs::create_dir_all(&roots).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let (_origin_a, main_a) = init_repo_with_origin(&roots);
+        let wt1 = roots.join("wt1");
+        git_cmd(
+            &main_a,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-a",
+                wt1.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        git_cmd(&wt1, &["push", "origin", "feat-a"]);
+
+        let (_origin_b, main_b) = init_repo_with_origin(&outside);
+        let sentinel_wt = outside.join("sentinel-wt");
+        git_cmd(
+            &main_b,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sentinel-b",
+                sentinel_wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        fs::write(sentinel_wt.join("sentinel.txt"), b"must-not-delete").unwrap();
+        git_cmd(&sentinel_wt, &["add", "sentinel.txt"]);
+        git_cmd(&sentinel_wt, &["commit", "-m", "commit sentinel"]);
+        git_cmd(&sentinel_wt, &["push", "origin", "sentinel-b"]);
+
+        let safe_fs = UnixSafeFs;
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let live = NoLiveRuns;
+        let scan_opts = ScanOptions {
+            kinds: vec![ArtifactKind::Worktree],
+            older_than: Duration::ZERO,
+            min_size_bytes: 0,
+            current_uid: current_euid(),
+            ..ScanOptions::default()
+        };
+        let plan = scan_roots_with_options(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&roots),
+            &scan_opts,
+        )
+        .unwrap();
+        assert_eq!(find_item(&plan, &wt1).decision, PruneDecision::Remove);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "e2e-wt-symlink-swap".to_owned(),
+            roots: vec![roots.clone()],
+            scan_options: scan_opts,
+        };
+
+        let sentinel_for_hook = sentinel_wt.clone();
+        let moved_for_hook = moved_aside.clone();
+        let mut hook = |pt: ApplyFaultPoint<'_>| {
+            if let ApplyFaultPoint::AfterWorktreeRecord { worktree_root, .. } = pt {
+                fs::rename(worktree_root, &moved_for_hook).unwrap();
+                symlink(&sentinel_for_hook, worktree_root).unwrap();
+            }
+            FaultAction::Continue
+        };
+
+        let out = apply_plan_with_hooks(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            &mut journal,
+            &plan,
+            &apply_opts,
+            &mut hook,
+        )
+        .unwrap();
+
+        assert!(out.any_issue);
+        let wt_path_str = wt1.to_string_lossy().into_owned();
+        let wt_res = out
+            .report
+            .items
+            .iter()
+            .find(|i| i.path == wt_path_str)
+            .expect("wt1 item in report");
+        assert_eq!(wt_res.result, Some(PruneApplyResult::Failed));
+        assert!(
+            journal
+                .records
+                .iter()
+                .any(|r| r.kind == JournalRecordKind::Failed),
+            "journal must close with FAILED after refusing symlink swap"
+        );
+        assert!(
+            sentinel_wt.exists(),
+            "outside sentinel worktree must NEVER be deleted!"
+        );
+        assert_eq!(
+            fs::read(sentinel_wt.join("sentinel.txt")).unwrap(),
+            b"must-not-delete"
+        );
+    }
+}
+
+#[test]
+fn reaper_m10_pinned_root_descriptor_survives_root_symlink_swap_and_refuses_target_eq_root() {
+    use runleash_core::reason::PruneApplyResult;
+    use runleash_core::traits::LiveRuns;
+    use runleash_prune::apply::{
+        ApplyFaultPoint, ApplyOptions, FaultAction, TRASH_DIR_PREFIX, apply_plan_with_hooks,
+    };
+    use runleash_prune::git::CliGitInspector;
+    use runleash_prune::scan::{ScanOptions, scan_roots_with_options};
+    use runleash_sys::unix::flock::current_euid;
+    use runleash_sys::unix::safe_fs::UnixSafeFs;
+    use runleash_testkit::fs::FakeJournal;
+
+    #[derive(Default)]
+    struct NoLiveRuns;
+    impl LiveRuns for NoLiveRuns {
+        fn working_directories(&self) -> std::io::Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let handles = runleash_sys::linux::handles::LinuxHandleProbe;
+    #[cfg(target_os = "macos")]
+    let handles = runleash_sys::macos::handles::MacOsHandleProbe;
+
+    // 1. CLI `prune --apply` with `target == root` (`/tmp/.../work/.venv`) refuses with
+    //    UNSAFE_PATH, exits 1, leaves `.venv` intact, and writes NO sibling trash outside root.
+    {
+        let env = TestEnv::new().expect("create test env");
+        let work = fs::canonicalize(env.root_dir()).unwrap().join("work");
+        let venv = work.join(".venv");
+        create_venv_layout(&venv, false, false);
+        fs::write(venv.join("lib/sentinel.txt"), b"root-eq-intact").unwrap();
+
+        let out = run_prune(
+            &env,
+            &[
+                venv.to_str().unwrap(),
+                "--apply",
+                "--yes",
+                "--older-than",
+                "0",
+                "--min-size",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "target == root must be refused with exit code 1; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report = parse_and_validate_report(&out.stdout);
+        let item = find_item(&report, &venv);
+        assert_eq!(item.decision, PruneDecision::Keep);
+        assert_eq!(item.result, Some(PruneApplyResult::Refused));
+        assert!(
+            item.reasons
+                .iter()
+                .any(|r| r.code == PruneReason::UnsafePath),
+            "expected UNSAFE_PATH for target == root, got: {:?}",
+            item.reasons
+        );
+        assert!(venv.exists());
+        assert_eq!(
+            fs::read(venv.join("lib/sentinel.txt")).unwrap(),
+            b"root-eq-intact"
+        );
+        // No sibling `.runleash-trash-*` directory created in `work/`.
+        let trash_siblings: Vec<_> = fs::read_dir(&work)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(TRASH_DIR_PREFIX)
+            })
+            .collect();
+        assert!(
+            trash_siblings.is_empty(),
+            "must not create sibling trash outside requested root: {trash_siblings:?}"
+        );
+    }
+
+    // 2. Root path swapped with a symlink to `outside` AFTER startup (during multi-dir
+    //    workspace apply right after dir 0 rename): pinned root descriptor keeps dir 1
+    //    descent inside the original root and leaves `outside` sentinel untouched!
+    {
+        let env = TestEnv::new().expect("create test env");
+        let base = fs::canonicalize(env.root_dir()).unwrap();
+        let roots = base.join("roots");
+        let roots_moved = base.join("roots-moved");
+        let outside = base.join("outside");
+
+        // Multi-directory pnpm workspace inside `roots`.
+        let mono = roots.join("mono");
+        fs::create_dir_all(mono.join("node_modules")).unwrap();
+        fs::create_dir_all(mono.join("packages/pkg-a/node_modules")).unwrap();
+        fs::write(mono.join("package.json"), b"{}\n").unwrap();
+        fs::write(
+            mono.join("pnpm-workspace.yaml"),
+            b"packages:\n  - packages/*\n",
+        )
+        .unwrap();
+        fs::write(mono.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n").unwrap();
+        fs::write(
+            mono.join("node_modules/.modules.yaml"),
+            b"hoistPattern: []\n",
+        )
+        .unwrap();
+        fs::write(mono.join("packages/pkg-a/package.json"), b"{}\n").unwrap();
+        fs::write(mono.join("packages/pkg-a/node_modules/a.js"), b"a").unwrap();
+
+        // Matching layout inside `outside` containing sentinel files that must never be touched.
+        let out_mono = outside.join("mono");
+        fs::create_dir_all(out_mono.join("node_modules")).unwrap();
+        fs::create_dir_all(out_mono.join("packages/pkg-a/node_modules")).unwrap();
+        fs::write(out_mono.join("node_modules/sentinel.txt"), b"outside-root").unwrap();
+        fs::write(
+            out_mono.join("packages/pkg-a/node_modules/sentinel.txt"),
+            b"outside-pkg",
+        )
+        .unwrap();
+
+        let safe_fs = UnixSafeFs;
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let live = NoLiveRuns;
+        let scan_opts = ScanOptions {
+            older_than: Duration::ZERO,
+            min_size_bytes: 0,
+            current_uid: current_euid(),
+            ..ScanOptions::default()
+        };
+        let plan = scan_roots_with_options(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&roots),
+            &scan_opts,
+        )
+        .unwrap();
+        assert_eq!(plan.totals.remove_count, 1);
+        assert_eq!(plan.items[0].directories.len(), 2);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "e2e-root-swap-multidir".to_owned(),
+            roots: vec![roots.clone()],
+            scan_options: scan_opts,
+        };
+
+        let roots_for_hook = roots.clone();
+        let moved_for_hook = roots_moved.clone();
+        let outside_for_hook = outside.clone();
+        let mut swapped = false;
+        let mut hook = |pt: ApplyFaultPoint<'_>| {
+            if let ApplyFaultPoint::AfterRenameToTrash { dir_index: 0, .. } = pt {
+                if !swapped {
+                    swapped = true;
+                    fs::rename(&roots_for_hook, &moved_for_hook).unwrap();
+                    symlink(&outside_for_hook, &roots_for_hook).unwrap();
+                }
+            }
+            FaultAction::Continue
+        };
+
+        let out = apply_plan_with_hooks(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            &mut journal,
+            &plan,
+            &apply_opts,
+            &mut hook,
+        )
+        .unwrap();
+        assert!(swapped);
+        assert!(out.any_issue);
+        // Outside sentinel directories must be completely untouched, with no trash created inside `outside`.
+        assert_eq!(
+            fs::read(out_mono.join("node_modules/sentinel.txt")).unwrap(),
+            b"outside-root"
+        );
+        assert_eq!(
+            fs::read(out_mono.join("packages/pkg-a/node_modules/sentinel.txt")).unwrap(),
+            b"outside-pkg"
+        );
+        let outside_trash: Vec<_> = fs::read_dir(out_mono.join("packages/pkg-a"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(TRASH_DIR_PREFIX)
+            })
+            .collect();
+        assert!(
+            outside_trash.is_empty(),
+            "pinned root descriptor must prevent touching outside dir: {outside_trash:?}"
+        );
+    }
+
+    // 3. Root path swapped with a symlink to `outside` between item 1 and item 2:
+    //    item 2 is refused with UNSAFE_PATH and outside sentinel venv is untouched!
+    {
+        let env = TestEnv::new().expect("create test env");
+        let base = fs::canonicalize(env.root_dir()).unwrap();
+        let roots = base.join("roots2");
+        let roots_moved = base.join("roots2-moved");
+        let outside = base.join("outside2");
+
+        create_venv_layout(&roots.join("a/.venv"), false, false);
+        create_venv_layout(&roots.join("b/.venv"), false, false);
+        create_venv_layout(&outside.join("b/.venv"), false, false);
+        fs::write(outside.join("b/.venv/lib/sentinel.txt"), b"outside-venv").unwrap();
+
+        let safe_fs = UnixSafeFs;
+        let git = CliGitInspector::new(UnixSafeFs, current_euid());
+        let live = NoLiveRuns;
+        let scan_opts = ScanOptions {
+            older_than: Duration::ZERO,
+            min_size_bytes: 0,
+            current_uid: current_euid(),
+            ..ScanOptions::default()
+        };
+        let plan = scan_roots_with_options(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&roots),
+            &scan_opts,
+        )
+        .unwrap();
+        assert_eq!(plan.totals.remove_count, 2);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "e2e-root-swap-item2".to_owned(),
+            roots: vec![roots.clone()],
+            scan_options: scan_opts,
+        };
+
+        let roots_for_hook = roots.clone();
+        let moved_for_hook = roots_moved.clone();
+        let outside_for_hook = outside.clone();
+        let mut swapped = false;
+        let mut hook = |pt: ApplyFaultPoint<'_>| {
+            if let ApplyFaultPoint::AfterDeletingRecord { .. } = pt {
+                if !swapped {
+                    swapped = true;
+                    fs::rename(&roots_for_hook, &moved_for_hook).unwrap();
+                    symlink(&outside_for_hook, &roots_for_hook).unwrap();
+                }
+            }
+            FaultAction::Continue
+        };
+
+        let out = apply_plan_with_hooks(
+            &safe_fs,
+            &handles,
+            &git,
+            &live,
+            &mut journal,
+            &plan,
+            &apply_opts,
+            &mut hook,
+        )
+        .unwrap();
+        assert!(swapped);
+        assert!(out.any_issue);
+        let b_path_str = roots.join("b/.venv").to_string_lossy().into_owned();
+        let item_b = out
+            .report
+            .items
+            .iter()
+            .find(|i| i.path == b_path_str)
+            .expect("item b in report");
+        assert_eq!(item_b.decision, PruneDecision::Keep);
+        assert_eq!(item_b.result, Some(PruneApplyResult::Refused));
+        assert!(
+            item_b
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::UnsafePath)
+        );
+        assert_eq!(
+            fs::read(outside.join("b/.venv/lib/sentinel.txt")).unwrap(),
+            b"outside-venv"
+        );
+    }
+}

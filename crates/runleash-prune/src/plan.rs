@@ -34,7 +34,27 @@ pub fn deserialize_plan(json: &str) -> io::Result<PruneReport> {
             ),
         ));
     }
+    validate_plan_item_ids(&report.items)?;
     Ok(report)
+}
+
+fn validate_plan_item_ids(items: &[PruneItemDoc]) -> io::Result<()> {
+    let mut seen = HashSet::with_capacity(items.len());
+    for item in items {
+        if item.id.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "prune plan contains an item with an empty id",
+            ));
+        }
+        if !seen.insert(item.id.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("prune plan contains duplicate item id `{}`", item.id),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Recomputes `PruneTotalsDoc` from a slice of `PruneItemDoc` entries.
@@ -115,6 +135,7 @@ fn intersect_with_plan_inner(
             "plan schema mismatch",
         ));
     }
+    validate_plan_item_ids(&saved.items)?;
 
     let mut saved_by_id: HashMap<&str, &PruneItemDoc> = HashMap::new();
     let mut saved_by_path: HashMap<&str, &PruneItemDoc> = HashMap::new();
@@ -394,5 +415,38 @@ mod tests {
         let json = serialize_plan(&report).unwrap();
         let parsed = deserialize_plan(&json).unwrap();
         assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn deserialize_plan_rejects_empty_and_duplicate_item_ids() {
+        let empty_id_report = sample_report(vec![sample_item(
+            "",
+            "/code/a/.venv",
+            100,
+            PruneDecision::Remove,
+        )]);
+        let empty_json = serialize_plan(&empty_id_report).unwrap();
+        let err = deserialize_plan(&empty_json).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("empty id"));
+
+        let dup_id_report = sample_report(vec![
+            sample_item("dup-1", "/code/a/.venv", 100, PruneDecision::Remove),
+            sample_item("dup-1", "/code/b/.venv", 200, PruneDecision::Remove),
+        ]);
+        let dup_json = serialize_plan(&dup_id_report).unwrap();
+        let err = deserialize_plan(&dup_json).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("duplicate item id"));
+
+        // Direct intersection without deserialize_plan also rejects invalid saved ids.
+        let fresh = sample_report(vec![sample_item(
+            "a",
+            "/code/a/.venv",
+            100,
+            PruneDecision::Remove,
+        )]);
+        assert!(intersect_with_plan_for_apply(&fresh, &empty_id_report).is_err());
+        assert!(intersect_with_plan_for_apply(&fresh, &dup_id_report).is_err());
     }
 }

@@ -434,6 +434,7 @@ pub fn execute(cli: &Cli, args: &PruneArgs) -> i32 {
         &mut journal,
         &raw_roots,
         loaded.home_dir.as_deref(),
+        euid,
     ) {
         Ok(rec) => rec,
         Err(ApplyFatalError::JournalWriteFailed(err)) => {

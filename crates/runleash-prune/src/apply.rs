@@ -10,14 +10,12 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use runleash_core::paths::{
-    PathMatchOptions, components_inside, is_inside_for_deletion, is_inside_for_protection,
-};
+use runleash_core::paths::{PathMatchOptions, components_inside, is_inside_for_protection};
 use runleash_core::reason::{ArtifactKind, PruneApplyResult, PruneDecision, PruneReason};
 use runleash_core::schema::PRUNE_SCHEMA_V1;
 use runleash_core::schema::prune::{PruneItemDoc, PruneModeDoc, PruneReasonEntry, PruneReport};
 use runleash_core::traits::{
-    FileId, FileKind, GitInspector, HandleProbe, Journal, JournalDirEntry, JournalRecord,
+    FileId, FileKind, GitError, GitInspector, HandleProbe, Journal, JournalDirEntry, JournalRecord,
     JournalRecordKind, LiveRuns, ReadError, RepoIdentity, ResolvedPath, SafeFs, StatusReport,
 };
 
@@ -26,10 +24,10 @@ use crate::journal::most_severe_recovery_kind;
 use crate::plan::compute_totals;
 use crate::repo::find_and_verify_fs_identity;
 use crate::scan::{
-    ScanOptions, check_handles_and_live_runs_fresh, check_keep_protection,
-    discover_worktree_inner_artifacts, find_non_empty_ignored_paths, lstat_relative,
-    open_parent_without_symlinks_from_root, open_without_symlinks_from_root, push_reason,
-    recheck_artifact_signature, validate_scan_root, walk_subtree_metrics,
+    DirRef, RootMatch, ScanOptions, check_handles_and_live_runs_fresh, check_keep_protection,
+    discover_worktree_inner_artifacts, find_non_empty_ignored_paths, find_root_for_deletion,
+    lstat_relative, open_parent_without_symlinks_from_root, open_without_symlinks_from_root,
+    push_reason, recheck_artifact_signature, validate_scan_root, walk_subtree_metrics,
 };
 use crate::{decode_path_doc, now_rfc3339_utc};
 
@@ -207,13 +205,14 @@ pub fn recover_unfinished<F, J>(
     journal: &mut J,
     roots: &[PathBuf],
     home_dir: Option<&Path>,
+    current_uid: u32,
 ) -> Result<RecoveryReport, ApplyFatalError>
 where
     F: SafeFs,
     J: Journal,
 {
     let opts = PathMatchOptions::platform_default();
-    let resolved_roots = resolve_validated_roots(fs, roots, home_dir)?;
+    let open_roots = resolve_validated_roots(fs, roots, home_dir)?;
     let unfinished = journal.unfinished().map_err(ApplyFatalError::Io)?;
 
     let mut report = RecoveryReport::default();
@@ -259,9 +258,9 @@ where
         let mut all_under_roots = true;
         for entry in &rec.directories {
             let orig_root_idx =
-                find_root_index_for_path(fs, &entry.original_path, &resolved_roots, opts);
+                find_root_index_for_path(fs, &entry.original_path, &open_roots, opts);
             let trash_ok = match &entry.trash_path {
-                Some(tp) => find_root_index_for_path(fs, tp, &resolved_roots, opts).is_some(),
+                Some(tp) => find_root_index_for_path(fs, tp, &open_roots, opts).is_some(),
                 None => true,
             };
             if let (Some(idx), true) = (orig_root_idx, trash_ok) {
@@ -273,7 +272,7 @@ where
         }
 
         if !all_under_roots {
-            let cmd = format_recovery_command(&resolved_roots, &rec.directories, opts);
+            let cmd = format_recovery_command(&open_roots, &rec.directories, opts);
             report.warnings.push(format!(
                 "interrupted apply `{}` item `{}` has directories outside the current roots and was left untouched; recover with: {cmd}",
                 rec.apply_id, rec.item_id
@@ -287,7 +286,7 @@ where
                 recover_renaming_item(
                     fs,
                     journal,
-                    &resolved_roots,
+                    &open_roots,
                     &matched_roots,
                     &rec,
                     opts,
@@ -298,9 +297,10 @@ where
                 recover_deleting_item(
                     fs,
                     journal,
-                    &resolved_roots,
+                    &open_roots,
                     &matched_roots,
                     &rec,
+                    current_uid,
                     opts,
                     &mut report,
                 )?;
@@ -309,7 +309,7 @@ where
                 recover_worktree_item(
                     fs,
                     journal,
-                    &resolved_roots,
+                    &open_roots,
                     &matched_roots,
                     &rec,
                     opts,
@@ -326,7 +326,7 @@ where
 fn recover_renaming_item<F: SafeFs, J: Journal>(
     fs: &F,
     journal: &mut J,
-    resolved_roots: &[ResolvedPath],
+    open_roots: &[(ResolvedPath, F::Dir)],
     matched_roots: &[usize],
     rec: &JournalRecord,
     opts: PathMatchOptions,
@@ -339,7 +339,7 @@ fn recover_renaming_item<F: SafeFs, J: Journal>(
     // Perform all possible restores first, then apply the section 3.5.7 severity precedence:
     // FAILED > RESTORE_BLOCKED > RESTORED > ABORTED.
     for (entry, &root_idx) in rec.directories.iter().zip(matched_roots.iter()) {
-        let root = &resolved_roots[root_idx];
+        let (root, root_dir) = &open_roots[root_idx];
         let Some(trash_path) = entry.trash_path.as_ref() else {
             dir_outcomes.push(JournalRecordKind::Failed);
             remaining_dirs.push(entry.clone());
@@ -360,19 +360,24 @@ fn recover_renaming_item<F: SafeFs, J: Journal>(
             continue;
         };
 
-        let (parent_dir, orig_name) =
-            match open_parent_without_symlinks_from_root(fs, root, &entry.original_path, opts) {
-                Ok(v) => v,
-                Err(err) => {
-                    dir_outcomes.push(JournalRecordKind::Failed);
-                    remaining_dirs.push(entry.clone());
-                    notes.push(format!(
-                        "cannot safely open parent of `{}`: {err}",
-                        entry.original_path.to_string_lossy()
-                    ));
-                    continue;
-                }
-            };
+        let (parent_dir, orig_name) = match open_parent_without_symlinks_from_root(
+            fs,
+            root,
+            root_dir,
+            &entry.original_path,
+            opts,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                dir_outcomes.push(JournalRecordKind::Failed);
+                remaining_dirs.push(entry.clone());
+                notes.push(format!(
+                    "cannot safely open parent of `{}`: {err}",
+                    entry.original_path.to_string_lossy()
+                ));
+                continue;
+            }
+        };
 
         let orig_stat = fs.lstat_at(&parent_dir, &orig_name);
         let trash_stat = fs.lstat_at(&parent_dir, &trash_name);
@@ -521,12 +526,14 @@ fn recover_renaming_item<F: SafeFs, J: Journal>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_deleting_item<F: SafeFs, J: Journal>(
     fs: &F,
     journal: &mut J,
-    resolved_roots: &[ResolvedPath],
+    open_roots: &[(ResolvedPath, F::Dir)],
     matched_roots: &[usize],
     rec: &JournalRecord,
+    current_uid: u32,
     opts: PathMatchOptions,
     report: &mut RecoveryReport,
 ) -> Result<(), ApplyFatalError> {
@@ -535,7 +542,7 @@ fn recover_deleting_item<F: SafeFs, J: Journal>(
     let mut notes: Vec<String> = Vec::new();
 
     for (entry, &root_idx) in rec.directories.iter().zip(matched_roots.iter()) {
-        let root = &resolved_roots[root_idx];
+        let (root, root_dir) = &open_roots[root_idx];
         let Some(trash_path) = entry.trash_path.as_ref() else {
             had_error = true;
             remaining_dirs.push(entry.clone());
@@ -556,19 +563,24 @@ fn recover_deleting_item<F: SafeFs, J: Journal>(
             continue;
         };
 
-        let (parent_dir, _orig_name) =
-            match open_parent_without_symlinks_from_root(fs, root, &entry.original_path, opts) {
-                Ok(v) => v,
-                Err(err) => {
-                    had_error = true;
-                    remaining_dirs.push(entry.clone());
-                    notes.push(format!(
-                        "cannot safely open parent of `{}`: {err}",
-                        trash_path.to_string_lossy()
-                    ));
-                    continue;
-                }
-            };
+        let (parent_dir, _orig_name) = match open_parent_without_symlinks_from_root(
+            fs,
+            root,
+            root_dir,
+            &entry.original_path,
+            opts,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                had_error = true;
+                remaining_dirs.push(entry.clone());
+                notes.push(format!(
+                    "cannot safely open parent of `{}`: {err}",
+                    trash_path.to_string_lossy()
+                ));
+                continue;
+            }
+        };
 
         match fs.lstat_at(&parent_dir, &trash_name) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -583,15 +595,24 @@ fn recover_deleting_item<F: SafeFs, J: Journal>(
                 ));
             }
             Ok(ts) => {
-                if ts.kind != FileKind::Directory || ts.id != entry.id {
+                if ts.kind != FileKind::Directory || ts.id != entry.id || ts.uid != current_uid {
                     had_error = true;
                     remaining_dirs.push(entry.clone());
-                    notes.push(format!(
-                        "trash `{}` identity mismatch during DELETING recovery (expected {:?}, found {:?}); touched nothing",
-                        trash_path.to_string_lossy(),
-                        entry.id,
-                        ts.id
-                    ));
+                    if ts.uid != current_uid {
+                        notes.push(format!(
+                            "trash `{}` is owned by uid {}, expected {} during DELETING recovery; touched nothing",
+                            trash_path.to_string_lossy(),
+                            ts.uid,
+                            current_uid
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "trash `{}` identity mismatch during DELETING recovery (expected {:?}, found {:?}); touched nothing",
+                            trash_path.to_string_lossy(),
+                            entry.id,
+                            ts.id
+                        ));
+                    }
                     continue;
                 }
                 match fs.open_dir_beneath(&parent_dir, Path::new(&trash_name)) {
@@ -696,7 +717,7 @@ fn recover_deleting_item<F: SafeFs, J: Journal>(
 fn recover_worktree_item<F: SafeFs, J: Journal>(
     fs: &F,
     journal: &mut J,
-    resolved_roots: &[ResolvedPath],
+    open_roots: &[(ResolvedPath, F::Dir)],
     matched_roots: &[usize],
     rec: &JournalRecord,
     opts: PathMatchOptions,
@@ -706,17 +727,22 @@ fn recover_worktree_item<F: SafeFs, J: Journal>(
     // Confirm directory and administrative entry are gone and branch still exists -> DONE;
     // otherwise FAILED with manual inspection commands.
     let entry = &rec.directories[0];
-    let root = &resolved_roots[matched_roots[0]];
+    let (root, root_dir) = &open_roots[matched_roots[0]];
 
-    let dir_gone =
-        match open_parent_without_symlinks_from_root(fs, root, &entry.original_path, opts) {
-            Ok((parent_dir, name)) => matches!(
-                fs.lstat_at(&parent_dir, &name),
-                Err(err) if err.kind() == io::ErrorKind::NotFound
-            ),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        };
+    let dir_gone = match open_parent_without_symlinks_from_root(
+        fs,
+        root,
+        root_dir,
+        &entry.original_path,
+        opts,
+    ) {
+        Ok((parent_dir, name)) => matches!(
+            fs.lstat_at(&parent_dir, &name),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
 
     let (admin_gone, common_dir_opt) = match rec.worktree_git_dir.as_deref() {
         Some(git_dir) => {
@@ -878,17 +904,17 @@ where
     J: Journal,
 {
     let opts = PathMatchOptions::platform_default();
-    let resolved_roots =
+    let open_roots =
         resolve_validated_roots(fs, &options.roots, options.scan_options.home_dir.as_deref())?;
 
-    let keep_resolved = resolve_keep_paths(fs, &options.scan_options.keep);
+    let keep_resolved = resolve_keep_paths(fs, &options.scan_options.keep)?;
     let mut halted_repos: HashSet<PathBuf> = HashSet::new();
     let mut warnings = plan.warnings.clone();
     let mut any_issue = false;
     let mut result_items = Vec::with_capacity(plan.items.len());
 
     let mut ctx = ApplyContext {
-        resolved_roots: &resolved_roots,
+        open_roots: &open_roots,
         keep_resolved: &keep_resolved,
         options,
         opts,
@@ -953,9 +979,9 @@ where
     let report = PruneReport {
         schema: PRUNE_SCHEMA_V1.to_owned(),
         mode: PruneModeDoc::Apply,
-        roots: resolved_roots
+        roots: open_roots
             .iter()
-            .map(|r| r.path.to_string_lossy().into_owned())
+            .map(|(r, _)| r.path.to_string_lossy().into_owned())
             .collect(),
         items: result_items,
         totals,
@@ -966,8 +992,8 @@ where
     Ok(ApplyOutcome { report, any_issue })
 }
 
-struct ApplyContext<'a> {
-    resolved_roots: &'a [ResolvedPath],
+struct ApplyContext<'a, D> {
+    open_roots: &'a [(ResolvedPath, D)],
     keep_resolved: &'a [ResolvedPath],
     options: &'a ApplyOptions,
     opts: PathMatchOptions,
@@ -975,8 +1001,8 @@ struct ApplyContext<'a> {
     warnings: &'a mut Vec<String>,
 }
 
-struct MovedDir<D> {
-    parent_dir: D,
+struct MovedDir<'a, D> {
+    parent_dir: DirRef<'a, D>,
     orig_name: OsString,
     trash_name: OsString,
     original_path: PathBuf,
@@ -984,7 +1010,7 @@ struct MovedDir<D> {
     id: FileId,
 }
 
-impl<D> MovedDir<D> {
+impl<D> MovedDir<'_, D> {
     fn to_journal_entry(&self) -> JournalDirEntry {
         JournalDirEntry {
             original_path: self.original_path.clone(),
@@ -996,14 +1022,14 @@ impl<D> MovedDir<D> {
 
 /// Applies one non-worktree artifact item following all 10 steps of section 3.5.7.
 #[allow(clippy::too_many_arguments)]
-fn apply_artifact_item<F, H, G, L, J>(
+fn apply_artifact_item<'a, F, H, G, L, J>(
     fs: &F,
     handles: &H,
     git: &G,
     live_runs: &L,
     journal: &mut J,
     item: &mut PruneItemDoc,
-    ctx: &mut ApplyContext<'_>,
+    ctx: &mut ApplyContext<'a, F::Dir>,
     #[cfg(any(test, feature = "test-hooks"))] hook: FaultHook<'_>,
 ) -> Result<(), ApplyFatalError>
 where
@@ -1035,10 +1061,10 @@ where
         reasons: recheck_reasons,
         targets: dir_targets,
         owning_project,
-        baseline_repo,
+        baseline_repos,
     } = recheck_artifact_step1(fs, handles, git, live_runs, item, ctx);
 
-    if let Some((ref id, _)) = baseline_repo {
+    for (id, _) in &baseline_repos {
         if ctx.halted_repos.contains(&id.worktree_root) || ctx.halted_repos.contains(&id.common_dir)
         {
             item.decision = PruneDecision::Keep;
@@ -1070,29 +1096,35 @@ where
     }
 
     // Steps 2-5 for ALL directories in the item BEFORE step 7 (section 3.5.7).
-    let mut moved: Vec<MovedDir<F::Dir>> = Vec::with_capacity(dir_targets.len());
+    let open_roots = ctx.open_roots;
+    let mut moved: Vec<MovedDir<'a, F::Dir>> = Vec::with_capacity(dir_targets.len());
 
     for (dir_idx, target) in dir_targets.iter().enumerate() {
-        let root = &ctx.resolved_roots[target.root_idx];
-        // Step 2: Open parent walking down from root descriptor without following symlinks.
-        let (parent_dir, orig_name) =
-            match open_parent_without_symlinks_from_root(fs, root, &target.path, ctx.opts) {
-                Ok(v) => v,
-                Err(err) => {
-                    return abort_or_restore_artifact(
-                        fs,
-                        journal,
-                        item,
-                        ctx,
-                        moved,
-                        PruneReason::UnsafePath,
-                        format!(
-                            "cannot open parent of `{}` without symlinks: {err}",
-                            target.path.to_string_lossy()
-                        ),
-                    );
-                }
-            };
+        let (root, root_dir) = &open_roots[target.root_idx];
+        // Step 2: Open parent walking down from pinned root descriptor without following symlinks.
+        let (parent_dir, orig_name) = match open_parent_without_symlinks_from_root(
+            fs,
+            root,
+            root_dir,
+            &target.path,
+            ctx.opts,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return abort_or_restore_artifact(
+                    fs,
+                    journal,
+                    item,
+                    ctx,
+                    moved,
+                    PruneReason::UnsafePath,
+                    format!(
+                        "cannot open parent of `{}` without symlinks: {err}",
+                        target.path.to_string_lossy()
+                    ),
+                );
+            }
+        };
 
         // Verify original entry is still the exact expected directory before journaling RENAMING.
         match fs.lstat_at(&parent_dir, &orig_name) {
@@ -1246,7 +1278,7 @@ where
                     moved,
                     PruneReason::UnsafePath,
                     msg,
-                    false,
+                    true,
                 );
             }
         };
@@ -1348,14 +1380,42 @@ where
     // Step 6: Scan open handles again across all moved trash directories (and owning project).
     let mut handle_targets: Vec<ResolvedPath> = Vec::with_capacity(moved.len() * 2);
     for m in &moved {
-        if let Ok(r) = fs.resolve(&m.trash_path) {
-            handle_targets.push(r);
-        } else {
-            handle_targets.push(ResolvedPath {
-                path: m.trash_path.clone(),
-                ids: vec![m.id],
-            });
-        }
+        let resolved_trash = match fs.resolve(&m.trash_path) {
+            Ok(r) if r.ids.first().copied() == Some(m.id) => r,
+            Ok(_) => {
+                let msg = format!(
+                    "renamed trash directory `{}` changed path or identity before handle recheck",
+                    m.trash_path.to_string_lossy()
+                );
+                return restore_and_close_artifact(
+                    fs,
+                    journal,
+                    item,
+                    ctx,
+                    moved,
+                    PruneReason::CheckFailed,
+                    msg,
+                    false,
+                );
+            }
+            Err(err) => {
+                let msg = format!(
+                    "failed to resolve renamed trash directory `{}` before handle recheck: {err}",
+                    m.trash_path.to_string_lossy()
+                );
+                return restore_and_close_artifact(
+                    fs,
+                    journal,
+                    item,
+                    ctx,
+                    moved,
+                    PruneReason::CheckFailed,
+                    msg,
+                    false,
+                );
+            }
+        };
+        handle_targets.push(resolved_trash);
         handle_targets.push(ResolvedPath {
             path: m.original_path.clone(),
             ids: vec![m.id],
@@ -1497,9 +1557,9 @@ where
         let _ = dir_idx;
     }
 
-    // Step 9: Compare `git status` of the owning worktree with the baseline from step 1.
+    // Step 9: Compare `git status` of every enclosing worktree with the baseline from step 1.
     // A tracked file that is now missing stops all further deletion in that repository.
-    if let Some((repo_id, baseline_status)) = baseline_repo {
+    for (repo_id, baseline_status) in baseline_repos {
         match git.status(&repo_id.worktree_root) {
             Ok(after_status) => {
                 if after_status.modified_count > baseline_status.modified_count
@@ -1582,7 +1642,7 @@ fn apply_worktree_item<F, H, G, L, J>(
     live_runs: &L,
     journal: &mut J,
     item: &mut PruneItemDoc,
-    ctx: &mut ApplyContext<'_>,
+    ctx: &mut ApplyContext<'_, F::Dir>,
     #[cfg(any(test, feature = "test-hooks"))] hook: FaultHook<'_>,
 ) -> Result<(), ApplyFatalError>
 where
@@ -1640,24 +1700,43 @@ where
         }
     };
 
-    let root_idx_opt = ctx
-        .resolved_roots
-        .iter()
-        .position(|root| is_inside_for_deletion(&wt_resolved, root, ctx.opts));
-    let Some(root_idx) = root_idx_opt else {
-        item.decision = PruneDecision::Keep;
-        push_reason(
-            &mut item.reasons,
-            PruneReason::UnsafePath,
-            "worktree lies outside the requested scan roots".to_owned(),
-        );
-        item.result = Some(PruneApplyResult::Refused);
-        return Ok(());
+    let open_roots = ctx.open_roots;
+    let root_idx = match find_root_for_deletion(&wt_resolved, open_roots, ctx.opts) {
+        RootMatch::Strict(idx) => idx,
+        RootMatch::EqualsRoot(_) => {
+            item.decision = PruneDecision::Keep;
+            push_reason(
+                &mut item.reasons,
+                PruneReason::UnsafePath,
+                format!(
+                    "refusing to remove worktree `{}` because it is itself a requested scan root; pass its parent directory instead",
+                    wt_resolved.path.to_string_lossy()
+                ),
+            );
+            item.result = Some(PruneApplyResult::Refused);
+            return Ok(());
+        }
+        RootMatch::Outside => {
+            item.decision = PruneDecision::Keep;
+            push_reason(
+                &mut item.reasons,
+                PruneReason::UnsafePath,
+                "worktree lies outside the requested scan roots".to_owned(),
+            );
+            item.result = Some(PruneApplyResult::Refused);
+            return Ok(());
+        }
     };
-    let matching_root = &ctx.resolved_roots[root_idx];
+    let (matching_root, matching_root_dir) = &open_roots[root_idx];
 
-    // Verify worktree can be opened from root without symlinks and matches expected FileId.
-    match open_parent_without_symlinks_from_root(fs, matching_root, &wt_resolved.path, ctx.opts) {
+    // Verify worktree can be opened from pinned root descriptor without symlinks and matches expected FileId.
+    match open_parent_without_symlinks_from_root(
+        fs,
+        matching_root,
+        matching_root_dir,
+        &wt_resolved.path,
+        ctx.opts,
+    ) {
         Ok((parent_dir, wt_name)) => {
             let parent_dev = fs.identity(&parent_dir).ok().map(|id| id.device);
             match fs.lstat_at(&parent_dir, &wt_name) {
@@ -1714,7 +1793,13 @@ where
         }
     }
 
-    match open_without_symlinks_from_root(fs, matching_root, &wt_resolved.path, ctx.opts) {
+    match open_without_symlinks_from_root(
+        fs,
+        matching_root,
+        matching_root_dir,
+        &wt_resolved.path,
+        ctx.opts,
+    ) {
         Ok(wt_dir) => {
             match fs.mounts_beneath(&wt_dir) {
                 Ok(mounts) if !mounts.is_empty() => {
@@ -2161,8 +2246,13 @@ where
         }
     }
 
-    match open_without_symlinks_from_root(fs, matching_root, &snap_identity.worktree_root, ctx.opts)
-    {
+    match open_without_symlinks_from_root(
+        fs,
+        matching_root,
+        matching_root_dir,
+        &snap_identity.worktree_root,
+        ctx.opts,
+    ) {
         Ok(wt_dir) => {
             match fs.identity(&wt_dir) {
                 Ok(id) if id == snap_identity.worktree_id => {}
@@ -2358,8 +2448,45 @@ where
         return Err(ApplyFatalError::InjectedCrash);
     }
 
-    // Step 7: Run `git worktree remove` WITHOUT `--force` and WITHOUT timeout.
-    let remove_res = git.remove_worktree(&snap_identity.worktree_root);
+    // Step 7: Immediately before running `git worktree remove`, verify from the pinned
+    // open root descriptor without following symlinks that the worktree is still a real
+    // directory with the exact expected FileId (invariant P2 / section 3.5.8).
+    let pre_remove_check = match open_parent_without_symlinks_from_root(
+        fs,
+        matching_root,
+        matching_root_dir,
+        &snap_identity.worktree_root,
+        ctx.opts,
+    ) {
+        Ok((parent_dir, wt_name)) => match fs.lstat_at(&parent_dir, &wt_name) {
+            Ok(st) if st.kind == FileKind::Directory && st.id == snap_identity.worktree_id => {
+                Ok(())
+            }
+            Ok(st) if st.kind != FileKind::Directory => {
+                Err(GitError::IdentityCheckFailed(format!(
+                    "refusing to remove worktree `{}`: entry is no longer a directory (possible symlink swap)",
+                    snap_identity.worktree_root.to_string_lossy()
+                )))
+            }
+            Ok(st) => Err(GitError::IdentityCheckFailed(format!(
+                "refusing to remove worktree `{}`: directory identity changed before removal (expected {:?}, found {:?})",
+                snap_identity.worktree_root.to_string_lossy(),
+                snap_identity.worktree_id,
+                st.id
+            ))),
+            Err(err) => Err(GitError::Io(err)),
+        },
+        Err(err) => Err(GitError::IdentityCheckFailed(format!(
+            "refusing to remove worktree `{}`: cannot reach parent without symlinks: {err}",
+            snap_identity.worktree_root.to_string_lossy()
+        ))),
+    };
+
+    // Run `git worktree remove` WITHOUT `--force` and WITHOUT timeout.
+    let remove_res = match pre_remove_check {
+        Ok(()) => git.remove_worktree(&snap_identity.worktree_root),
+        Err(err) => Err(err),
+    };
 
     #[cfg(any(test, feature = "test-hooks"))]
     if matches!(
@@ -2377,6 +2504,7 @@ where
     let dir_gone = match open_parent_without_symlinks_from_root(
         fs,
         matching_root,
+        matching_root_dir,
         &snap_identity.worktree_root,
         ctx.opts,
     ) {
@@ -2461,7 +2589,36 @@ struct ArtifactRecheckResult {
     reasons: Vec<PruneReasonEntry>,
     targets: Vec<VerifiedDirTarget>,
     owning_project: Option<ResolvedPath>,
-    baseline_repo: Option<(RepoIdentity, StatusReport)>,
+    baseline_repos: Vec<(RepoIdentity, StatusReport)>,
+}
+
+fn is_eloop(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err.raw_os_error() == Some(62)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn classify_open_error(err: &io::Error) -> PruneReason {
+    if is_eloop(err)
+        || matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory
+        )
+    {
+        PruneReason::UnsafePath
+    } else {
+        PruneReason::CheckFailed
+    }
 }
 
 /// Step 1 recheck for an artifact item: repeats every safety rule from section 3.5.3
@@ -2472,7 +2629,7 @@ fn recheck_artifact_step1<F, H, G, L>(
     git: &G,
     live_runs: &L,
     item: &PruneItemDoc,
-    ctx: &ApplyContext<'_>,
+    ctx: &ApplyContext<'_, F::Dir>,
 ) -> ArtifactRecheckResult
 where
     F: SafeFs,
@@ -2514,25 +2671,41 @@ where
             }
         };
 
-        let Some(root_idx) = ctx
-            .resolved_roots
-            .iter()
-            .position(|root| is_inside_for_deletion(&resolved, root, ctx.opts))
-        else {
-            push_reason(
-                &mut reasons,
-                PruneReason::UnsafePath,
-                format!(
-                    "`{}` is no longer inside the requested scan roots",
-                    orig_path.to_string_lossy()
-                ),
-            );
-            continue;
+        let root_idx = match find_root_for_deletion(&resolved, ctx.open_roots, ctx.opts) {
+            RootMatch::Strict(idx) => idx,
+            RootMatch::EqualsRoot(_) => {
+                push_reason(
+                    &mut reasons,
+                    PruneReason::UnsafePath,
+                    format!(
+                        "refusing to delete `{}` because it is itself a requested scan root; pass its parent directory instead",
+                        resolved.path.to_string_lossy()
+                    ),
+                );
+                continue;
+            }
+            RootMatch::Outside => {
+                push_reason(
+                    &mut reasons,
+                    PruneReason::UnsafePath,
+                    format!(
+                        "`{}` is no longer inside the requested scan roots",
+                        orig_path.to_string_lossy()
+                    ),
+                );
+                continue;
+            }
         };
-        let matching_root = &ctx.resolved_roots[root_idx];
+        let (matching_root, matching_root_dir) = &ctx.open_roots[root_idx];
 
-        // Open parent from root without symlinks and verify identity + ownership + same device.
-        match open_parent_without_symlinks_from_root(fs, matching_root, &resolved.path, ctx.opts) {
+        // Open parent from pinned root descriptor without symlinks and verify identity + ownership + same device.
+        match open_parent_without_symlinks_from_root(
+            fs,
+            matching_root,
+            matching_root_dir,
+            &resolved.path,
+            ctx.opts,
+        ) {
             Ok((parent_dir, name)) => {
                 let parent_dev = fs.identity(&parent_dir).ok().map(|id| id.device);
                 match fs.lstat_at(&parent_dir, &name) {
@@ -2607,8 +2780,14 @@ where
             }
         }
 
-        // Open candidate directory from root without symlinks; check mounts + subtree walk.
-        match open_without_symlinks_from_root(fs, matching_root, &resolved.path, ctx.opts) {
+        // Open candidate directory from pinned root descriptor without symlinks; check mounts + subtree walk.
+        match open_without_symlinks_from_root(
+            fs,
+            matching_root,
+            matching_root_dir,
+            &resolved.path,
+            ctx.opts,
+        ) {
             Ok(dir_handle) => {
                 match fs.mounts_beneath(&dir_handle) {
                     Ok(mounts) if !mounts.is_empty() => {
@@ -2672,27 +2851,56 @@ where
         dir_resolved.push(resolved);
     }
 
-    // Signature recheck on the primary directory.
+    // Signature recheck on the primary directory (fail closed on open error, using pinned parent descriptor).
     let mut owning_project_path: Option<PathBuf> = None;
     if let Some(first) = targets.first() {
-        let root = &ctx.resolved_roots[first.root_idx];
-        if let Ok(primary_dir) = open_without_symlinks_from_root(fs, root, &first.path, ctx.opts) {
-            owning_project_path = recheck_artifact_signature(
-                fs,
-                item.kind,
-                &first.path,
-                &primary_dir,
-                &member_paths,
-                &mut reasons,
-            );
+        let (root, root_dir) = &ctx.open_roots[first.root_idx];
+        match open_parent_without_symlinks_from_root(fs, root, root_dir, &first.path, ctx.opts) {
+            Ok((primary_parent_dir, primary_name)) => {
+                match fs.open_dir_beneath(&primary_parent_dir, Path::new(&primary_name)) {
+                    Ok(primary_dir) => {
+                        owning_project_path = recheck_artifact_signature(
+                            fs,
+                            item.kind,
+                            &first.path,
+                            &primary_parent_dir,
+                            &primary_dir,
+                            &member_paths,
+                            &mut reasons,
+                        );
+                    }
+                    Err(err) => {
+                        push_reason(
+                            &mut reasons,
+                            classify_open_error(&err),
+                            format!(
+                                "failed to open `{}` without symlinks for signature recheck: {err}",
+                                first.path.to_string_lossy()
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                push_reason(
+                    &mut reasons,
+                    classify_open_error(&err),
+                    format!(
+                        "failed to open parent of `{}` without symlinks for signature recheck: {err}",
+                        first.path.to_string_lossy()
+                    ),
+                );
+            }
         }
     }
 
     // `--keep` recheck.
     check_keep_protection(&dir_resolved, ctx.keep_resolved, ctx.opts, &mut reasons);
 
-    // Enclosing Git repository identity, tracked files check, and baseline status for step 9.
-    let mut baseline_repo: Option<(RepoIdentity, StatusReport)> = None;
+    // Enclosing Git repository identity, tracked files check, and baseline status for step 9
+    // across every enclosing repository (fail closed on any check failure, invariant P4).
+    let mut baseline_repos: Vec<(RepoIdentity, StatusReport)> = Vec::new();
+    let mut seen_baseline_roots: HashSet<PathBuf> = HashSet::new();
     let mut registered_wts: Vec<PathBuf> = Vec::new();
     let mut enclosing_wt_resolved: Option<ResolvedPath> = None;
 
@@ -2700,37 +2908,58 @@ where
         match find_and_verify_fs_identity(fs, &d.path, ctx.options.scan_options.current_uid) {
             Ok(Some(fs_id)) => match git.verify_identity(&fs_id.worktree_root) {
                 Ok(identity) => {
-                    if let Ok(wts) = git.worktrees(&identity.worktree_root) {
-                        for w in wts {
-                            if !w.is_bare && !w.is_prunable {
-                                registered_wts.push(w.path);
+                    match git.worktrees(&identity.worktree_root) {
+                        Ok(wts) => {
+                            for w in wts {
+                                if !w.is_bare && !w.is_prunable && !registered_wts.contains(&w.path)
+                                {
+                                    registered_wts.push(w.path);
+                                }
                             }
                         }
+                        Err(err) => push_reason(
+                            &mut reasons,
+                            PruneReason::CheckFailed,
+                            format!(
+                                "failed to list worktrees for enclosing repository `{}`: {err}",
+                                identity.worktree_root.to_string_lossy()
+                            ),
+                        ),
                     }
-                    if let Ok(wt_res) = fs.resolve(&identity.worktree_root) {
-                        if enclosing_wt_resolved.is_none() {
-                            enclosing_wt_resolved = Some(wt_res.clone());
-                        }
-                        if is_inside_for_protection(d, &wt_res, ctx.opts) {
-                            match git.tracks_files_in(&identity.worktree_root, &d.path) {
-                                Ok(true) => push_reason(
-                                    &mut reasons,
-                                    PruneReason::TrackedFiles,
-                                    "enclosing Git repository tracks files inside this directory"
-                                        .to_owned(),
-                                ),
-                                Ok(false) => {}
-                                Err(err) => push_reason(
-                                    &mut reasons,
-                                    PruneReason::CheckFailed,
-                                    format!("failed to check tracked files: {err}"),
-                                ),
+                    match fs.resolve(&identity.worktree_root) {
+                        Ok(wt_res) => {
+                            if enclosing_wt_resolved.is_none() {
+                                enclosing_wt_resolved = Some(wt_res.clone());
+                            }
+                            if is_inside_for_protection(d, &wt_res, ctx.opts) {
+                                match git.tracks_files_in(&identity.worktree_root, &d.path) {
+                                    Ok(true) => push_reason(
+                                        &mut reasons,
+                                        PruneReason::TrackedFiles,
+                                        "enclosing Git repository tracks files inside this directory"
+                                            .to_owned(),
+                                    ),
+                                    Ok(false) => {}
+                                    Err(err) => push_reason(
+                                        &mut reasons,
+                                        PruneReason::CheckFailed,
+                                        format!("failed to check tracked files: {err}"),
+                                    ),
+                                }
                             }
                         }
+                        Err(err) => push_reason(
+                            &mut reasons,
+                            PruneReason::CheckFailed,
+                            format!(
+                                "failed to resolve enclosing repository `{}`: {err}",
+                                identity.worktree_root.to_string_lossy()
+                            ),
+                        ),
                     }
-                    if baseline_repo.is_none() {
+                    if seen_baseline_roots.insert(identity.worktree_root.clone()) {
                         match git.status(&identity.worktree_root) {
-                            Ok(st) => baseline_repo = Some((identity, st)),
+                            Ok(st) => baseline_repos.push((identity, st)),
                             Err(err) => push_reason(
                                 &mut reasons,
                                 PruneReason::CheckFailed,
@@ -2754,9 +2983,23 @@ where
         }
     }
 
-    let base_owner = owning_project_path
-        .as_deref()
-        .and_then(|p| fs.resolve(p).ok());
+    let base_owner = match owning_project_path.as_deref() {
+        Some(p) => match fs.resolve(p) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                push_reason(
+                    &mut reasons,
+                    PruneReason::CheckFailed,
+                    format!(
+                        "failed to resolve owning project `{}`: {err}",
+                        p.to_string_lossy()
+                    ),
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let owning_project_resolved = match (&base_owner, &enclosing_wt_resolved) {
         (Some(base), Some(wt)) if is_inside_for_protection(base, wt, ctx.opts) => Some(wt.clone()),
         (Some(base), _) => Some(base.clone()),
@@ -2792,7 +3035,7 @@ where
         reasons,
         targets,
         owning_project: owning_project_resolved,
-        baseline_repo,
+        baseline_repos,
     }
 }
 
@@ -2802,19 +3045,44 @@ fn check_external_dependencies_fresh<F: SafeFs>(
     dir_resolved: &[ResolvedPath],
     own_project: Option<&ResolvedPath>,
     registered_wts: &[PathBuf],
-    ctx: &ApplyContext<'_>,
+    ctx: &ApplyContext<'_, F::Dir>,
     reasons: &mut Vec<PruneReasonEntry>,
 ) {
-    let mut graph_roots: Vec<PathBuf> = ctx.resolved_roots.iter().map(|r| r.path.clone()).collect();
+    let mut graph_roots: Vec<PathBuf> =
+        ctx.open_roots.iter().map(|(r, _)| r.path.clone()).collect();
     for wt in registered_wts {
         if !graph_roots.contains(wt) {
             graph_roots.push(wt.clone());
         }
     }
     for cr in &ctx.options.scan_options.consumer_roots {
-        if let Ok(r) = fs.resolve(cr) {
-            if !graph_roots.contains(&r.path) {
-                graph_roots.push(r.path);
+        match fs.resolve(cr) {
+            Ok(r) if r.ids.len() == r.path.components().count() => {
+                if !graph_roots.contains(&r.path) {
+                    graph_roots.push(r.path);
+                }
+            }
+            Ok(_) => {
+                push_reason(
+                    reasons,
+                    PruneReason::CheckFailed,
+                    format!(
+                        "configured consumer_roots path `{}` does not exist",
+                        cr.to_string_lossy()
+                    ),
+                );
+                return;
+            }
+            Err(err) => {
+                push_reason(
+                    reasons,
+                    PruneReason::CheckFailed,
+                    format!(
+                        "failed to resolve configured consumer_roots path `{}`: {err}",
+                        cr.to_string_lossy()
+                    ),
+                );
+                return;
             }
         }
     }
@@ -2841,8 +3109,8 @@ fn abort_or_restore_artifact<F: SafeFs, J: Journal>(
     fs: &F,
     journal: &mut J,
     item: &mut PruneItemDoc,
-    ctx: &mut ApplyContext<'_>,
-    moved: Vec<MovedDir<F::Dir>>,
+    ctx: &mut ApplyContext<'_, F::Dir>,
+    moved: Vec<MovedDir<'_, F::Dir>>,
     reason_code: PruneReason,
     message: String,
 ) -> Result<(), ApplyFatalError> {
@@ -2861,8 +3129,8 @@ fn abort_or_restore_after_journal_started<F: SafeFs, J: Journal>(
     fs: &F,
     journal: &mut J,
     item: &mut PruneItemDoc,
-    ctx: &mut ApplyContext<'_>,
-    moved: Vec<MovedDir<F::Dir>>,
+    ctx: &mut ApplyContext<'_, F::Dir>,
+    moved: Vec<MovedDir<'_, F::Dir>>,
     reason_code: PruneReason,
     message: String,
 ) -> Result<(), ApplyFatalError> {
@@ -2896,8 +3164,8 @@ fn restore_and_close_artifact<F: SafeFs, J: Journal>(
     fs: &F,
     journal: &mut J,
     item: &mut PruneItemDoc,
-    ctx: &mut ApplyContext<'_>,
-    moved: Vec<MovedDir<F::Dir>>,
+    ctx: &mut ApplyContext<'_, F::Dir>,
+    moved: Vec<MovedDir<'_, F::Dir>>,
     reason_code: PruneReason,
     reason_message: String,
     force_failed: bool,
@@ -2911,6 +3179,7 @@ fn restore_and_close_artifact<F: SafeFs, J: Journal>(
             msg.push_str("; ");
             msg.push_str(&restore_notes.join("; "));
         }
+        ctx.warnings.push(msg.clone());
         (JournalRecordKind::Failed, PruneApplyResult::Failed, msg)
     } else if remaining.is_empty() {
         (
@@ -2956,7 +3225,7 @@ fn restore_and_close_artifact<F: SafeFs, J: Journal>(
 /// Returns `(unrestored_entries, diagnostic_notes)`. Never overwrites an existing original path.
 fn restore_moved_dirs<F: SafeFs>(
     fs: &F,
-    moved: &[MovedDir<F::Dir>],
+    moved: &[MovedDir<'_, F::Dir>],
 ) -> (Vec<JournalDirEntry>, Vec<String>) {
     let mut remaining = Vec::new();
     let mut notes = Vec::new();
@@ -3062,48 +3331,69 @@ fn resolve_validated_roots<F: SafeFs>(
     fs: &F,
     roots: &[PathBuf],
     home_dir: Option<&Path>,
-) -> Result<Vec<ResolvedPath>, ApplyFatalError> {
+) -> Result<Vec<(ResolvedPath, F::Dir)>, ApplyFatalError> {
     let mut out = Vec::with_capacity(roots.len());
     let mut seen = HashSet::new();
     for r in roots {
         let resolved = validate_scan_root(fs, r, home_dir).map_err(ApplyFatalError::InvalidRoot)?;
         let dir = fs.open_root(&resolved.path).map_err(ApplyFatalError::Io)?;
         let id = fs.identity(&dir).map_err(ApplyFatalError::Io)?;
+        if resolved.ids.first().copied() != Some(id) {
+            return Err(ApplyFatalError::InvalidRoot(format!(
+                "scan root `{}` changed identity while opening",
+                resolved.path.to_string_lossy()
+            )));
+        }
         if seen.insert(id) {
-            out.push(resolved);
+            out.push((resolved, dir));
         }
     }
     Ok(out)
 }
 
-fn resolve_keep_paths<F: SafeFs>(fs: &F, keep: &[PathBuf]) -> Vec<ResolvedPath> {
+fn resolve_keep_paths<F: SafeFs>(
+    fs: &F,
+    keep: &[PathBuf],
+) -> Result<Vec<ResolvedPath>, ApplyFatalError> {
     let mut out = Vec::with_capacity(keep.len());
     for p in keep {
-        if let Ok(r) = fs.resolve(p) {
-            out.push(r);
+        let resolved = fs.resolve(p).map_err(|err| {
+            ApplyFatalError::InvalidRoot(format!(
+                "failed to resolve configured keep path `{}`: {err}",
+                p.to_string_lossy()
+            ))
+        })?;
+        if resolved.ids.len() != resolved.path.components().count() {
+            return Err(ApplyFatalError::InvalidRoot(format!(
+                "configured keep path `{}` does not exist",
+                p.to_string_lossy()
+            )));
         }
+        out.push(resolved);
     }
-    out
+    Ok(out)
 }
 
 fn find_root_index_for_path<F: SafeFs>(
     fs: &F,
     path: &Path,
-    resolved_roots: &[ResolvedPath],
+    open_roots: &[(ResolvedPath, F::Dir)],
     opts: PathMatchOptions,
 ) -> Option<usize> {
     let resolved = fs.resolve(path).ok()?;
-    resolved_roots
-        .iter()
-        .position(|root| is_inside_for_deletion(&resolved, root, opts))
+    match find_root_for_deletion(&resolved, open_roots, opts) {
+        RootMatch::Strict(idx) => Some(idx),
+        RootMatch::EqualsRoot(_) | RootMatch::Outside => None,
+    }
 }
 
-fn format_recovery_command(
-    current_roots: &[ResolvedPath],
+fn format_recovery_command<D>(
+    current_roots: &[(ResolvedPath, D)],
     dirs: &[JournalDirEntry],
     opts: PathMatchOptions,
 ) -> String {
-    let mut roots_needed: Vec<PathBuf> = current_roots.iter().map(|r| r.path.clone()).collect();
+    let mut roots_needed: Vec<PathBuf> =
+        current_roots.iter().map(|(r, _)| r.path.clone()).collect();
     for d in dirs {
         let covered = roots_needed
             .iter()
@@ -3530,8 +3820,8 @@ mod tests {
                 })
                 .unwrap();
 
-            let r1 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r1 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(!r1.any_failed);
             assert_eq!(
                 count_final_records(&journal, "a1", "i1"),
@@ -3539,8 +3829,8 @@ mod tests {
             );
             assert!(fs.open_root(Path::new("/code/p1/.venv")).is_ok());
 
-            let r2 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r2 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r2.recovered.is_empty());
             assert_eq!(
                 count_final_records(&journal, "a1", "i1"),
@@ -3579,8 +3869,8 @@ mod tests {
                 })
                 .unwrap();
 
-            let r1 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r1 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(!r1.any_failed);
             assert_eq!(
                 count_final_records(&journal, "a2", "i2"),
@@ -3595,8 +3885,8 @@ mod tests {
                     .is_err()
             );
 
-            let r2 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r2 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r2.recovered.is_empty());
         }
 
@@ -3632,8 +3922,8 @@ mod tests {
                 })
                 .unwrap();
 
-            let r1 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r1 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r1.any_failed);
             assert_eq!(
                 count_final_records(&journal, "a3", "i3"),
@@ -3652,8 +3942,8 @@ mod tests {
             );
 
             // Second recovery does nothing (does not retry RESTORE_BLOCKED).
-            let r2 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r2 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r2.recovered.is_empty());
         }
 
@@ -3688,8 +3978,8 @@ mod tests {
                 })
                 .unwrap();
 
-            let r1 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r1 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(!r1.any_failed);
             assert_eq!(
                 count_final_records(&journal, "a4", "i4"),
@@ -3700,8 +3990,8 @@ mod tests {
                     .is_err()
             );
 
-            let r2 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r2 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r2.recovered.is_empty());
         }
 
@@ -3731,8 +4021,8 @@ mod tests {
                 })
                 .unwrap();
 
-            let r1 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r1 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(!r1.any_failed);
             assert_eq!(
                 count_final_records(&journal, "a5", "i5"),
@@ -3793,8 +4083,8 @@ mod tests {
                 })
                 .unwrap();
 
-            let r1 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r1 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r1.any_failed);
             assert_eq!(
                 count_final_records(&journal, "a6a", "i6a"),
@@ -3876,8 +4166,8 @@ mod tests {
                 })
                 .unwrap();
 
-            let r1 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r1 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r1.any_failed);
             assert_eq!(
                 count_final_records(&journal, "a7a", "wt-done"),
@@ -3890,8 +4180,8 @@ mod tests {
             // Recovery must never delete or retry worktree removal.
             assert!(fs.open_root(Path::new("/code/wt-still")).is_ok());
 
-            let r2 =
-                recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+            let r2 = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
             assert!(r2.recovered.is_empty());
         }
     }
@@ -3953,7 +4243,8 @@ mod tests {
             })
             .unwrap();
 
-        let rec = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+        let rec =
+            recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000).unwrap();
         assert!(rec.any_failed);
         // Dir 0 was restored!
         assert_eq!(
@@ -4008,7 +4299,8 @@ mod tests {
             .unwrap();
 
         // Recovering with only `/root_a` leaves the WHOLE item untouched (neither dir restored!).
-        let rec = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/root_a")], None).unwrap();
+        let rec =
+            recover_unfinished(&fs, &mut journal, &[PathBuf::from("/root_a")], None, 1000).unwrap();
         assert!(rec.recovered.is_empty());
         assert_eq!(rec.untouched_outside_roots.len(), 1);
         assert!(
@@ -4274,7 +4566,8 @@ mod tests {
         );
 
         // Next apply recovers the interrupted DELETING record and finishes deleting dir 1.
-        let rec = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None).unwrap();
+        let rec =
+            recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000).unwrap();
         assert!(!rec.any_failed);
         assert_eq!(
             count_final_records(&journal, "apply-ws-crash", &plan.items[0].id),
@@ -4897,5 +5190,954 @@ mod tests {
         );
         // Second item in the halted repository was NEVER touched!
         assert!(fs.open_root(Path::new("/code/repo/b/.venv")).is_ok());
+    }
+
+    /// Flexible `SafeFs` wrapper for injecting targeted failures on `open_root`,
+    /// `open_dir_beneath`, and `resolve` in regression tests.
+    struct HookedSafeFs {
+        inner: Rc<FakeSafeFs>,
+        fail_open_dir_beneath_matching: Mutex<Option<(String, usize, io::ErrorKind)>>,
+        open_dir_beneath_hits: Mutex<usize>,
+        fail_resolve_matching: Mutex<Option<(String, usize, io::ErrorKind)>>,
+        resolve_hits: Mutex<usize>,
+        recorded_open_roots: Mutex<Vec<PathBuf>>,
+    }
+
+    impl HookedSafeFs {
+        fn new(inner: Rc<FakeSafeFs>) -> Self {
+            Self {
+                inner,
+                fail_open_dir_beneath_matching: Mutex::new(None),
+                open_dir_beneath_hits: Mutex::new(0),
+                fail_resolve_matching: Mutex::new(None),
+                resolve_hits: Mutex::new(0),
+                recorded_open_roots: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SafeFs for HookedSafeFs {
+        type Dir = FakeDir;
+
+        fn open_root(&self, path: &Path) -> io::Result<Self::Dir> {
+            self.recorded_open_roots
+                .lock()
+                .unwrap()
+                .push(path.to_path_buf());
+            self.inner.open_root(path)
+        }
+
+        fn open_dir_beneath(&self, root: &Self::Dir, relative: &Path) -> io::Result<Self::Dir> {
+            if let Some((needle, fail_on_hit, kind)) =
+                self.fail_open_dir_beneath_matching.lock().unwrap().clone()
+            {
+                if relative.to_string_lossy().contains(&needle) {
+                    let mut hits = self.open_dir_beneath_hits.lock().unwrap();
+                    *hits += 1;
+                    if *hits == fail_on_hit {
+                        return Err(io::Error::new(kind, "injected open_dir_beneath failure"));
+                    }
+                }
+            }
+            self.inner.open_dir_beneath(root, relative)
+        }
+
+        fn identity(&self, dir: &Self::Dir) -> io::Result<FileId> {
+            self.inner.identity(dir)
+        }
+
+        fn read_dir(
+            &self,
+            dir: &Self::Dir,
+            visit: &mut dyn FnMut(&OsStr) -> ControlFlow<()>,
+        ) -> io::Result<()> {
+            self.inner.read_dir(dir, visit)
+        }
+
+        fn lstat_at(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<EntryStat> {
+            self.inner.lstat_at(dir, name)
+        }
+
+        fn read_link_at(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<PathBuf> {
+            self.inner.read_link_at(dir, name)
+        }
+
+        fn read_regular_file_capped(
+            &self,
+            dir: &Self::Dir,
+            name: &OsStr,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, ReadError> {
+            self.inner.read_regular_file_capped(dir, name, max_bytes)
+        }
+
+        fn resolve(&self, path: &Path) -> io::Result<ResolvedPath> {
+            if let Some((needle, fail_on_hit, kind)) =
+                self.fail_resolve_matching.lock().unwrap().clone()
+            {
+                if path.to_string_lossy().contains(&needle) {
+                    let mut hits = self.resolve_hits.lock().unwrap();
+                    *hits += 1;
+                    if *hits >= fail_on_hit {
+                        return Err(io::Error::new(kind, "injected resolve failure"));
+                    }
+                }
+            }
+            self.inner.resolve(path)
+        }
+
+        fn mounts_beneath(&self, dir: &Self::Dir) -> io::Result<Vec<PathBuf>> {
+            self.inner.mounts_beneath(dir)
+        }
+
+        fn sync_dir(&self, dir: &Self::Dir) -> io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+
+        fn rename_exclusive(&self, parent: &Self::Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+            self.inner.rename_exclusive(parent, from, to)
+        }
+
+        fn remove_tree(
+            &self,
+            parent: &Self::Dir,
+            name: &OsStr,
+            expected: FileId,
+        ) -> io::Result<()> {
+            self.inner.remove_tree(parent, name, expected)
+        }
+    }
+
+    #[test]
+    fn apply_refuses_target_equal_to_scan_root_for_artifact_and_worktree() {
+        // 1. Artifact target == scan root (`/code/app/.venv` passed directly as scan root).
+        let fs = FakeSafeFs::new();
+        fs.add_dir(Path::new("/code"), 1, 1000, 100);
+        make_venv(&fs, "/code/app");
+
+        let git = FakeGitInspector::new();
+        let handles = FakeHandleProbe::default();
+        let live = EmptyLiveRuns;
+        let opts = base_scan_opts();
+
+        let venv_root = PathBuf::from("/code/app/.venv");
+        let plan = scan_roots_with_options(
+            &fs,
+            &handles,
+            &git,
+            &live,
+            std::slice::from_ref(&venv_root),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(plan.totals.remove_count, 1);
+
+        let mut journal = FakeJournal::default();
+        let apply_opts = ApplyOptions {
+            apply_id: "apply-root-eq".to_owned(),
+            roots: vec![venv_root.clone()],
+            scan_options: opts,
+        };
+        let out =
+            apply_plan_with_options(&fs, &handles, &git, &live, &mut journal, &plan, &apply_opts)
+                .unwrap();
+        assert!(out.any_issue);
+        assert_eq!(out.report.items[0].decision, PruneDecision::Keep);
+        assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Refused));
+        assert!(
+            out.report.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::UnsafePath)
+        );
+        // Directory untouched and no sibling trash created outside requested root.
+        assert!(fs.open_root(&venv_root).is_ok());
+        assert!(journal.records.is_empty());
+
+        // 2. Worktree target == scan root (`/code/wt1` passed directly as scan root).
+        let main_repo = Path::new("/code/main");
+        fs.add_dir(main_repo, 1, 1000, 100);
+        let common_id = fs.add_dir(&main_repo.join(".git"), 1, 1000, 100);
+        fs.add_dir(&main_repo.join(".git/worktrees"), 1, 1000, 100);
+        let admin_id = fs.add_dir(&main_repo.join(".git/worktrees/wt1"), 1, 1000, 100);
+        fs.add_file(
+            &main_repo.join(".git/worktrees/wt1/gitdir"),
+            1,
+            1000,
+            100,
+            b"/code/wt1/.git\n".to_vec(),
+        );
+        fs.add_file(
+            &main_repo.join(".git/worktrees/wt1/commondir"),
+            1,
+            1000,
+            100,
+            b"../..\n".to_vec(),
+        );
+        let wt_root = PathBuf::from("/code/wt1");
+        let wt_id = fs.add_dir(&wt_root, 1, 1000, 100);
+        fs.add_file(
+            &wt_root.join(".git"),
+            1,
+            1000,
+            100,
+            b"gitdir: /code/main/.git/worktrees/wt1\n".to_vec(),
+        );
+
+        let oid = ObjectId("0123456789abcdef0123456789abcdef01234567".to_owned());
+        let mut wt_git = FakeGitInspector::new();
+        wt_git.identities.insert(
+            wt_root.clone(),
+            Ok(RepoIdentity {
+                worktree_root: wt_root.clone(),
+                worktree_id: wt_id,
+                git_dir: main_repo.join(".git/worktrees/wt1"),
+                git_dir_id: admin_id,
+                common_dir: main_repo.join(".git"),
+                common_dir_id: common_id,
+                is_linked_worktree: true,
+                is_partial_clone: false,
+            }),
+        );
+        wt_git.worktrees.insert(
+            wt_root.clone(),
+            Ok(vec![WorktreeInfo {
+                path: wt_root.clone(),
+                git_dir: Some(main_repo.join(".git/worktrees/wt1")),
+                head: Some(oid.clone()),
+                branch: Some("feat".to_owned()),
+                is_main: false,
+                is_bare: false,
+                is_detached: false,
+                is_locked: false,
+                lock_reason: None,
+                is_prunable: false,
+            }]),
+        );
+        wt_git.statuses.insert(
+            wt_root.clone(),
+            Ok(StatusReport {
+                head: Some(oid),
+                branch: Some("feat".to_owned()),
+                ..StatusReport::default()
+            }),
+        );
+        wt_git.pushed.insert(wt_root.clone(), Ok(true));
+
+        let mut wt_opts = base_scan_opts();
+        wt_opts.kinds = vec![ArtifactKind::Worktree];
+        let wt_plan = scan_roots_with_options(
+            &fs,
+            &handles,
+            &wt_git,
+            &live,
+            std::slice::from_ref(&wt_root),
+            &wt_opts,
+        )
+        .unwrap();
+        assert_eq!(wt_plan.totals.remove_count, 1);
+
+        let mut wt_journal = FakeJournal::default();
+        let wt_apply_opts = ApplyOptions {
+            apply_id: "apply-wt-root-eq".to_owned(),
+            roots: vec![wt_root.clone()],
+            scan_options: wt_opts,
+        };
+        let wt_out = apply_plan_with_options(
+            &fs,
+            &handles,
+            &wt_git,
+            &live,
+            &mut wt_journal,
+            &wt_plan,
+            &wt_apply_opts,
+        )
+        .unwrap();
+        assert!(wt_out.any_issue);
+        assert_eq!(wt_out.report.items[0].decision, PruneDecision::Keep);
+        assert_eq!(
+            wt_out.report.items[0].result,
+            Some(PruneApplyResult::Refused)
+        );
+        assert!(
+            wt_out.report.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.code == PruneReason::UnsafePath)
+        );
+        assert!(wt_git.removed_worktrees.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn apply_fails_closed_on_signature_open_git_worktrees_resolve_keep_consumer_and_step6_resolve()
+    {
+        let handles = FakeHandleProbe::default();
+        let live = EmptyLiveRuns;
+
+        // Site 1: open failure during step 1 signature recheck refuses (never skips signature check).
+        {
+            let base = Rc::new(FakeSafeFs::new());
+            base.add_dir(Path::new("/code"), 1, 1000, 100);
+            make_venv(&base, "/code/app");
+            let git = FakeGitInspector::new();
+            let opts = base_scan_opts();
+            let plan = scan_roots_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+
+            // In recheck_artifact_step1:
+            //   1st open_dir_beneath on ".venv" is mount/subtree walk (`app/.venv`),
+            //   2nd open_dir_beneath on ".venv" is signature recheck (`parent_dir` + `.venv`).
+            let hooked = HookedSafeFs::new(base.clone());
+            *hooked.fail_open_dir_beneath_matching.lock().unwrap() =
+                Some((".venv".to_owned(), 2, io::ErrorKind::PermissionDenied));
+
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "fail-closed-sig".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: opts,
+            };
+            let out = apply_plan_with_options(
+                &hooked,
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+            )
+            .unwrap();
+            assert!(out.any_issue);
+            assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Refused));
+            assert!(
+                out.report.items[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == PruneReason::CheckFailed)
+            );
+            assert!(base.open_root(Path::new("/code/app/.venv")).is_ok());
+        }
+
+        // Site 2: `git.worktrees` returning Err during step 1 fails closed with CHECK_FAILED.
+        {
+            let base = Rc::new(FakeSafeFs::new());
+            base.add_dir(Path::new("/code"), 1, 1000, 100);
+            let repo_id = base.add_dir(Path::new("/code/repo"), 1, 1000, 100);
+            let git_id = base.add_dir(Path::new("/code/repo/.git"), 1, 1000, 100);
+            make_venv(&base, "/code/repo");
+
+            let mut git = FakeGitInspector::new();
+            git.identities.insert(
+                PathBuf::from("/code/repo"),
+                Ok(RepoIdentity {
+                    worktree_root: PathBuf::from("/code/repo"),
+                    worktree_id: repo_id,
+                    git_dir: PathBuf::from("/code/repo/.git"),
+                    git_dir_id: git_id,
+                    common_dir: PathBuf::from("/code/repo/.git"),
+                    common_dir_id: git_id,
+                    is_linked_worktree: false,
+                    is_partial_clone: false,
+                }),
+            );
+            git.worktrees
+                .insert(PathBuf::from("/code/repo"), Ok(Vec::new()));
+            git.statuses
+                .insert(PathBuf::from("/code/repo"), Ok(StatusReport::default()));
+            git.tracked_dirs.insert(
+                (
+                    PathBuf::from("/code/repo"),
+                    PathBuf::from("/code/repo/.venv"),
+                ),
+                Ok(false),
+            );
+
+            let opts = base_scan_opts();
+            let plan = scan_roots_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+
+            // Inject `git.worktrees` failure for apply step 1.
+            git.worktrees.insert(
+                PathBuf::from("/code/repo"),
+                Err(FakeGitError::CommandFailed {
+                    status: Some(1),
+                    stderr: "worktree list failed".to_owned(),
+                }),
+            );
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "fail-closed-wt-list".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: opts,
+            };
+            let out = apply_plan_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+            )
+            .unwrap();
+            assert!(out.any_issue);
+            assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Refused));
+            assert!(
+                out.report.items[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == PruneReason::CheckFailed)
+            );
+            assert!(base.open_root(Path::new("/code/repo/.venv")).is_ok());
+        }
+
+        // Site 3a: missing `--keep` path returns fatal error instead of silently dropping it.
+        {
+            let base = Rc::new(FakeSafeFs::new());
+            base.add_dir(Path::new("/code"), 1, 1000, 100);
+            make_venv(&base, "/code/app");
+            let git = FakeGitInspector::new();
+            let opts = base_scan_opts();
+            let plan = scan_roots_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+
+            let mut bad_keep_opts = opts.clone();
+            bad_keep_opts.keep = vec![PathBuf::from("/code/does-not-exist")];
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "fail-closed-keep".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: bad_keep_opts,
+            };
+            let err = apply_plan_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+            )
+            .unwrap_err();
+            assert!(matches!(err, ApplyFatalError::InvalidRoot(_)));
+            assert!(base.open_root(Path::new("/code/app/.venv")).is_ok());
+        }
+
+        // Site 3b: missing `consumer_roots` path fails closed with CHECK_FAILED (never silently skipped).
+        {
+            let base = Rc::new(FakeSafeFs::new());
+            base.add_dir(Path::new("/code"), 1, 1000, 100);
+            make_venv(&base, "/code/app");
+            let git = FakeGitInspector::new();
+            let opts = base_scan_opts();
+            let plan = scan_roots_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+
+            let mut bad_cr_opts = opts.clone();
+            bad_cr_opts.consumer_roots = vec![PathBuf::from("/consumers/missing")];
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "fail-closed-consumer".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: bad_cr_opts,
+            };
+            let out = apply_plan_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+            )
+            .unwrap();
+            assert!(out.any_issue);
+            assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Refused));
+            assert!(
+                out.report.items[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == PruneReason::CheckFailed)
+            );
+            assert!(base.open_root(Path::new("/code/app/.venv")).is_ok());
+        }
+
+        // Site 4: step 6 `fs.resolve(&m.trash_path)` error fails closed as CHECK_FAILED and restores.
+        {
+            let base = Rc::new(FakeSafeFs::new());
+            base.add_dir(Path::new("/code"), 1, 1000, 100);
+            make_venv(&base, "/code/app");
+            let git = FakeGitInspector::new();
+            let opts = base_scan_opts();
+            let plan = scan_roots_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+
+            let hooked = HookedSafeFs::new(base.clone());
+            *hooked.fail_resolve_matching.lock().unwrap() = Some((
+                TRASH_DIR_PREFIX.to_owned(),
+                1,
+                io::ErrorKind::PermissionDenied,
+            ));
+
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "fail-closed-step6".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: opts,
+            };
+            let out = apply_plan_with_options(
+                &hooked,
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+            )
+            .unwrap();
+            assert!(out.any_issue);
+            assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Restored));
+            assert!(
+                out.report.items[0]
+                    .reasons
+                    .iter()
+                    .any(|r| r.code == PruneReason::CheckFailed)
+            );
+            assert_eq!(
+                count_final_records(&journal, "fail-closed-step6", &plan.items[0].id),
+                vec![JournalRecordKind::Restored]
+            );
+            assert!(base.open_root(Path::new("/code/app/.venv")).is_ok());
+        }
+    }
+
+    #[test]
+    fn apply_step5_open_dir_beneath_records_failed_and_recovery_deleting_checks_uid() {
+        // 1. Step 5 `open_dir_beneath` failure on renamed trash records FAILED (not RESTORE_BLOCKED).
+        {
+            let base = Rc::new(FakeSafeFs::new());
+            base.add_dir(Path::new("/code"), 1, 1000, 100);
+            make_venv(&base, "/code/app");
+            let git = FakeGitInspector::new();
+            let handles = FakeHandleProbe::default();
+            let live = EmptyLiveRuns;
+            let opts = base_scan_opts();
+            let plan = scan_roots_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+
+            let hooked = HookedSafeFs::new(base.clone());
+            *hooked.fail_open_dir_beneath_matching.lock().unwrap() =
+                Some((TRASH_DIR_PREFIX.to_owned(), 1, io::ErrorKind::NotADirectory));
+
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "step5-failed".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: opts,
+            };
+            let out = apply_plan_with_options(
+                &hooked,
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+            )
+            .unwrap();
+            assert!(out.any_issue);
+            assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Failed));
+            assert_eq!(
+                count_final_records(&journal, "step5-failed", &plan.items[0].id),
+                vec![JournalRecordKind::Failed]
+            );
+        }
+
+        // 2. `recover_deleting_item` refuses to delete a trash directory owned by a different uid.
+        {
+            let fs = FakeSafeFs::new();
+            fs.add_dir(Path::new("/code"), 1, 1000, 100);
+            fs.add_dir(Path::new("/code/app"), 1, 1000, 100);
+            let trash_path = PathBuf::from("/code/app/.runleash-trash-a-i-0");
+            let wrong_uid_id = fs.add_dir(&trash_path, 1, 2000, 100);
+
+            let mut journal = FakeJournal::default();
+            journal
+                .append(&JournalRecord {
+                    apply_id: "a-uid".to_owned(),
+                    item_id: "i-uid".to_owned(),
+                    kind: JournalRecordKind::Deleting,
+                    timestamp_utc: "2026-01-01T00:00:00Z".to_owned(),
+                    directories: vec![JournalDirEntry {
+                        original_path: PathBuf::from("/code/app/.venv"),
+                        trash_path: Some(trash_path.clone()),
+                        id: wrong_uid_id,
+                    }],
+                    worktree_branch: None,
+                    worktree_git_dir: None,
+                    message: None,
+                })
+                .unwrap();
+
+            let rec = recover_unfinished(&fs, &mut journal, &[PathBuf::from("/code")], None, 1000)
+                .unwrap();
+            assert!(rec.any_failed);
+            assert_eq!(
+                count_final_records(&journal, "a-uid", "i-uid"),
+                vec![JournalRecordKind::Failed]
+            );
+            // Wrong-uid trash directory was NOT deleted.
+            assert!(fs.open_root(&trash_path).is_ok());
+        }
+    }
+
+    #[test]
+    fn apply_multi_repo_baseline_checks_all_enclosing_repos_and_cargo_target_uses_pinned_parent() {
+        // 1. Multi-dir item spanning two enclosing repos: missing tracked file in repo 2 is caught in step 9!
+        {
+            let fs = Rc::new(FakeSafeFs::new());
+            fs.add_dir(Path::new("/code"), 1, 1000, 100);
+            let repo1_id = fs.add_dir(Path::new("/code/mono"), 1, 1000, 100);
+            let git1_id = fs.add_dir(Path::new("/code/mono/.git"), 1, 1000, 100);
+            fs.add_file(
+                Path::new("/code/mono/package.json"),
+                1,
+                1000,
+                100,
+                b"{}".to_vec(),
+            );
+            fs.add_file(
+                Path::new("/code/mono/pnpm-workspace.yaml"),
+                1,
+                1000,
+                100,
+                b"packages:\n  - packages/*\n".to_vec(),
+            );
+            fs.add_file(
+                Path::new("/code/mono/pnpm-lock.yaml"),
+                1,
+                1000,
+                100,
+                b"lockfileVersion: '9.0'\n".to_vec(),
+            );
+            fs.add_dir(Path::new("/code/mono/node_modules"), 1, 1000, 100);
+            fs.add_file(
+                Path::new("/code/mono/node_modules/.modules.yaml"),
+                1,
+                1000,
+                100,
+                b"hoistPattern: []\n".to_vec(),
+            );
+            fs.add_dir(Path::new("/code/mono/packages"), 1, 1000, 100);
+            let repo2_id = fs.add_dir(Path::new("/code/mono/packages/sub"), 1, 1000, 100);
+            let git2_id = fs.add_dir(Path::new("/code/mono/packages/sub/.git"), 1, 1000, 100);
+            fs.add_file(
+                Path::new("/code/mono/packages/sub/package.json"),
+                1,
+                1000,
+                100,
+                b"{}".to_vec(),
+            );
+            fs.add_dir(
+                Path::new("/code/mono/packages/sub/node_modules"),
+                1,
+                1000,
+                100,
+            );
+            fs.add_file(
+                Path::new("/code/mono/packages/sub/node_modules/a.js"),
+                1,
+                1000,
+                100,
+                b"x".to_vec(),
+            );
+
+            let mut fake_git = FakeGitInspector::new();
+            fake_git.identities.insert(
+                PathBuf::from("/code/mono"),
+                Ok(RepoIdentity {
+                    worktree_root: PathBuf::from("/code/mono"),
+                    worktree_id: repo1_id,
+                    git_dir: PathBuf::from("/code/mono/.git"),
+                    git_dir_id: git1_id,
+                    common_dir: PathBuf::from("/code/mono/.git"),
+                    common_dir_id: git1_id,
+                    is_linked_worktree: false,
+                    is_partial_clone: false,
+                }),
+            );
+            fake_git.identities.insert(
+                PathBuf::from("/code/mono/packages/sub"),
+                Ok(RepoIdentity {
+                    worktree_root: PathBuf::from("/code/mono/packages/sub"),
+                    worktree_id: repo2_id,
+                    git_dir: PathBuf::from("/code/mono/packages/sub/.git"),
+                    git_dir_id: git2_id,
+                    common_dir: PathBuf::from("/code/mono/packages/sub/.git"),
+                    common_dir_id: git2_id,
+                    is_linked_worktree: false,
+                    is_partial_clone: false,
+                }),
+            );
+            fake_git
+                .worktrees
+                .insert(PathBuf::from("/code/mono"), Ok(Vec::new()));
+            fake_git
+                .worktrees
+                .insert(PathBuf::from("/code/mono/packages/sub"), Ok(Vec::new()));
+            fake_git
+                .statuses
+                .insert(PathBuf::from("/code/mono"), Ok(StatusReport::default()));
+            fake_git.statuses.insert(
+                PathBuf::from("/code/mono/packages/sub"),
+                Ok(StatusReport::default()),
+            );
+            fake_git.tracked_dirs.insert(
+                (
+                    PathBuf::from("/code/mono"),
+                    PathBuf::from("/code/mono/node_modules"),
+                ),
+                Ok(false),
+            );
+            fake_git.tracked_dirs.insert(
+                (
+                    PathBuf::from("/code/mono/packages/sub"),
+                    PathBuf::from("/code/mono/packages/sub/node_modules"),
+                ),
+                Ok(false),
+            );
+
+            let git_rc = Rc::new(RefCell::new(fake_git));
+            let git = DynamicGit {
+                inner: git_rc.clone(),
+                fs: fs.clone(),
+                actually_remove_in_fs: false,
+            };
+            let handles = FakeHandleProbe::default();
+            let live = EmptyLiveRuns;
+            let opts = base_scan_opts();
+
+            let plan = scan_roots_with_options(
+                fs.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+            assert_eq!(plan.items[0].directories.len(), 2);
+
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "multi-repo-step9".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: opts,
+            };
+
+            let git_for_hook = git_rc.clone();
+            let mut hook = |pt: ApplyFaultPoint<'_>| {
+                if let ApplyFaultPoint::AfterDeletingRecord { .. } = pt {
+                    // Only the SECOND enclosing repo has a missing tracked file after delete!
+                    git_for_hook.borrow_mut().statuses.insert(
+                        PathBuf::from("/code/mono/packages/sub"),
+                        Ok(StatusReport {
+                            modified_count: 1,
+                            ..StatusReport::default()
+                        }),
+                    );
+                }
+                FaultAction::Continue
+            };
+
+            let out = apply_plan_with_hooks(
+                fs.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+                &mut hook,
+            )
+            .unwrap();
+            assert!(out.any_issue);
+            assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Failed));
+            assert_eq!(
+                count_final_records(&journal, "multi-repo-step9", &plan.items[0].id),
+                vec![JournalRecordKind::Failed]
+            );
+        }
+
+        // 2. CargoTarget signature recheck uses pinned parent_dir without calling `fs.open_root(parent)`.
+        {
+            let base = Rc::new(FakeSafeFs::new());
+            base.add_dir(Path::new("/code"), 1, 1000, 100);
+            base.add_dir(Path::new("/code/crate_a"), 1, 1000, 100);
+            base.add_file(
+                Path::new("/code/crate_a/Cargo.toml"),
+                1,
+                1000,
+                100,
+                b"[package]\nname = \"a\"\nversion = \"0.1.0\"\n".to_vec(),
+            );
+            base.add_file(
+                Path::new("/code/crate_a/Cargo.lock"),
+                1,
+                1000,
+                100,
+                b"# lock\n".to_vec(),
+            );
+            base.add_dir(Path::new("/code/crate_a/target"), 1, 1000, 100);
+            base.add_file(
+                Path::new("/code/crate_a/target/CACHEDIR.TAG"),
+                1,
+                1000,
+                100,
+                b"Signature: 8a477f597d28d172789f06886806bc55\n".to_vec(),
+            );
+            base.add_file(
+                Path::new("/code/crate_a/target/.rustc_info.json"),
+                1,
+                1000,
+                100,
+                br#"{"rustc_fingerprint":1}"#.to_vec(),
+            );
+            base.add_file(
+                Path::new("/code/crate_a/target/.cargo-lock"),
+                1,
+                1000,
+                100,
+                b"".to_vec(),
+            );
+            base.add_dir(Path::new("/code/crate_a/target/debug"), 1, 1000, 100);
+            base.add_dir(
+                Path::new("/code/crate_a/target/debug/.fingerprint"),
+                1,
+                1000,
+                100,
+            );
+            base.add_file(
+                Path::new("/code/crate_a/target/debug/bin"),
+                1,
+                1000,
+                100,
+                b"elf".to_vec(),
+            );
+
+            let git = FakeGitInspector::new();
+            let handles = FakeHandleProbe::default();
+            let live = EmptyLiveRuns;
+            let opts = base_scan_opts();
+
+            let plan = scan_roots_with_options(
+                base.as_ref(),
+                &handles,
+                &git,
+                &live,
+                &[PathBuf::from("/code")],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.totals.remove_count, 1);
+            assert_eq!(plan.items[0].kind, ArtifactKind::CargoTarget);
+
+            // Directly verify `recheck_artifact_signature` for CargoTarget uses the passed
+            // `parent_dir` descriptor and makes ZERO `fs.open_root` calls.
+            let sig_hooked = HookedSafeFs::new(base.clone());
+            let parent_dir = base.open_root(Path::new("/code/crate_a")).unwrap();
+            let target_dir = base
+                .open_dir_beneath(&parent_dir, Path::new("target"))
+                .unwrap();
+            let mut sig_reasons = Vec::new();
+            let owner = recheck_artifact_signature(
+                &sig_hooked,
+                ArtifactKind::CargoTarget,
+                Path::new("/code/crate_a/target"),
+                &parent_dir,
+                &target_dir,
+                &[PathBuf::from("/code/crate_a/target")],
+                &mut sig_reasons,
+            );
+            assert_eq!(owner, Some(PathBuf::from("/code/crate_a")));
+            assert!(
+                sig_reasons.is_empty(),
+                "unexpected reasons: {sig_reasons:?}"
+            );
+            assert!(
+                sig_hooked.recorded_open_roots.lock().unwrap().is_empty(),
+                "recheck_artifact_signature(CargoTarget) must not call fs.open_root; got {:?}",
+                sig_hooked.recorded_open_roots.lock().unwrap()
+            );
+
+            let hooked = HookedSafeFs::new(base.clone());
+            let mut journal = FakeJournal::default();
+            let apply_opts = ApplyOptions {
+                apply_id: "cargo-pinned".to_owned(),
+                roots: vec![PathBuf::from("/code")],
+                scan_options: opts,
+            };
+            let out = apply_plan_with_options(
+                &hooked,
+                &handles,
+                &git,
+                &live,
+                &mut journal,
+                &plan,
+                &apply_opts,
+            )
+            .unwrap();
+            assert!(!out.any_issue);
+            assert_eq!(out.report.items[0].result, Some(PruneApplyResult::Removed));
+        }
     }
 }
