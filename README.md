@@ -76,7 +76,7 @@ RECENT
 
 ## Measured performance and binary size
 
-Section 2.4 of [docs/design.md](docs/design.md) sets the release budgets for v0.1. The measurements here come from a **Linux x86_64 VM** (Ubuntu 24.04, kernel `6.18.65`, release build without `test-hooks`). The GitHub release notes will include macOS binary sizes and smoke test results.
+Section 2.4 of [docs/design.md](docs/design.md) sets the release budgets for v0.1. The measurements here come from a **Linux x86_64 VM** (Ubuntu 24.04, kernel `6.18.65`, release build without `test-hooks`). See the [release notes](https://github.com/AryanRG/runleash/releases) for the size and smoke test result of each distributed binary.
 
 | Metric | v0.1 budget | Measured (Linux x86_64 VM) | Headroom |
 | --- | --- | --- | --- |
@@ -89,22 +89,22 @@ Section 2.4 of [docs/design.md](docs/design.md) sets the release budgets for v0.
 
 ### Install from Git (Rust 1.85+)
 
-Install directly from the repository while v0.1.0 is in development. This is also the recommended method on macOS because the planned binaries will lack Apple notarization.
+On macOS we recommend building from the release tag because the prebuilt binaries lack Apple notarization.
 
 ```sh
-cargo install --git https://github.com/AryanRG/runleash.git --locked runleash
+cargo install --git https://github.com/AryanRG/runleash.git --tag v0.1.0 --locked runleash
 ```
 
-### Planned prebuilt binaries (GitHub Releases)
+### Prebuilt binaries (GitHub Releases)
 
-The v0.1.0 [GitHub release](https://github.com/AryanRG/runleash/releases) will include `SHA256SUMS` and archives for four targets.
+Download `SHA256SUMS` and the archive for your machine from [GitHub Releases](https://github.com/AryanRG/runleash/releases).
 
 - `aarch64-apple-darwin` (Apple Silicon macOS 13+)
 - `x86_64-apple-darwin` (Intel macOS 13+)
 - `x86_64-unknown-linux-musl` (static Linux x86_64)
 - `aarch64-unknown-linux-musl` (static Linux arm64)
 
-After publication, run these commands in an empty directory on Linux x86_64.
+For Linux x86_64, run these commands in an empty directory.
 
 ```sh
 set -e
