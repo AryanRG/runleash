@@ -1,63 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 344" width="1200" height="344" role="img" aria-label="runleash execution and workspace pruning architecture">
-  <rect x="0.5" y="0.5" width="1199" height="343" rx="16" fill="#0B0F14" stroke="#243040"/>
-
-  <text x="48" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#F59E0B">ARCHITECTURE</text>
-  <text x="48" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#F1F5F9">From concurrent agent tool calls to bounded execution and verified cleanup</text>
-
-  
-        <g>
-          <rect x="48" y="92" width="196" height="168" rx="12" fill="#141B24" stroke="#243040" stroke-width="1.4"/>
-          <rect x="48" y="92" width="196" height="4" rx="2" fill="#94A3B8"/>
-          <text x="64" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#94A3B8">01  AGENTS</text>
-          <text x="64" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Claude / Codex / Shell</text>
-          <line x1="64" y1="164" x2="228" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="64" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Multiple concurrent</text><text x="64" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">test, build, and</text><text x="64" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">lint invocations</text>
-        </g>
-            <line x1="249" y1="176" x2="265" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="269,176 262,171.5 262,180.5" fill="#64748B"/>
-        <g>
-          <rect x="275" y="92" width="196" height="168" rx="12" fill="#141B24" stroke="#154E6B" stroke-width="1.4"/>
-          <rect x="275" y="92" width="196" height="4" rx="2" fill="#38BDF8"/>
-          <text x="291" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#38BDF8">02  RUNLEASH HOOK</text>
-          <text x="291" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">pre-tool-use</text>
-          <line x1="291" y1="164" x2="455" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="291" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Steers heavy commands</text><text x="291" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Always exits 0</text><text x="291" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Fail-open, no allow</text>
-        </g>
-            <line x1="476" y1="176" x2="492" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="496,176 489,171.5 489,180.5" fill="#64748B"/>
-        <g>
-          <rect x="502" y="92" width="196" height="168" rx="12" fill="#141B24" stroke="#6B460B" stroke-width="1.4"/>
-          <rect x="502" y="92" width="196" height="4" rx="2" fill="#F59E0B"/>
-          <text x="518" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#F59E0B">03  FIFO QUEUE</text>
-          <text x="518" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">flock + pressure</text>
-          <line x1="518" y1="164" x2="682" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="518" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Shared slot locks</text><text x="518" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">check: GO / HOLD</text><text x="518" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Disk floor, swap limit</text>
-        </g>
-            <line x1="703" y1="176" x2="719" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="723,176 716,171.5 716,180.5" fill="#64748B"/>
-        <g>
-          <rect x="729" y="92" width="196" height="168" rx="12" fill="#141B24" stroke="#6F1D32" stroke-width="1.4"/>
-          <rect x="729" y="92" width="196" height="4" rx="2" fill="#F43F5E"/>
-          <text x="745" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#F43F5E">04  SUPERVISOR</text>
-          <text x="745" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Guardian + Caps</text>
-          <line x1="745" y1="164" x2="909" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="745" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">setsid + TMPDIR</text><text x="745" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Adaptive sampler</text><text x="745" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Reaps tracked tree</text>
-        </g>
-            <line x1="930" y1="176" x2="946" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="950,176 943,171.5 943,180.5" fill="#64748B"/>
-        <g>
-          <rect x="956" y="92" width="196" height="168" rx="12" fill="#141B24" stroke="#0F513E" stroke-width="1.4"/>
-          <rect x="956" y="92" width="196" height="4" rx="2" fill="#10B981"/>
-          <text x="972" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#10B981">05  CLEANUP</text>
-          <text x="972" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">Receipts &amp; Prune</text>
-          <line x1="972" y1="164" x2="1136" y2="164" stroke="#1B2430" stroke-width="1"/>
-          <text x="972" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Atomic receipt.json</text><text x="972" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Invariants P1 to P5</text><text x="972" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">Git rescue refs</text>
-        </g>
-
-  <path d="M 827 260 L 827 288 Q 827 296 819 296 L 608 296 Q 600 296 600 288 L 600 267" fill="none" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="5 4"/>
-  <polygon points="600,261 595.5,269 604.5,269" fill="#F59E0B"/>
-  <rect x="642" y="284" width="144" height="22" rx="6" fill="#0B0F14"/>
-  <text x="714" y="299" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#F59E0B">slot released -&gt; next</text>
-
-  <text x="48" y="324" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#64748B">Zero background daemon  |  Kernel-released flock locks  |  Prune recovery on next apply</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 350" role="img" aria-labelledby="title desc">
+  <title id="title">Two slots, three jobs</title>
+  <desc id="desc">After cargo test exits with code 121, the queued npm test takes slot 0. pytest keeps running in slot 1.</desc>
+  <rect x="0" y="0" width="560" height="350" fill="#111416"/>
+  <rect x="0" y="0" width="560" height="54" fill="#FFCD00"/>
+  <text x="20" y="36" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#121416">2 SLOTS   /   3 JOBS</text>
+  <text x="537" y="35" text-anchor="end" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="18" font-weight="700" fill="#121416">TIME</text>
+  <path d="M377 28H473m-9-8 9 8-9 8" stroke="#121416" stroke-width="3" fill="none"/>
+  <text x="20" y="97" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="700" fill="#FAFAF6">Slot 0</text>
+  <text x="20" y="163" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="700" fill="#FAFAF6">Slot 1</text>
+  <text x="20" y="229" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="700" fill="#FAFAF6">Queue</text>
+  <path d="M96 69V250" stroke="#A2A7AE" stroke-width="1" fill="none"/>
+  <text x="112" y="97" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="19" font-weight="400" fill="#FAFAF6">cargo test</text>
+  <path d="M112 112H267" stroke="#FAFAF6" stroke-width="5" fill="none"/>
+  <path d="M271 103l18 18m0-18-18 18" stroke="#FF8D80" stroke-width="4" fill="none"/>
+  <text x="300" y="83" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="18" font-weight="700" fill="#FF8D80">exit 121</text>
+  <rect x="367" y="74" width="172" height="48" fill="#FFCD00"/>
+  <text x="453" y="105" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="21" font-weight="700" fill="#121416">npm test</text>
+  <text x="112" y="163" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="19" font-weight="400" fill="#FAFAF6">pytest</text>
+  <path d="M112 178H533m-10-9 10 9-10 9" stroke="#FAFAF6" stroke-width="4" fill="none"/>
+  <text x="112" y="229" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="19" font-weight="400" fill="#FAFAF6">npm test</text>
+  <path d="M112 244H296Q324 244 324 216V188 M324 168V124Q324 112 336 112H357" stroke="#A2A7AE" stroke-width="3" fill="none" stroke-dasharray="7 5"/>
+  <path d="M348 104l10 8-10 8" stroke="#A2A7AE" stroke-width="3" fill="none"/>
+  <path d="M20 269H540" stroke="#FAFAF6" stroke-width="1" fill="none"/>
+  <text x="20" y="301" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#FAFAF6">The memory cap stops cargo test. Once cleanup</text>
+  <text x="20" y="327" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#FAFAF6">finishes, npm test takes slot 0. Slot 1 keeps running.</text>
 </svg>
