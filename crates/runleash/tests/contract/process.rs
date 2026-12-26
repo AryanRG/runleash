@@ -337,6 +337,15 @@ fn run_marker_contract_for_bin_sleep_bin_sh_and_leash_fixture() {
     drop(fixture_unmarked);
 }
 
+fn wait_for_shell_sleep(table: &NativeProcessTable, pid: i32) -> Option<ProcInfo> {
+    // The shell can report $! and redirect the child's output before it execs sleep.
+    // PID and start time survive exec, but marker visibility on macOS can change.
+    wait_until(DEFAULT_DEADLINE, || {
+        let info = table.lookup(pid).ok()?;
+        (!info.zombie && info.id.start.is_some() && info.name == "sleep").then_some(info)
+    })
+}
+
 #[test]
 fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
     // Sections 4.3, 4.5, and 7.2: in a dedicated session, `/bin/sh` starts `/bin/sleep`,
@@ -375,15 +384,8 @@ fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
     let leader_info = table.lookup(sid).expect("lookup session leader");
     assert_eq!(leader_info.sid, sid);
 
-    let sleep_info = wait_until(DEFAULT_DEADLINE, || {
-        let info = table.lookup(sleep_pid).ok()?;
-        if !info.zombie && info.id.start.is_some() {
-            Some(info)
-        } else {
-            None
-        }
-    })
-    .expect("/bin/sleep should be alive in the dedicated session");
+    let sleep_info = wait_for_shell_sleep(&table, sleep_pid)
+        .expect("the shell child should exec /bin/sleep in the dedicated session");
     let _sleep_guard = ProcGuard(sleep_info.id);
     assert_eq!(
         sleep_info.sid, sid,
@@ -445,9 +447,8 @@ fn holds_pipe_and_session_confirmation_work_for_bin_sleep_after_bin_sh_exits() {
 fn redirected_bin_sleep_after_sh_exit_is_unconfirmed_and_unverified() {
     // Sections 4.5 and 7.2: in a dedicated session, `/bin/sh` starts `/bin/sleep >/dev/null 2>&1`
     // and exits, and the session leader also exits. With output redirected away from the run's
-    // pipes and no stored identity for `/bin/sleep`, macOS cannot confirm the session (even when
-    // RUNLEASH_RUN_ID was in the environment) and must report `/bin/sleep` as an unverified
-    // session member with SESSION_UNCONFIRMED.
+    // pipes and no stored identity for `/bin/sleep`, only a readable, matching run marker
+    // can confirm the session. Otherwise the member must be reported as unverified.
     let table = NativeProcessTable;
     let ctl = NativeProcessControl;
     let marker_val = "m3-contract-redirected-sleep-01";
@@ -477,15 +478,8 @@ fn redirected_bin_sleep_after_sh_exit_is_unconfirmed_and_unverified() {
     let sleep_pid = parse_prefixed_i32(&lines, "CHILD ").expect("parse CHILD");
 
     let leader_info = table.lookup(sid).expect("lookup session leader");
-    let sleep_info = wait_until(DEFAULT_DEADLINE, || {
-        let info = table.lookup(sleep_pid).ok()?;
-        if !info.zombie && info.id.start.is_some() {
-            Some(info)
-        } else {
-            None
-        }
-    })
-    .expect("/bin/sleep should be alive");
+    let sleep_info = wait_for_shell_sleep(&table, sleep_pid)
+        .expect("the shell child should exec /bin/sleep with redirected output");
     let _sleep_guard = ProcGuard(sleep_info.id);
     assert_eq!(sleep_info.sid, sid);
 
@@ -564,7 +558,7 @@ fn redirected_bin_sleep_after_sh_exit_is_unconfirmed_and_unverified() {
             }
             RunMarker::Value(val) => {
                 // macOS environment where KERN_PROCARGS2 exposes Apple-binary env:
-                // the matching RUNLEASH_RUN_ID confirms the session via Rule 4.
+                // the matching RUNLEASH_RUN_ID confirms the session.
                 assert_eq!(val, OsStr::new(marker_val));
                 assert_eq!(
                     confirm_session(&ctx_with_marker, &snap, &table),
