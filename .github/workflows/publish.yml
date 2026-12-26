@@ -3,6 +3,12 @@ name: publish
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Resume a published, stable GitHub release
+        required: true
+        type: string
 
 permissions: {}
 
@@ -11,20 +17,30 @@ env:
 
 jobs:
   publish-crates:
-    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    concurrency: publish-crates
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
+      - name: Require a published stable release on manual resume
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            | jq -e --arg tag "$TAG" '.tag_name == $tag and (.draft == false) and (.prerelease == false)'
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
       - name: Verify release tag matches workspace version
-        env:
-          TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
           VERSION=$(cargo metadata --no-deps --format-version 1 --locked \
@@ -40,8 +56,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "error: CARGO_REGISTRY_TOKEN secret is not configured" >&2
-            exit 1
+            if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+              echo "error: CARGO_REGISTRY_TOKEN secret is not configured" >&2
+              exit 1
+            fi
+            echo "::notice::GitHub release published without a crates.io upload"
+            echo "Set CARGO_REGISTRY_TOKEN and run the publish workflow for $TAG to publish the crates." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
 
           # Publish in strict dependency order; runleash-testkit has publish = false.
@@ -54,11 +75,38 @@ jobs:
             runleash
           )
 
-          for i in "${!CRATES[@]}"; do
-            crate="${CRATES[$i]}"
+          # A retry must never silently accept different bytes under the same version.
+          version=${TAG#v}
+          index=$(mktemp)
+          trap 'rm -f "$index"' EXIT
+          for crate in "${CRATES[@]}"; do
+            status=$(curl -sS --retry 3 --max-time 30 -o "$index" -w '%{http_code}' \
+              "https://index.crates.io/ru/nl/$crate")
+            case "$status" in
+              200)
+                checksum=$(jq -sr --arg v "$version" '.[] | select(.vers == $v) |
+                  if .yanked then error("version is yanked") else .cksum end' "$index")
+                if [[ -n "$checksum" ]]; then
+                  cargo package --locked --no-verify -p "$crate"
+                  actual=$(sha256sum "target/package/$crate-$version.crate")
+                  if [[ ${actual%% *} != "$checksum" ]]; then
+                    echo "error: $crate $version differs from the published archive" >&2
+                    exit 1
+                  fi
+                  echo "$crate $version already published and verified"
+                  continue
+                fi
+                ;;
+              404) ;;
+              *) echo "error: index for $crate returned HTTP $status" >&2; exit 1 ;;
+            esac
+
+            # Crates.io allows five new names, then one more every ten minutes.
+            # This also covers a first-release retry after a partial upload.
+            if [[ $crate == runleash && $version == 0.1.0 ]]; then
+              sleep 610
+            fi
             echo "Publishing ${crate}..."
             cargo publish --locked -p "$crate"
-            if [ "$i" -lt "$(( ${#CRATES[@]} - 1 ))" ]; then
-              sleep 20
-            fi
+            if [[ $crate != runleash ]]; then sleep 20; fi
           done
