@@ -1,31 +1,16 @@
-<div align="center">
+# <picture><source media="(prefers-color-scheme: dark)" srcset="assets/mark-dark.svg"><img src="assets/mark-light.svg" width="28" height="28" alt=""></picture> runleash
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
-  <img alt="runleash: Local resource governor and safe workspace reaper for parallel coding agents" src="assets/hero-light.svg" width="100%">
-</picture>
+Queue heavy commands across terminals and coding agents. Give each command a memory limit and a timeout for its entire process tree.
 
-<br>
+![Two slots are busy. The compile job hits its memory limit and exits with code 121. The waiting lint job takes slot 0 while tests continue in slot 1.](assets/demo.gif)
 
-[![CI](https://github.com/AryanRG/runleash/actions/workflows/ci.yml/badge.svg)](https://github.com/AryanRG/runleash/actions/workflows/ci.yml)
-[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![Platform: macOS & Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-0F172A?style=flat-square)](#install)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-10B981?style=flat-square)](#license)
-[![Zero Telemetry](https://img.shields.io/badge/telemetry-none-38BDF8?style=flat-square)](#limits-and-non-goals)
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AryanRG/runleash/blob/main/examples/colab-demo.ipynb)
+[Recording source](assets/demo.tape) · [Demo jobs and output filters](assets/demo.sh) · [Step-by-step example](#concurrent-runs-in-action)
 
-**[Quickstart](#quickstart) · [Architecture](#architecture) · [Live Walkthrough](#concurrent-runs-in-action) · [Install](#install) · [Agent Hooks](#agent-hook-setup) · [Benchmarks](#measured-performance-and-binary-size) · [Docs](#documentation)**
+[Install](#install) · [Quickstart](#quickstart) · [Agent hooks](#agent-hook-setup) · [Benchmarks](#measured-performance-and-binary-size) · [Docs](#documentation)
 
-</div>
+[![CI](https://github.com/AryanRG/runleash/actions/workflows/ci.yml/badge.svg)](https://github.com/AryanRG/runleash/actions/workflows/ci.yml) [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AryanRG/runleash/blob/main/examples/colab-demo.ipynb)
 
----
-
-Coding agents are cheap while they type. They get expensive when four of them launch `cargo test`, `pytest`, and `npm test` at the same time on one laptop.
-
-**`runleash`** gives heavy commands a shared FIFO slot queue, a sampled process-tree memory cap, a wall-clock timeout, guardian process-tree reaping, and atomic run receipts. It checks whether unused build artifacts such as `.venv`, `node_modules`, and `target/` can be regenerated. For linked Git worktrees, it also checks for unsaved changes and verifies that a local remote-tracking ref contains `HEAD`.
-
-One static Rust binary. macOS and Linux. No daemon, no account, no telemetry.
+One static Rust binary for macOS and Linux. No daemon, account or telemetry. The separate `prune` command checks which build artifacts you can regenerate and previews what it would remove.
 
 ## Quickstart
 
@@ -44,17 +29,17 @@ runleash prune ~/code --kind venv,node-modules,cargo-target,cache,worktree
 | **Agent Hooks** | `runleash hook pre-tool-use` steers unwrapped heavy commands from Claude Code and Codex into `runleash run`. It always exits `0` and never emits `allow`. |
 | **Verified Prune (`P1` to `P5`)** | Descriptor-based `SafeFs` deletion, hardened Git worktree checks with rescue refs, and a 7-edge dependency graph before removing a single byte. |
 
-## Architecture
+## How the queue works
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
-  <img alt="runleash execution, guardian reaping, and workspace pruning architecture" src="assets/architecture-light.svg" width="100%">
+  <img alt="When cargo test reaches its memory cap, runleash cleans up its process tree. The next job in the queue takes slot 0. Pytest continues in slot 1." src="assets/architecture-light.svg" width="100%">
 </picture>
 
 ## Concurrent runs in action
 
-Three coding agents start test suites on a machine with two slots. This abbreviated illustration shows one possible ordering. `status` shows the first eight characters of each 26-character Crockford Base32 run ID.
+The [recording](assets/demo.tape) uses a small Python allocation and two sleep commands to demonstrate the queue without running a build. This abbreviated example shows the same handoff with three test suites. `status` shows the first eight characters of each 26-character Crockford Base32 run ID.
 
 ```text
 # Terminal 1 (agent A, acquires slot 0)
@@ -90,12 +75,6 @@ RECENT
 ```
 
 ## Measured performance and binary size
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg">
-  <img alt="runleash v0.1 measured performance versus release budgets on Linux x86_64 VM" src="assets/benchmarks-light.svg" width="100%">
-</picture>
 
 Section 2.4 of [docs/design.md](docs/design.md) sets the release budgets for v0.1. The measurements here come from a **Linux x86_64 VM** (Ubuntu 24.04, kernel `6.18.65`, release build without `test-hooks`). The GitHub release notes will include macOS binary sizes and smoke test results.
 
