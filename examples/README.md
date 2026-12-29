@@ -31,6 +31,21 @@ runleash --config examples/ci-runner.toml --no-project-config run --json -- echo
 
 If the workload starts, the JSON receipt lists the output file under `log.path`. Save it before the runner exits.
 
+## Policy check in CI
+
+[policy-ci.sh](policy-ci.sh) runs a [PostgreSQL policy suite](https://github.com/AryanRG/mcp-wicket/tree/42d7aab10dacff518496edbe902edd7f636cf4c0/examples/postgres-readonly) with the one-slot CI preset. It needs Runleash, Node.js 22.12+ with npm, curl and at least 5 GiB of free disk. It downloads the pinned examples and CLI. The policy tests use no database or credentials.
+
+From the repository root, run these commands separately.
+
+```sh
+sh examples/policy-ci.sh
+sh examples/policy-ci.sh --fail
+```
+
+The first run passes 12 cases. The second replaces a `SELECT` with an `UPDATE` in a temporary copy of the suite. The policy denies the write, so the old expectation fails and the script exits with status 1. No SQL is executed.
+
+The script prints the test log to stderr and a JSON receipt to stdout. Redirect stdout to save the receipt as a CI artifact. The temporary log and state directory are removed on exit.
+
 ## Claude Code
 
 Merge [claude-code-hook.json](claude-code-hook.json) into `~/.claude/settings.json`

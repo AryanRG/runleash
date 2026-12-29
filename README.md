@@ -14,6 +14,17 @@ One static Rust binary for macOS and Linux. No daemon, account or telemetry. The
 
 ## Quickstart
 
+Install the [published crate](https://crates.io/crates/runleash) with Rust 1.85 or newer, or use a [prebuilt binary](#prebuilt-binaries-github-releases).
+
+```sh
+cargo install --locked --version 0.1.0 runleash
+runleash run --json -- echo ready
+```
+
+Look for `"outcome": "success"` and `"exit_code": 0` in the receipt. To see how a failing command reaches CI, try the [policy check example](examples/README.md#policy-check-in-ci).
+
+From a Rust project, try the queue and preview cleanup candidates.
+
 ```sh
 runleash run -- cargo test       # waits for a slot, then runs under memory & time caps
 runleash check --for run         # GO or HOLD for another heavy run
@@ -87,9 +98,9 @@ Section 2.4 of [docs/design.md](docs/design.md) sets the release budgets for v0.
 
 ## Install
 
-### Install from Git (Rust 1.85+)
+The [quickstart](#quickstart) uses crates.io. On macOS, the prebuilt binaries lack Apple notarization, so we recommend building from source with Cargo.
 
-On macOS we recommend building from the release tag because the prebuilt binaries lack Apple notarization.
+### Install from Git (Rust 1.85+)
 
 ```sh
 cargo install --git https://github.com/AryanRG/runleash.git --tag v0.1.0 --locked runleash
