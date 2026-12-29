@@ -4,6 +4,12 @@ All notable changes to `runleash` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- A crates.io quickstart and a CI example showing how a failing MCP policy test reaches the caller.
+
 ## [0.1.0] - 2026-12-26
 
 Initial v0.1.0 release of `runleash`, a single-binary CLI for macOS (13+) and Linux (5.4+) that governs heavy commands from parallel coding agents and safely removes leftover build artifacts.
